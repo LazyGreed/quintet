@@ -134,6 +134,16 @@ Deployment requires separate validation and authorization.
 
 Source default is [v2](workflows/v2.md). <!-- QUINTET WORKFLOW -->
 
+<!-- QUINTET RUNTIME START -->
+## Heterogeneous runtime
+
+A role may run on another harness, model, effort, or account. Check once per role with `quintet-rt plan <role>`.
+
+- `route: native`: use the host's native subagent.
+- `route: runtime`: `quintet-rt dispatch <role> --cwd <dir> --brief <file> [--stream ID] [--owned PATH]...`, then `quintet-rt wait <id>... [--any|--all]` and `quintet-rt result <id>`. Block on `wait`; never poll with an LLM loop.
+- The harness never changes a role's responsibility, authority, write ownership, or approvals. Workers never run `quintet-rt`.
+<!-- QUINTET RUNTIME END -->
+
 ## Web research
 
 - Prefer local evidence for repository behavior. Use native web tools for

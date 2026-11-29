@@ -26,6 +26,10 @@ jobs:
         run: python3 tests/recovery-e2e.py
       - name: Graph benchmark offline self-test
         run: python3 tests/live-graph.py --self-test
+      - name: Runtime unit tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s tests -p 'test_rt_*.py'
       - name: Install E2E
         run: bash tests/install-e2e.sh
       - name: TUI E2E

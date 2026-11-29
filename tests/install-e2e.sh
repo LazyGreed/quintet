@@ -1676,4 +1676,325 @@ grep -Fq 'Install failed; undid writes from this run.' "$tmp/unread-codex-err"
 snapshot_tree "$unread_codex_project" "$tmp/unread-codex-after"
 diff -u "$tmp/unread-codex-before" "$tmp/unread-codex-after"
 
-echo 'install E2E PASS: harnesses, workflow switching, scope, idempotence, settings, web, personality, legacy archive, codex, and size limits'
+# ---- Heterogeneous runtime ------------------------------------------------
+# Offline: temp HOME per case, fake bwrap and the test-only fake adapter. No harness is called.
+rtbin="$tmp/rtbin"
+mkdir -p "$rtbin"
+cat > "$rtbin/bwrap" <<'BWRAP'
+#!/bin/sh
+# Permits a write only into the directory that is --bind'ed (not --ro-bind'ed) as the probe target.
+for a; do last=$a; done
+w=0
+while [ $# -gt 0 ]; do
+  if [ "$1" = -- ]; then shift; break; fi
+  if [ "$1" = --bind ] && [ "$(cd "$2" 2>/dev/null && pwd -P)" = "$(cd "$last" 2>/dev/null && pwd -P)" ]; then w=1; fi
+  shift
+done
+[ "$w" = 1 ] && exec "$@"
+exit 1
+BWRAP
+chmod +x "$rtbin/bwrap"
+mkdir -p "$tmp/rtblockbin"
+printf '#!/bin/sh\nexit 1\n' > "$tmp/rtblockbin/bwrap"
+chmod +x "$tmp/rtblockbin/bwrap"
+rt_base_path="$PATH"
+export PATH="$rtbin:$rt_base_path"
+export QUINTET_RT_TESTING=1 QUINTET_RT_FAKE_ADAPTER=1
+rt_case=0
+rt_fresh() {
+  rt_case=$((rt_case+1))
+  export HOME="$tmp/rt$rt_case" XDG_CONFIG_HOME="$tmp/rt$rt_case/.config" XDG_DATA_HOME="$tmp/rt$rt_case/.local/share"
+  export PI_CODING_AGENT_DIR="$HOME/.pi/agent"
+  rt_proj="$tmp/rt$rt_case-proj"
+  mkdir -p "$HOME" "$rt_proj"
+}
+# Run the installer; stdout and stderr go to $tmp/rt-out and $tmp/rt-err. Status in rt_rc.
+rt_inst() {
+  rt_rc=0
+  "$root/install.sh" --no-tui --no-web "$@" > "$tmp/rt-out" 2> "$tmp/rt-err" || rt_rc=$?
+}
+rt_runtime_block_count() { grep -Fxc '## Heterogeneous runtime' "$1" || true; }
+
+# Help documents every new option and variable.
+"$root/install.sh" --help > "$tmp/rt-help"
+for word in --coordinator --felix --vera --iris --nora --model --effort --account --with-runtime \
+    --routing-preview --uninstall-runtime QUINTET_COORDINATOR QUINTET_FELIX QUINTET_WITH_RUNTIME \
+    _MODEL _EFFORT _ACCOUNT quintet-rt; do
+  grep -Fq -- "$word" "$tmp/rt-help"
+done
+
+# All-native choices change nothing: same tree as a plain install, no runtime files, no runtime text.
+for h in claude codex antigravity; do
+  rt_fresh
+  rt_inst --harness "$h" --scope project --target "$rt_proj"
+  [[ "$rt_rc" -eq 0 ]]
+  assert_absent 'RUNTIME\|ROUTING' "$tmp/rt-out"
+  snapshot_tree "$rt_proj" "$tmp/rt-plain"
+  rt_fresh
+  c="$h"; [[ "$h" != antigravity ]] || c=agy
+  rt_inst --harness "$h" --scope project --target "$rt_proj" --coordinator "$c" --felix "$c" --vera "$c" --iris "$c" --nora "$c"
+  [[ "$rt_rc" -eq 0 ]]
+  snapshot_tree "$rt_proj" "$tmp/rt-explicit"
+  diff -u "$tmp/rt-plain" "$tmp/rt-explicit"
+  rt_fresh
+  QUINTET_COORDINATOR="$c" QUINTET_FELIX="$c" rt_inst --harness "$h" --scope project --target "$rt_proj"
+  [[ "$rt_rc" -eq 0 ]]
+  snapshot_tree "$rt_proj" "$tmp/rt-env"
+  diff -u "$tmp/rt-plain" "$tmp/rt-env"
+  [[ ! -e "$rt_proj/.quintet" ]]
+  [[ -z "$(find "$HOME" "$rt_proj" \( -name 'runtime.json' -o -name 'quintet-rt' -o -name '.quintet-runtime-*' \) | head -n1)" ]]
+  grep -Fq 'RUNTIME all roles native: no runtime files or runtime.json written' "$tmp/rt-out"
+  if grep -rIlF -e 'quintet-rt' -e 'QUINTET RUNTIME' "$rt_proj" >/dev/null 2>&1; then
+    echo "runtime text leaked into an all-native $h install" >&2; exit 1
+  fi
+done
+# Global all-native: nothing under the XDG runtime paths.
+rt_fresh
+rt_inst --harness claude --scope global --coordinator claude --felix claude
+[[ "$rt_rc" -eq 0 && ! -e "$XDG_CONFIG_HOME/quintet" && ! -e "$XDG_DATA_HOME/quintet" ]]
+[[ -z "$(find "$HOME" \( -name 'runtime.json' -o -name 'quintet-rt' \) | head -n1)" ]]
+
+# Every 4^5 harness combination is accepted and routes natively exactly when it matches the coordinator.
+rt_fresh
+RT_INSTALL="$root/install.sh" RT_PROJ="$rt_proj" python3 -I -B - <<'PY'
+import itertools, os, subprocess
+from concurrent.futures import ThreadPoolExecutor
+install, proj = os.environ['RT_INSTALL'], os.environ['RT_PROJ']
+H = ['pi', 'claude', 'codex', 'agy']
+FULL = {'pi': 'pi', 'claude': 'claude', 'codex': 'codex', 'agy': 'antigravity'}
+ROLES = ['felix', 'vera', 'iris', 'nora']
+def run(combo):
+    coord, *workers = combo
+    argv = ['bash', install, '--no-tui', '--harness', FULL[coord], '--scope', 'project', '--target', proj,
+            '--coordinator', coord, '--routing-preview']
+    for role, h in zip(ROLES, workers):
+        argv += ['--' + role, h]
+    p = subprocess.run(argv, capture_output=True, text=True)
+    assert p.returncode == 0, (combo, p.stderr)
+    rows = {l.split()[1]: l for l in p.stdout.splitlines() if l.startswith('ROUTING ')}
+    assert set(rows) == set(ROLES), (combo, p.stdout)
+    for role, h in zip(ROLES, workers):
+        row = rows[role]
+        assert f' harness={h} ' in row, (combo, row)
+        want = 'native' if h == coord else 'runtime'
+        assert f' route={want} ' in row, (combo, row)
+        assert (' access=write ' in row) == (role == 'felix'), (combo, row)
+    assert f'COORDINATOR harness={coord} route=host' in p.stdout, (combo, p.stdout)
+    return combo
+combos = list(itertools.product(H, repeat=5))
+assert len(combos) == 1024
+with ThreadPoolExecutor(8) as pool:
+    assert len(list(pool.map(run, combos))) == 1024
+PY
+[[ ! -e "$rt_proj/.quintet" && -z "$(find "$HOME" -name 'runtime.json' | head -n1)" ]]  # preview writes nothing
+
+# Project install: a heterogeneous config, runtime files, launcher, doctor, and scoped coordinator text.
+rt_fresh
+rt_account="$tmp/rt-account"
+mkdir -p "$rt_account"
+printf 'CANARY-SECRET-TOKEN\n' > "$rt_account/auth.json"
+if [[ "$(id -u)" -ne 0 ]]; then chmod 000 "$rt_account/auth.json"; fi  # an installer that read it would fail
+rt_args=(--harness claude,codex --scope project --target "$rt_proj" --coordinator claude
+  --felix codex --model felix=gpt-x --effort felix=high --vera claude --model vera=opus
+  --iris pi --account "iris=$rt_account")
+rt_inst "${rt_args[@]}"
+[[ "$rt_rc" -eq 0 ]]
+grep -Fqx 'DONE' "$tmp/rt-out"
+grep -Fq 'ROUTING felix harness=codex model=gpt-x effort=high route=runtime access=write' "$tmp/rt-out"
+grep -Fq 'ROUTING vera harness=claude model=opus route=runtime access=read-only' "$tmp/rt-out"
+grep -Fq "ROUTING iris harness=pi account=$rt_account route=runtime access=read-only" "$tmp/rt-out"
+grep -Fq 'ROUTING nora harness=claude route=native access=read-only' "$tmp/rt-out"
+grep -Fq 'RUNTIME doctor ok' "$tmp/rt-out"
+python3 -I -B - "$rt_proj/.quintet/runtime.json" "$rt_account" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1]))
+assert c == {'version': 1, 'main': {'harness': 'claude'}, 'agents': {
+    'felix': {'harness': 'codex', 'model': 'gpt-x', 'effort': 'high'},
+    'vera': {'harness': 'claude', 'model': 'opus'},
+    'iris': {'harness': 'pi', 'account': sys.argv[2]}}}, c
+PY
+[[ -x "$rt_proj/.quintet/runtime/quintet-rt" && -f "$rt_proj/.quintet/runtime/quintet_rt/cli.py" ]]
+for role in felix vera iris nora; do [[ -f "$rt_proj/.quintet/agents/$role.md" ]]; done
+# The launcher works from the install and agrees with the preview.
+"$rt_proj/.quintet/runtime/quintet-rt" --project "$rt_proj" plan felix > "$tmp/rt-plan"
+grep -Fq 'runtime' "$tmp/rt-plan"
+# Only the coordinator harness's instruction file carries the runtime section (once), with no polling.
+[[ "$(rt_runtime_block_count "$rt_proj/CLAUDE.md")" -eq 1 ]]
+grep -Fq 'quintet-rt dispatch' "$rt_proj/CLAUDE.md"
+grep -Fq 'quintet-rt wait' "$rt_proj/CLAUDE.md"
+grep -Fq 'never changes a role' "$rt_proj/CLAUDE.md"
+[[ "$(rt_runtime_block_count "$rt_proj/AGENTS.md")" -eq 0 ]]
+assert_absent 'quintet-rt' "$rt_proj/AGENTS.md"
+if grep -rlF 'quintet-rt' "$rt_proj/.claude/agents" "$rt_proj/.codex/agents" 2>/dev/null; then
+  echo "worker profiles must not carry runtime instructions" >&2; exit 1
+fi
+# Credentials: the account is a path only. No secret reached the output or the tree.
+if grep -rIlF 'CANARY-SECRET-TOKEN' "$rt_proj" "$tmp/rt-out" "$tmp/rt-err" "$HOME" 2>/dev/null; then
+  echo "credential contents leaked" >&2; exit 1
+fi
+[[ -z "$(find "$rt_proj" "$HOME" -name 'auth.json' | head -n1)" ]]
+[[ -z "$(find "$rt_proj/.quintet" -perm /o+w | head -n1)" ]]
+# Idempotent: a rerun changes nothing and adds no backups.
+snapshot_tree "$rt_proj" "$tmp/rt-first"
+snapshot_tree "$HOME" "$tmp/rt-first-home"
+rt_inst "${rt_args[@]}"
+[[ "$rt_rc" -eq 0 ]]
+snapshot_tree "$rt_proj" "$tmp/rt-second"
+snapshot_tree "$HOME" "$tmp/rt-second-home"
+diff -u "$tmp/rt-first" "$tmp/rt-second"
+diff -u "$tmp/rt-first-home" "$tmp/rt-second-home"
+[[ -z "$(find "$rt_proj" -name '*quintet-backup*' | head -n1)" ]]
+chmod 600 "$rt_account/auth.json" 2>/dev/null || true
+# Dry-run writes nothing even when a role routes through the runtime.
+rt_fresh
+snapshot_tree "$rt_proj" "$tmp/rt-dry-before"
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex --dry-run
+[[ "$rt_rc" -eq 0 ]]
+grep -Fq 'route=runtime' "$tmp/rt-out"
+snapshot_tree "$rt_proj" "$tmp/rt-dry-after"
+diff -u "$tmp/rt-dry-before" "$tmp/rt-dry-after"
+[[ -z "$(find "$HOME" -type f | head -n1)" ]]
+
+# Global scope: config under XDG config, runtime under XDG data; flags override environment.
+rt_fresh
+QUINTET_FELIX=pi QUINTET_VERA=pi rt_inst --harness claude --scope global --felix codex
+[[ "$rt_rc" -eq 0 ]]
+python3 -I -B - "$XDG_CONFIG_HOME/quintet/runtime.json" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1]))
+assert c['agents'] == {'felix': {'harness': 'codex'}, 'vera': {'harness': 'pi'}}, c
+PY
+[[ -x "$XDG_DATA_HOME/quintet/runtime/quintet-rt" && -f "$XDG_DATA_HOME/quintet/agents/felix.md" ]]
+[[ "$(rt_runtime_block_count "$HOME/.claude/CLAUDE.md")" -eq 1 ]]
+
+# A Codex coordinator gets the section in AGENTS.md (within its budget), preserving user text.
+rt_fresh
+printf '# Mine\nKeep this.\n' > "$rt_proj/AGENTS.md"
+rt_inst --harness codex --scope project --target "$rt_proj" --coordinator codex --vera claude --iris agy
+[[ "$rt_rc" -eq 0 ]]
+[[ "$(rt_runtime_block_count "$rt_proj/AGENTS.md")" -eq 1 ]]
+grep -Fqx 'Keep this.' "$rt_proj/AGENTS.md"
+[[ "$(wc -c < "$rt_proj/AGENTS.md")" -le 32768 ]]
+[[ ! -e "$rt_proj/CLAUDE.md" ]]
+
+# Explicit runtime request with every role native writes a main-only config; env works too.
+rt_fresh
+rt_inst --harness claude --scope project --target "$rt_proj" --with-runtime
+[[ "$rt_rc" -eq 0 && -f "$rt_proj/.quintet/runtime.json" && -x "$rt_proj/.quintet/runtime/quintet-rt" ]]
+python3 -I -B -c 'import json,sys; c=json.load(open(sys.argv[1])); assert c=={"version":1,"main":{"harness":"claude"}}, c' "$rt_proj/.quintet/runtime.json"
+rt_fresh
+QUINTET_WITH_RUNTIME=1 rt_inst --harness claude --scope project --target "$rt_proj"
+[[ "$rt_rc" -eq 0 && -f "$rt_proj/.quintet/runtime.json" ]]
+
+# Backups and rollback: an existing runtime.json is backed up and restored by --uninstall-runtime.
+rt_fresh
+mkdir -p "$rt_proj/.quintet"
+printf '{"version": 1, "main": {"harness": "claude"}, "agents": {"nora": {"harness": "codex"}}}\n' > "$rt_proj/.quintet/runtime.json"
+cp "$rt_proj/.quintet/runtime.json" "$tmp/rt-orig-config"
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -eq 0 ]]
+backup="$(find "$rt_proj/.quintet" -maxdepth 1 -name 'runtime.json.quintet-backup-*' | head -n1)"
+[[ -n "$backup" ]]
+cmp "$backup" "$tmp/rt-orig-config"
+if cmp -s "$rt_proj/.quintet/runtime.json" "$tmp/rt-orig-config"; then echo "config was not replaced" >&2; exit 1; fi
+rt_inst --scope project --target "$rt_proj" --uninstall-runtime
+[[ "$rt_rc" -eq 0 ]]
+cmp "$rt_proj/.quintet/runtime.json" "$tmp/rt-orig-config"
+[[ ! -e "$rt_proj/.quintet/runtime" && ! -e "$rt_proj/.quintet/agents" && ! -e "$rt_proj/.quintet/.quintet-runtime-manifest" ]]
+# The native install is untouched, and a second uninstall is a no-op.
+[[ -f "$rt_proj/CLAUDE.md" && -f "$rt_proj/.claude/agents/felix.md" ]]
+rt_inst --scope project --target "$rt_proj" --uninstall-runtime
+[[ "$rt_rc" -eq 0 ]]
+cmp "$rt_proj/.quintet/runtime.json" "$tmp/rt-orig-config"
+
+# Uninstall keeps files the user changed, and a user-edited config.
+rt_fresh
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -eq 0 ]]
+printf '# mine\n' >> "$rt_proj/.quintet/runtime/quintet_rt/cli.py"
+printf '\n' >> "$rt_proj/.quintet/runtime.json"
+printf 'user note\n' > "$rt_proj/.quintet/NOTES.txt"
+cp "$rt_proj/.quintet/runtime/quintet_rt/cli.py" "$tmp/rt-edited-cli"
+cp "$rt_proj/.quintet/runtime.json" "$tmp/rt-edited-config"
+rt_inst --scope project --target "$rt_proj" --uninstall-runtime
+[[ "$rt_rc" -eq 0 ]]
+cmp "$rt_proj/.quintet/runtime/quintet_rt/cli.py" "$tmp/rt-edited-cli"
+cmp "$rt_proj/.quintet/runtime.json" "$tmp/rt-edited-config"
+grep -Fqx 'user note' "$rt_proj/.quintet/NOTES.txt"
+[[ ! -e "$rt_proj/.quintet/runtime/quintet-rt" && ! -e "$rt_proj/.quintet/agents" ]]
+grep -Fq 'KEEP' "$tmp/rt-out"
+
+# A BLOCKED doctor does not pass silently: exit 3, config kept, a marker, and a rerun clears it.
+rt_fresh
+PATH="$tmp/rtblockbin:$rt_base_path" rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -eq 3 ]]
+grep -Fq 'RUNTIME BLOCKED' "$tmp/rt-out"
+grep -Fq 'PARTIAL' "$tmp/rt-out"
+assert_absent '^DONE$' "$tmp/rt-out"
+[[ -f "$rt_proj/.quintet/runtime.json" && -f "$rt_proj/.quintet/.quintet-runtime-blocked" ]]
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -eq 0 && ! -e "$rt_proj/.quintet/.quintet-runtime-blocked" ]]
+grep -Fqx 'DONE' "$tmp/rt-out"
+
+# Refuse symlinked targets; nothing is written through them.
+rt_fresh
+mkdir -p "$tmp/rt-elsewhere"
+ln -s "$tmp/rt-elsewhere" "$rt_proj/.quintet"
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -ne 0 ]]
+grep -Fq 'Refusing symlinked path' "$tmp/rt-err"
+[[ -z "$(find "$tmp/rt-elsewhere" -mindepth 1 | head -n1)" ]]
+rt_fresh
+mkdir -p "$rt_proj/.quintet"
+printf 'precious\n' > "$tmp/rt-precious"
+ln -s "$tmp/rt-precious" "$rt_proj/.quintet/runtime.json"
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -ne 0 ]]
+grep -Fqx 'precious' "$tmp/rt-precious"
+grep -Fq 'Refusing symlinked path' "$tmp/rt-err"
+
+# An Antigravity coordinator cannot take the runtime section (rule budget): fail closed, undo, explain.
+rt_fresh
+snapshot_tree "$rt_proj" "$tmp/rt-agy-before"
+rt_inst --harness antigravity --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -ne 0 ]]
+grep -Fq 'does not fit' "$tmp/rt-err"
+snapshot_tree "$rt_proj" "$tmp/rt-agy-after"
+diff -u "$tmp/rt-agy-before" "$tmp/rt-agy-after"
+# ...but Antigravity can be a worker harness.
+rt_fresh
+rt_inst --harness claude --scope project --target "$rt_proj" --vera agy
+[[ "$rt_rc" -eq 0 ]]
+grep -Fq 'ROUTING vera harness=agy route=runtime' "$tmp/rt-out"
+
+# Invalid input fails with status 2 before anything is written.
+rt_fresh
+snapshot_tree "$rt_proj" "$tmp/rt-bad-before"
+while IFS='|' read -r label args; do
+  # shellcheck disable=SC2086
+  rt_inst --harness claude --scope project --target "$rt_proj" $args
+  if [[ "$rt_rc" -ne 2 ]]; then printf 'expected status 2 for %s, got %s\n' "$label" "$rt_rc" >&2; exit 1; fi
+  snapshot_tree "$rt_proj" "$tmp/rt-bad-after"
+  diff -u "$tmp/rt-bad-before" "$tmp/rt-bad-after"
+  [[ -z "$(find "$HOME" \( -name 'runtime.json' -o -name 'quintet-rt' \) | head -n1)" ]]
+done <<'CASES'
+unknown harness|--felix bogus
+bad effort|--felix codex --effort felix=ultra
+relative account|--felix codex --account felix=rel/dir
+dotdot account|--felix codex --account felix=/a/../b
+unknown role|--model bogus=x
+missing equals|--effort felix
+coordinator outside harness|--coordinator pi
+CASES
+# Invalid environment values fail the same way.
+QUINTET_FELIX=bogus rt_inst --harness claude --scope project --target "$rt_proj"
+[[ "$rt_rc" -eq 2 ]]
+QUINTET_FELIX_EFFORT=ultra rt_inst --harness claude --scope project --target "$rt_proj"
+[[ "$rt_rc" -eq 2 ]]
+# Flags win over the environment.
+QUINTET_FELIX=codex rt_inst --harness claude --scope project --target "$rt_proj" --felix claude
+[[ "$rt_rc" -eq 0 && ! -e "$rt_proj/.quintet" ]]
+export PATH="$rt_base_path"
+unset QUINTET_RT_TESTING QUINTET_RT_FAKE_ADAPTER
+
+echo 'install E2E PASS: harnesses, workflow switching, scope, idempotence, settings, web, personality, legacy archive, codex, size limits, and heterogeneous runtime'

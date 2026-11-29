@@ -2,6 +2,7 @@
 """Smoke-test the keyboard-driven installer with a real pseudoterminal. Stdlib only."""
 from __future__ import annotations
 
+import json
 import os
 import pty
 import select
@@ -230,6 +231,71 @@ def test_rule_relocation_review(root: Path):
     assert saved.read_bytes() == original
 
 
+def test_runtime_routing(root: Path):
+    """Runtime submenu: preview, review, install and a validation error. Native defaults stay untouched."""
+    project = root / 'rt-project'
+    project.mkdir()
+    session = Session(root, '--tui', '--harness', 'pi', '--scope', 'project', '--target', str(project), '--no-web')
+    session.expect(b'Runtime routing: all native')
+    session.send(b'r')
+    session.expect(b'QUINTET  /  RUNTIME ROUTING')
+    session.expect(b'RUNTIME all roles native: no runtime files or runtime.json written')
+    # felix -> claude, with a model; then an invalid effort shows an error and a valid one clears it.
+    session.send(ARROW_DOWN + ENTER + ENTER)
+    session.expect(b'ROUTING felix harness=claude route=runtime access=write')
+    session.send(b'm')
+    session.expect(b'felix model [')
+    session.send(b'opus' + ENTER)
+    session.expect(b'ROUTING felix harness=claude model=opus route=runtime access=write')
+    session.send(b'e')
+    session.expect(b'felix effort [')
+    session.send(b'bogus' + ENTER)
+    session.expect(b'ERROR: Invalid runtime configuration')
+    session.send(b'e')
+    session.expect(b'felix effort [')
+    session.send(b'high' + ENTER)
+    session.expect(b'effort=high route=runtime access=write')
+    session.send(ESC)
+    session.expect(b'Runtime routing: configured')
+    assert not (project / '.quintet').exists()  # the preview writes nothing
+    session.send(ARROW_DOWN * 9 + ENTER)
+    session.expect(b'QUINTET  /  REVIEW')
+    session.expect(b'Routing')
+    session.expect(b'ROUTING felix harness=claude model=opus effort=high route=runtime access=write')
+    session.expect(b'ROUTING vera harness=pi route=native access=read-only')
+    assert not (project / '.quintet').exists()  # the review is a dry run
+    session.send(ENTER)
+    session.expect(b'DONE')
+    session.finish()
+    config = json.loads((project / '.quintet/runtime.json').read_text())
+    assert config['agents']['felix'] == {'harness': 'claude', 'model': 'opus', 'effort': 'high'}, config
+    assert os.access(project / '.quintet/runtime/quintet-rt', os.X_OK)
+    assert (project / '.quintet/agents/felix.md').is_file()
+    assert 'quintet-rt dispatch' in (project / 'AGENTS.md').read_text()
+
+
+def test_runtime_all_native_default(root: Path):
+    """Opening and leaving the runtime submenu without changes writes nothing and adds no routing text."""
+    project = root / 'rt-native'
+    project.mkdir()
+    session = Session(root, '--tui', '--harness', 'pi', '--scope', 'project', '--target', str(project), '--no-web')
+    session.expect(b'Runtime routing: all native')
+    session.send(b'r')
+    session.expect(b'QUINTET  /  RUNTIME ROUTING')
+    session.read_buffer = b''  # drop the first draw so only the redraw after Esc can match
+    session.send(ESC)
+    session.expect(b'Runtime routing: all native')
+    session.send(ARROW_DOWN * 9 + ENTER)
+    session.expect(b'QUINTET  /  REVIEW')
+    session.send(ENTER)
+    session.expect(b'DONE')
+    session.finish()
+    assert not (project / '.quintet').exists()
+    for path in project.rglob('*'):
+        if path.is_file():
+            assert 'quintet-rt' not in path.read_text(errors='replace'), path
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='quintet-tui-') as td:
         root = Path(td)
@@ -274,7 +340,28 @@ else:
     sys.exit(1)
 ''')
         pi.chmod(0o755)
+        # Deterministic sandbox for the runtime doctor: allows a write only into a --bind'ed target.
+        bwrap = bin_dir / 'bwrap'
+        bwrap.write_text('''#!/bin/sh
+for a; do last=$a; done
+w=0
+while [ $# -gt 0 ]; do
+  if [ "$1" = -- ]; then shift; break; fi
+  if [ "$1" = --bind ] && [ "$(cd "$2" 2>/dev/null && pwd -P)" = "$(cd "$last" 2>/dev/null && pwd -P)" ]; then w=1; fi
+  shift
+done
+[ "$w" = 1 ] && exec "$@"
+exit 1
+''')
+        bwrap.chmod(0o755)
         os.environ['PATH'] = f"{bin_dir}:{os.environ['PATH']}"
+        for key in list(os.environ):
+            if key.startswith('QUINTET_') and not key.startswith('QUINTET_RT_'):
+                del os.environ[key]
+        os.environ['QUINTET_RT_TESTING'] = '1'
+        os.environ['QUINTET_RT_FAKE_ADAPTER'] = '1'
+        os.environ['XDG_CONFIG_HOME'] = str(root / '.config')
+        os.environ['XDG_DATA_HOME'] = str(root / '.local/share')
         os.environ['HOME'] = str(root)
         os.environ['PI_CODING_AGENT_DIR'] = str(root / '.pi/agent')
         test_cancel(root)
@@ -285,6 +372,8 @@ else:
         test_antigravity_project(root)
         test_legacy_archive_review(root)
         test_rule_relocation_review(root)
+        test_runtime_routing(root)
+        test_runtime_all_native_default(root)
         installs = (root / 'pi-installs').read_text().splitlines()
         assert installs == [
             'install npm:@tintinweb/pi-subagents@0.26.3 --no-approve',
@@ -302,4 +391,4 @@ else:
             '  "widgetMode": "all"\n'
             '}\n'
         )
-    print('TUI E2E PASS: keyboard, review, workflow selection, scopes, web, legacy archive, and rule relocation')
+    print('TUI E2E PASS: keyboard, review, workflow selection, scopes, web, legacy archive, rule relocation, and runtime routing')
