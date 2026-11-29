@@ -40,6 +40,7 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
     chk = policy.check()
     if not chk["ok"]:
         raise Blocked("sandbox unavailable: %s" % chk["reason"])
+    policy.check_cwd(cwd)
     sid = state.new_id()
     fds = []
     try:
@@ -135,12 +136,14 @@ def run(store, sid):
         bw = policy.find_bwrap()
         if not bw:
             raise Blocked("bwrap disappeared; refusing to run unsandboxed")
-        git = policy.git_common_dir(meta["cwd"]) if meta["access"] == "write" else None
-        full = policy.sandbox_argv(meta["access"], meta["cwd"], bw, store.root, home, git) + list(argv)
+        git = policy.git_dirs(meta["cwd"]) if meta["access"] == "write" else None
+        env = policy.clean_env(cred, aenv)
+        expose = policy.exposure(argv, adapter.readonly_paths(), policy.masked_dirs(), env.get("PATH"))
+        full = policy.sandbox_argv(meta["access"], meta["cwd"], bw, store.root, home, git, expose) + list(argv)
         errlog = open(store.path(sid, "harness.stderr"), "ab")
         try:
             proc = subprocess.Popen(full, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errlog,
-                                    env=policy.clean_env(cred, aenv), cwd=meta["cwd"], start_new_session=True,
+                                    env=env, cwd=meta["cwd"], start_new_session=True,
                                     universal_newlines=True, encoding="utf-8", errors="replace", bufsize=1)
         finally:
             errlog.close()

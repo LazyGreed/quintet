@@ -2,6 +2,8 @@
 
 Contract (concrete adapters live in adapters/<harness>.py and expose `class Adapter(base.Adapter)`):
   * argv_env(spec) -> (argv, env): the prompt MUST NOT appear in argv; deliver it in drive().
+    HOME and other credential dirs are hidden inside the sandbox: the harness binary's install tree is
+    re-exposed read-only automatically; list anything else in readonly_paths().
     env holds only adapter extras; policy.clean_env adds the allowlist, HOME and the config-dir var.
   * drive(proc, spec, emit, cancel_event) blocks. proc.stdin/stdout are utf-8 text pipes of the
     sandboxed harness. Call emit({"type": ...}) with normalized events (never session.finished) and
@@ -60,6 +62,11 @@ class Adapter:
     def tool_restriction(self, access):
         """'enforced' | 'advisory' | 'none': whether the harness itself restricts tools for this access."""
         return "none"
+
+    def readonly_paths(self):
+        """Extra absolute paths (may start with ~) the harness must READ at runtime besides its executable tree
+        (which the runtime resolves itself). HOME is hidden from workers, so anything under it must be listed."""
+        return []
 
     def argv_env(self, spec):
         raise NotImplementedError

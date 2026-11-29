@@ -100,10 +100,12 @@ def load(project, env=None):
 
 
 def guard_cwd(project, cwd, access, env=None):
-    """Config is operator-owned: refuse when a config file lies inside the worker cwd.
-    Existing files are refused for every role; not-yet-existing candidates only for write roles."""
+    """Config is operator-owned: a write role must not have a config path (existing or not) inside its cwd.
+    Read-only roles may use such a cwd; the sandbox exposes it read-only."""
+    if access != "write":
+        return
     for path in config_paths(project, env):
-        if policy.inside(path, cwd) and (os.path.exists(path) or access == "write"):
+        if policy.inside(path, cwd):
             raise ConfigError("config path %s is inside the worker cwd %s; configs are operator-owned" % (path, cwd))
 
 

@@ -103,9 +103,10 @@ def _plan(cfg, role, cwd, root):
     out.update(binding=b, argv=list(argv), prompt_delivery="adapter protocol (stdin); never argv",
                env_keys=sorted(policy.clean_env(cred, aenv)),
                effort_supported=(b["effort"] is None or b["effort"] in adapter.harness_effort_map()),
-               sandbox_argv=policy.sandbox_argv(access, cwd, bw, root, "<scratch-home>",
-                                                policy.git_common_dir(cwd) if access == "write" else None)
-               if bw else None)
+               sandbox_argv=policy.sandbox_argv(
+                   access, cwd, bw, root, "<scratch-home>", policy.git_dirs(cwd) if access == "write" else None,
+                   policy.exposure(argv, adapter.readonly_paths(), policy.masked_dirs(),
+                                   policy.clean_env(cred, aenv).get("PATH"))) if bw else None)
     return out
 
 
@@ -130,11 +131,15 @@ def _doctor(project, cfg, srcs, cfg_error):
     return {"platform": platform.platform(), "python": platform.python_version(), "sandbox": chk,
             "config": {"sources": srcs, "error": cfg_error, "effective": cfg}, "adapters": ad, "matrix": matrix,
             "dispatch_ready": bool(chk["ok"] and not cfg_error),
+            "warnings": ["TEST MODE: QUINTET_RT_TESTING and QUINTET_RT_FAKE_ADAPTER are set; every harness is the "
+                         "scripted fake, NOT a real model. Never use this for real work."]
+            if adapters.fake_enabled() else [],
             "in_worker": bool(os.environ.get("QUINTET_WORKER"))}
 
 
 def _doctor_text(r):
-    L = ["sandbox: %s%s" % ("ok" if r["sandbox"]["ok"] else "BLOCKED", "" if r["sandbox"]["ok"] else " - " + r["sandbox"]["reason"]),
+    L = ["WARNING: " + w for w in r["warnings"]]
+    L += ["sandbox: %s%s" % ("ok" if r["sandbox"]["ok"] else "BLOCKED", "" if r["sandbox"]["ok"] else " - " + r["sandbox"]["reason"]),
          "config: %s" % (r["config"]["error"] or ", ".join(r["config"]["sources"]) or "none (native-only)")]
     for h, a in r["adapters"].items():
         L.append("adapter %s: %s" % (h, "installed, probe=%s" % json.dumps(a.get("probe")) if a["installed"] else a["reason"]))

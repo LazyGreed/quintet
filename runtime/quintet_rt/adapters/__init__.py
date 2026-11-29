@@ -6,11 +6,15 @@ from ..config import HARNESSES
 from ..policy import Blocked
 
 
+def fake_enabled():
+    """Hermetic test switch: every harness name uses the scripted fake. Needs both variables; doctor warns."""
+    return os.environ.get("QUINTET_RT_TESTING") == "1" and os.environ.get("QUINTET_RT_FAKE_ADAPTER") == "1"
+
+
 def get(harness):
     if harness not in HARNESSES:
         raise Blocked("unknown harness %r" % (harness,))
-    # Hermetic test switch, set by the operator environment only: every harness name uses the scripted fake.
-    if os.environ.get("QUINTET_RT_FAKE_ADAPTER") == "1":
+    if fake_enabled():
         from . import fake
         return fake.Adapter(harness)
     try:

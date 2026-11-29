@@ -1,4 +1,10 @@
-"""Hermetic tests for runtime/quintet_rt (fake adapter, temp dirs, no network, no real harnesses)."""
+"""Hermetic tests for runtime/quintet_rt (fake adapter, temp dirs, no network, no real harnesses).
+
+Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_rt_core.py' -v
+unittest imports this file before it can disable bytecode, so without PYTHONDONTWRITEBYTECODE=1 a
+tests/__pycache__ appears (untracked); delete it before any clean-worktree or ownership check.
+The tests never touch the real HOME: HOME is a temp dir, and the sandbox masks it like the real one.
+"""
 import io
 import itertools
 import json
@@ -46,10 +52,11 @@ class Base(unittest.TestCase):
         self.project = os.path.join(self.tmp, "project")
         self.xdg = os.path.join(self.tmp, "xdg")
         self.state = os.path.join(self.tmp, "state")
-        for d in (self.project, self.xdg):
+        self.home = os.path.join(self.tmp, "home")
+        for d in (self.project, self.xdg, self.home):
             os.makedirs(d)
-        env = {"QUINTET_STATE_DIR": self.state, "QUINTET_RT_FAKE_ADAPTER": "1", "XDG_CONFIG_HOME": self.xdg,
-               "QUINTET_RT_GRACE": "0.5"}
+        env = {"QUINTET_STATE_DIR": self.state, "QUINTET_RT_TESTING": "1", "QUINTET_RT_FAKE_ADAPTER": "1",
+               "XDG_CONFIG_HOME": self.xdg, "QUINTET_RT_GRACE": "0.5", "HOME": self.home}
         p = mock.patch.dict(os.environ, env)
         p.start()
         self.addCleanup(p.stop)
@@ -208,21 +215,33 @@ class ConfigTests(Base):
         code, data = self.rt("plan", "felix")
         self.assertEqual((code, data["route"]), (0, "native"))
 
-    def test_config_inside_worker_cwd_refused(self):
+    def test_config_inside_worker_cwd_refused_for_write_roles_only(self):
         self.default_config()
-        # project root is the cwd: the project config lives inside it
-        code, data = self.rt("dispatch", "vera", "--cwd", self.project, "--brief", self.brief("x"))
+        # write role: the project config lives inside the cwd, refused
+        code, data = self.rt("dispatch", "felix", "--cwd", self.project, "--brief", self.brief("x"))
         self.assertEqual(code, 2, data)
         self.assertIn("operator-owned", data["error"])
-        # write role refuses even when the candidate config path does not exist yet
-        os.remove(os.path.join(self.project, ".quintet", "runtime.json"))
+        # ... and also when the candidate config path does not exist yet
+        cfgfile = os.path.join(self.project, ".quintet", "runtime.json")
+        saved = open(cfgfile).read()
+        os.remove(cfgfile)
         with self.assertRaises(config.ConfigError):
             config.guard_cwd(self.project, self.project, "write")
-        config.guard_cwd(self.project, self.project, "read")  # nothing to protect for a read-only role
-        # global config dir inside the cwd
+        # global config dir inside the cwd, write role
         self.write_config("claude", {"felix": {"harness": "codex"}}, where="global")
         with self.assertRaises(config.ConfigError):
-            config.guard_cwd(self.project, self.tmp, "read")
+            config.guard_cwd(self.project, self.tmp, "write")
+        # read-only roles may use the project root: the config is visible but read-only in the sandbox
+        for role in ("vera", "iris", "nora"):
+            config.guard_cwd(self.project, self.project, "read")
+        os.makedirs(os.path.dirname(cfgfile), exist_ok=True)
+        open(cfgfile, "w").write(saved)
+        sid = self.run_to_end("vera", "@fake write %s\n@fake sh cat %s\n@fake result seen" % (cfgfile, cfgfile), self.project)
+        self.assertEqual(self.meta(sid)["status"], "completed")
+        if HAVE_BWRAP:
+            self.assertEqual(self.tools(sid)["write:" + cfgfile], "denied")
+            self.assertEqual(self.tools(sid)["sh"], "ok")  # readable
+        self.assertEqual(open(cfgfile).read(), saved)
 
     def test_effort_unsupported_fails_closed_and_missing_adapter_blocks(self):
         self.write_config("claude", {"vera": {"harness": "pi", "effort": "high"}})
@@ -471,6 +490,8 @@ class SessionTests(Base):
         self.assertEqual((code, plan["route"], plan["access"]), (0, "runtime", "write"))
         self.assertIn("git_policy", plan)
         self.assertIn("--ro-bind", plan["sandbox_argv"])
+        sb = plan["sandbox_argv"]
+        self.assertEqual(sb[sb.index("--tmpfs", sb.index("/tmp") + 1) + 1], self.home)  # HOME hidden behind a tmpfs
         self.assertIn("QUINTET_WORKER", plan["env_keys"])
         self.assertNotIn("SECRET_TOKEN", plan["env_keys"])
         self.assertNotIn("s3cr3t-value", json.dumps(plan))
@@ -486,6 +507,18 @@ class SessionTests(Base):
             self.assertIn(k, row)
         self.assertIn("read-only", row["filesystem_restriction"])
         self.assertIn("sandbox: ok", self.rt("doctor")[1])
+        self.assertIn("TEST MODE", r["warnings"][0])
+        self.assertIn("WARNING: TEST MODE", self.rt("doctor")[1].splitlines()[0])
+
+    def test_fake_adapter_requires_testing_flag(self):
+        self.assertTrue(adapters.fake_enabled())
+        for drop in ("QUINTET_RT_TESTING", "QUINTET_RT_FAKE_ADAPTER"):
+            with mock.patch.dict(os.environ):
+                os.environ.pop(drop)
+                self.assertFalse(adapters.fake_enabled(), drop)
+                out = io.StringIO()
+                cli.main(["--project", self.project, "doctor", "--json"], out)
+                self.assertEqual(json.loads(out.getvalue())["warnings"], [])
 
 
 @unittest.skipUnless(HAVE_BWRAP, "bubblewrap unavailable")
@@ -506,6 +539,203 @@ class PolicyTests(Base):
             g("worktree", "add", "-q", "-b", n, os.path.join(self.tmp, n))
             wts.append(os.path.join(self.tmp, n))
         return repo, wts[0], wts[1]
+
+    def plant_home(self):
+        for rel, data in ((".ssh/id_x", "ssh-secret"), (".codex/auth.json", "codex-secret"),
+                          (".claude/.credentials.json", "claude-secret")):
+            path = os.path.join(self.home, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(data)
+        return [os.path.join(self.home, r) for r in (".ssh/id_x", ".codex/auth.json", ".claude/.credentials.json")]
+
+    def test_home_credentials_are_hidden_from_every_role_but_cwd_is_readable(self):
+        secrets = self.plant_home()
+        repo, wt1, _ = self.git_worktrees()
+        with open(os.path.join(wt1, "readme.txt"), "w") as f:
+            f.write("hello")
+        script = "\n".join(["@fake sh cat " + p for p in secrets] + [
+            "@fake sh cat " + os.path.join(wt1, "readme.txt"), "@fake ls " + self.home, "@fake ls " + wt1,
+            "@fake env HOME"])
+        for role in ("vera", "iris", "nora", "felix"):
+            extra = ("--stream", "hh") if role == "felix" else ()
+            sid = self.run_to_end(role, script, wt1, *extra)
+            self.assertEqual(self.meta(sid)["status"], "completed", role)
+            t = [e for e in self.evs(sid) if e["type"] == "tool"]
+            self.assertEqual([e["status"] for e in t[:3]], ["exit=1"] * 3, (role, t))  # cannot read any secret
+            self.assertEqual(t[3]["status"], "ok", role)  # cwd file is readable
+            texts = self.texts(sid)
+            self.assertIn("ls ", texts, role)  # HOME is an empty tmpfs: no .ssh/.codex/.claude listed
+            self.assertTrue(any(x.startswith("ls ") and "readme.txt" in x for x in texts), role)
+            self.assertIn("env HOME=/tmp/qhome", texts)
+        for p in secrets:  # host files untouched
+            self.assertTrue(os.path.isfile(p))
+
+    def test_cwd_containing_home_is_refused(self):
+        for cwd in (self.home, self.tmp):
+            for role in ("vera", "felix"):
+                code, data = self.rt("dispatch", role, "--cwd", cwd, "--brief", self.brief("x"), "--stream", "z")
+                # self.tmp also holds the state dir and config, which other guards refuse first (exit 2 or 3)
+                self.assertEqual(code, 3 if cwd == self.home else code, (role, cwd, data))
+                self.assertIn(code, (2, 3), (role, cwd, data))
+                if cwd == self.home:
+                    self.assertIn("credentials", data["reason"])
+        with self.assertRaises(policy.Blocked):  # enforced in sandbox_argv itself, not only at dispatch
+            policy.sandbox_argv("read", self.tmp, "bwrap", home=self.home)
+
+    def run_in_sandbox(self, access, cwd, cmd, expose=(), git=None):
+        argv = policy.sandbox_argv(access, cwd, policy.find_bwrap(), None, None, git, expose, home=self.home) + cmd
+        return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env={"PATH": os.environ["PATH"]}, timeout=30)
+
+    def test_harness_install_tree_is_reexposed_read_only_and_nothing_else(self):
+        self.plant_home()
+        real = os.path.join(self.home, ".local/share/fakeh/bin")
+        os.makedirs(real)
+        os.makedirs(os.path.join(self.home, ".local/bin"))
+        os.makedirs(os.path.join(self.home, ".local/share/other"))
+        open(os.path.join(self.home, ".local/share/other/secret"), "w").write("s")
+        os.makedirs(os.path.join(self.home, ".local/share/fakeh/lib"))
+        open(os.path.join(self.home, ".local/share/fakeh/lib/data"), "w").write("libdata")
+        exe = os.path.join(real, "fakeh")
+        with open(exe, "w") as f:
+            f.write("#!/bin/sh\necho ran:$(cat \"$(dirname \"$(readlink -f \"$0\")\")/../lib/data\")\n")
+        os.chmod(exe, 0o755)
+        link = os.path.join(self.home, ".local/bin/fakeh")
+        os.symlink(exe, link)
+        masks = policy.masked_dirs(self.home)
+        self.assertEqual(masks[0], self.home)
+        exp = policy.exposure([link], [], masks)
+        self.assertIn(os.path.join(self.home, ".local/bin"), exp)
+        self.assertIn(os.path.join(self.home, ".local/share/fakeh"), exp)
+        for broad in (self.home, os.path.join(self.home, ".local"), os.path.join(self.home, ".local/share")):
+            self.assertNotIn(broad, exp)
+        cwd = self.cwd()
+        r = self.run_in_sandbox("read", cwd, [link], exp)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, b"ran:libdata"), r.stderr)
+        for cmd in (["cat", self.home + "/.ssh/id_x"], ["cat", self.home + "/.codex/auth.json"],
+                    ["cat", self.home + "/.local/share/other/secret"]):
+            self.assertNotEqual(self.run_in_sandbox("read", cwd, cmd, exp).returncode, 0, cmd)
+        r = self.run_in_sandbox("read", cwd, ["/bin/sh", "-c", 'echo x > "$0"', real + "/new"], exp)
+        self.assertNotEqual(r.returncode, 0)  # exposed tree is read-only
+        self.assertFalse(os.path.exists(real + "/new"))
+        # without exposure the binary is gone
+        self.assertNotEqual(self.run_in_sandbox("read", cwd, [link], []).returncode, 0)
+
+    def test_interpreter_via_env_shebang_and_adapter_readonly_paths(self):
+        node = os.path.join(self.home, ".nvm/versions/node/v1/bin")
+        os.makedirs(node)
+        interp = os.path.join(node, "fakeinterp")
+        with open(interp, "w") as f:
+            f.write("#!/bin/sh\necho interp-ok\n")
+        os.chmod(interp, 0o755)
+        os.makedirs(os.path.join(self.home, "tools"))
+        script = os.path.join(self.home, "tools/cli.js")
+        with open(script, "w") as f:
+            f.write("#!/usr/bin/env fakeinterp\n")
+        os.chmod(script, 0o755)
+        extra = os.path.join(self.home, ".config/harness")
+        os.makedirs(extra)
+        open(os.path.join(extra, "models.json"), "w").write("m")
+        path = node + os.pathsep + os.environ["PATH"]
+        exp = policy.exposure([script], ["~/.config/harness", extra], policy.masked_dirs(self.home), path)
+        self.assertIn(os.path.join(self.home, ".nvm/versions/node/v1"), exp)
+        self.assertIn(os.path.join(self.home, "tools"), exp)
+        self.assertIn(extra, exp)
+        self.assertEqual(len(exp), len(set(exp)))
+        r = subprocess.run(policy.sandbox_argv("read", self.cwd(), policy.find_bwrap(), None, None, None, exp,
+                                               home=self.home) + [script], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, env={"PATH": path}, timeout=30)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, b"interp-ok"), r.stderr)
+        self.assertEqual(adapters.get("pi").readonly_paths(), [])  # default is empty
+
+    def git_attack_script(self, repo, wt):
+        common = os.path.join(repo, ".git")
+        gitdir = os.path.join(common, "worktrees", os.path.basename(wt))
+        return common, gitdir
+
+    def test_felix_git_worktree_commit_works_but_hooks_config_and_pointers_are_read_only(self):
+        repo, wt1, wt2 = self.git_worktrees()
+        common, gitdir = self.git_attack_script(repo, wt1)
+        cfg_before = open(os.path.join(common, "config")).read()
+        ident = "git -c user.name=t -c user.email=t@t"
+        script = "\n".join([
+            "@fake write %s/a.txt" % wt1,
+            "@fake sh git add a.txt",
+            "@fake sh %s commit -q -m c1" % ident,
+            "@fake write %s/hooks/pre-commit" % common,
+            "@fake write %s/hooks/post-commit" % common,
+            "@fake write %s/config" % common,
+            "@fake sh git config evil.key v",
+            "@fake sh git config --worktree evil.key v",
+            "@fake write %s/info/exclude" % common,
+            "@fake write %s/packed-refs" % common,
+            "@fake write %s/commondir" % gitdir,
+            "@fake write %s/gitdir" % gitdir,
+            "@fake write %s/config.worktree" % gitdir,
+            "@fake write %s/.git" % wt1,
+            "@fake write %s/HEAD" % common,
+            "@fake write %s/refs/heads/other-branch" % common,
+        ])
+        sid = self.run_to_end("felix", script, wt1, "--stream", "git1")
+        self.assertEqual(self.meta(sid)["status"], "completed", self.evs(sid))
+        evs = [(e["name"], e["status"]) for e in self.evs(sid) if e["type"] == "tool"]
+        got = dict(evs)
+        self.assertEqual(got["write:%s/a.txt" % wt1], "ok")
+        self.assertEqual(evs[1:3], [("sh", "ok"), ("sh", "ok")], "git add + git commit must work")
+        for denied in ("hooks/pre-commit", "hooks/post-commit", "config", "info/exclude", "packed-refs", "HEAD"):
+            self.assertEqual(got["write:%s/%s" % (common, denied)], "denied", denied)
+        for denied in ("commondir", "gitdir"):
+            self.assertEqual(got["write:%s/%s" % (gitdir, denied)], "denied", denied)
+        # config.worktree does not exist, so it cannot be pre-protected; git only reads it when
+        # extensions.worktreeConfig is on, which needs a write to the read-only common config (see below)
+        self.assertEqual(got["write:%s/config.worktree" % gitdir], "ok")
+        os.remove(os.path.join(gitdir, "config.worktree"))
+        self.assertEqual(got["write:%s/.git" % wt1], "denied")
+        shs = [st for n, st in evs if n == "sh"]
+        self.assertNotEqual(shs[2], "ok", "git config must fail")
+        self.assertNotEqual(shs[3], "ok", "git config --worktree must fail")
+        # host-side facts
+        self.assertEqual(open(os.path.join(common, "config")).read(), cfg_before)
+        self.assertFalse(os.path.exists(os.path.join(common, "hooks", "pre-commit")))
+        self.assertFalse(os.path.exists(os.path.join(common, "hooks", "post-commit")))
+        self.assertTrue(open(os.path.join(wt1, ".git")).read().startswith("gitdir: "))
+        subj = subprocess.run(["git", "-C", wt1, "log", "--format=%s", "-1"], stdout=subprocess.PIPE).stdout.decode().strip()
+        self.assertEqual(subj, "c1")
+        self.assertEqual(subprocess.run(["git", "-C", repo, "config", "--get", "evil.key"],
+                                        stdout=subprocess.PIPE).stdout, b"")
+        # documented non-enforcement: other refs sit under the shared refs/ and stay writable
+        self.assertEqual(got["write:%s/refs/heads/other-branch" % common], "ok")
+        self.assertIn("worktrees/<id>", policy.GIT_POLICY)
+        # when a config.worktree already exists it is forced read-only
+        cw = os.path.join(gitdir, "config.worktree")
+        open(cw, "w").write("[core]\n")
+        sid = self.run_to_end("felix", "@fake write %s" % cw, wt1, "--stream", "git1")
+        self.assertEqual(self.tools(sid)["write:" + cw], "denied")
+        self.assertEqual(open(cw).read(), "[core]\n")
+
+    def test_felix_in_plain_checkout_cannot_touch_hooks_or_config(self):
+        repo = os.path.join(self.tmp, "plain")
+        os.makedirs(repo)
+        run = lambda *a: subprocess.run(("git", "-c", "user.name=t", "-c", "user.email=t@t") + a, cwd=repo, check=True,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        run("init", "-q", "-b", "main")
+        run("commit", "-q", "--allow-empty", "-m", "init")
+        cfg_before = open(os.path.join(repo, ".git/config")).read()
+        script = "\n".join(["@fake write %s/f.txt" % repo, "@fake sh git add f.txt",
+                             "@fake sh git -c user.name=t -c user.email=t@t commit -q -m c2",
+                             "@fake write %s/.git/hooks/pre-commit" % repo, "@fake write %s/.git/config" % repo,
+                             "@fake sh git config evil.key v", "@fake write %s/.git/info/exclude" % repo])
+        sid = self.run_to_end("felix", script, repo, "--stream", "plain")
+        evs = [(e["name"], e["status"]) for e in self.evs(sid) if e["type"] == "tool"]
+        self.assertEqual(evs[:3], [("write:%s/f.txt" % repo, "ok"), ("sh", "ok"), ("sh", "ok")])
+        self.assertEqual([st for _, st in evs[3:]][:2], ["denied", "denied"])
+        self.assertNotEqual(evs[5][1], "ok")
+        self.assertEqual(evs[6][1], "denied")
+        self.assertEqual(open(os.path.join(repo, ".git/config")).read(), cfg_before)
+        self.assertFalse(os.path.exists(os.path.join(repo, ".git/hooks/pre-commit")))
+        self.assertEqual(subprocess.run(["git", "-C", repo, "log", "--format=%s", "-1"],
+                                        stdout=subprocess.PIPE).stdout.decode().strip(), "c2")
 
     def test_sandbox_probe_ok(self):
         r = policy.check()
