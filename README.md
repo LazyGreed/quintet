@@ -139,6 +139,31 @@ explicit approval in both workflows.
   supports protocol-based ReLU audits, read-only checkpoint inspection, and
   explicitly requested diagnosis or reversible edits on safe copies.
 
+## Heterogeneous runtime
+
+Optional. By default every role is a native subagent of the coordinator's own
+harness, and nothing below applies. The runtime, `quintet-rt`, lets a role run on
+a different harness (`pi`, `claude`, `codex`, `agy`), model, effort or account
+than the coordinator, for example Claude Code coordinating with Felix on Pi. It
+needs Linux and `bwrap`; workers run in a sandbox that fails closed. Native-only
+installs are unchanged.
+
+```sh
+./install.sh --harness claude --scope global --coordinator claude --felix pi --vera codex --no-tui
+~/.local/share/quintet/runtime/quintet-rt doctor
+~/.local/share/quintet/runtime/quintet-rt dispatch --help
+~/.local/share/quintet/runtime/quintet-rt status
+./install.sh --uninstall-runtime --scope global
+```
+
+`doctor` makes no model calls. Roles you do not name stay native. Operator
+guide: [runtime/README.md](runtime/README.md). Design and limits:
+[architecture](docs/runtime-architecture.md),
+[security](docs/runtime-security.md),
+[compatibility and installer](docs/runtime-compatibility.md),
+[testing and benchmarks](docs/runtime-testing-and-benchmarks.md),
+[known limitations](docs/runtime-limitations.md).
+
 ## Checks
 
 ```sh
@@ -161,4 +186,5 @@ comparison is pending. [Evaluation protocol](docs/workflow.md#v2-evaluation)
 - [Model and effort guide](docs/model-guide.md)
 - [Shared coordinator contract](AGENTS.md) and [worker profiles](agents/)
 - [Skills](skills/)
+- [Heterogeneous runtime guide](runtime/README.md) and [architecture](docs/runtime-architecture.md); [decisions](docs/adr/)
 - [Research lineage and acknowledgements](docs/references.md)
