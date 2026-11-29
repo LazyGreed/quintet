@@ -75,7 +75,7 @@ class Adapter(base.Adapter):
         return "advisory"
 
     def argv_env(self, spec):
-        return [sys.executable, "-I", "-c", CHILD], {"FAKE_CONFIG_DIR": spec.scratch_home}
+        return [sys.executable, "-I", "-B", "-c", CHILD], {"FAKE_CONFIG_DIR": spec.scratch_home}
 
     def drive(self, proc, spec, emit, cancel_event):
         proc.stdin.write(json.dumps({"prompt": spec.prompt, "resume_id": spec.resume_id}) + "\n")

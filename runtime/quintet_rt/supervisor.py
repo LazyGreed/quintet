@@ -55,7 +55,7 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
         store.create(sid, meta, prompt)
         log = open(store.path(sid, "supervisor.log"), "ab")
         try:
-            proc = subprocess.Popen([sys.executable, "-I", "-c", BOOT, RT_DIR, store.root, sid],
+            proc = subprocess.Popen([sys.executable, "-I", "-B", "-c", BOOT, RT_DIR, store.root, sid],
                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=store.root,
                                     start_new_session=True, pass_fds=fds)
         except OSError as e:

@@ -12,6 +12,7 @@ import time
 import unittest
 from unittest import mock
 
+sys.dont_write_bytecode = True  # never litter the source tree (the checkout must stay clean)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "runtime"))
 
@@ -687,11 +688,12 @@ class StaticTests(unittest.TestCase):
     def test_launcher_is_executable_and_runs(self):
         launcher = os.path.join(ROOT, "runtime", "quintet-rt")
         self.assertTrue(os.access(launcher, os.X_OK))
+        nobc = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
         r = subprocess.run([launcher, "doctor", "--json", "--project", self.tmpdir()], stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE)
+                           stderr=subprocess.PIPE, env=nobc)
         self.assertEqual(r.returncode, 2, r.stderr)  # --project is a global option: argparse usage error
         r = subprocess.run([launcher, "--project", self.tmpdir(), "doctor", "--json"], stdout=subprocess.PIPE,
-                           env=dict(os.environ, XDG_CONFIG_HOME=self.tmpdir(), QUINTET_STATE_DIR=self.tmpdir()))
+                           env=dict(nobc, XDG_CONFIG_HOME=self.tmpdir(), QUINTET_STATE_DIR=self.tmpdir()))
         self.assertEqual(r.returncode, 0)
         self.assertIn("sandbox", json.loads(r.stdout))
 
