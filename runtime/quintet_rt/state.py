@@ -1,0 +1,134 @@
+"""Session store: per-project 0700 state dir, atomic session.json, flock leases, pid identity tokens."""
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import subprocess
+import time
+
+from .events import TERMINAL
+from .policy import Blocked
+
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
+
+
+def digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def state_dir(project, env=None):
+    env = os.environ if env is None else env
+    if env.get("QUINTET_STATE_DIR"):
+        root = os.path.abspath(env["QUINTET_STATE_DIR"])
+    else:
+        base = env.get("XDG_STATE_HOME") or ""
+        if not os.path.isabs(base):
+            base = os.path.join(os.path.expanduser("~"), ".local", "state")
+        root = os.path.join(base, "quintet", digest(os.path.realpath(project)))
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    os.chmod(root, 0o700)
+    if os.stat(root).st_uid != os.geteuid():
+        raise Blocked("state dir %s is not owned by the current user" % root)
+    return os.path.realpath(root)
+
+
+def pid_token(pid):
+    """Process identity (start time). None if the pid is gone or a zombie."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            data = f.read()
+        rest = data[data.rindex(")") + 2:].split()
+        return None if rest[0] in ("Z", "X") else rest[19]
+    except (OSError, ValueError, IndexError):
+        pass
+    try:  # no /proc: fall back to ps
+        out = subprocess.run(["ps", "-o", "stat=", "-o", "lstart=", "-p", str(pid)],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode().split(None, 1)
+        return out[1].strip() if len(out) == 2 and not out[0].startswith("Z") else None
+    except OSError:
+        return None
+
+
+def new_id():
+    return "%s-%s" % (time.strftime("%Y%m%dT%H%M%S", time.gmtime()), secrets.token_hex(3))
+
+
+class Store:
+    def __init__(self, root):
+        self.root = root
+        os.makedirs(os.path.join(root, "sessions"), mode=0o700, exist_ok=True)
+        os.makedirs(os.path.join(root, "leases"), mode=0o700, exist_ok=True)
+
+    def sdir(self, sid):
+        if not ID_RE.match(sid or ""):
+            raise ValueError("invalid session id %r" % (sid,))
+        return os.path.join(self.root, "sessions", sid)
+
+    def path(self, sid, name):
+        return os.path.join(self.sdir(sid), name)
+
+    def ids(self):
+        return sorted(os.listdir(os.path.join(self.root, "sessions")))
+
+    def create(self, sid, meta, prompt):
+        d = self.sdir(sid)
+        os.mkdir(d, 0o700)
+        fd = os.open(os.path.join(d, "prompt.txt"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(prompt)
+        self.write(sid, meta)
+
+    def read(self, sid):
+        try:
+            with open(self.path(sid, "session.json")) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            raise ValueError("unknown session %r" % sid)
+
+    def write(self, sid, meta):
+        p = self.path(sid, "session.json")
+        tmp = p + ".tmp.%d" % os.getpid()
+        with open(tmp, "w") as f:
+            json.dump(meta, f, indent=1, sort_keys=True)
+        os.replace(tmp, p)  # atomic
+
+    @contextlib.contextmanager
+    def locked(self, sid):
+        fd = os.open(self.path(sid, "lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def update(self, sid, **kw):
+        with self.locked(sid):
+            meta = self.read(sid)
+            meta.update(kw)
+            self.write(sid, meta)
+            return meta
+
+    def alive(self, meta):
+        sup = meta.get("supervisor")
+        return bool(sup) and pid_token(sup["pid"]) == sup["token"]
+
+    def lease(self, name, sid):
+        """Exclusive flock lease. The supervisor inherits the fd, so a dead supervisor frees it."""
+        path = os.path.join(self.root, "leases", name + ".lock")
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            holder = os.read(fd, 100).decode(errors="replace").strip() or "unknown"
+            os.close(fd)
+            raise Blocked("duplicate dispatch: lease %s is held by live session %s" % (name, holder))
+        os.ftruncate(fd, 0)
+        os.write(fd, sid.encode())
+        return fd
+
+
+def is_terminal(meta):
+    return meta.get("status") in TERMINAL

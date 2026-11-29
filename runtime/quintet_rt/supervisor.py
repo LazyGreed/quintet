@@ -1,0 +1,329 @@
+"""Per-session supervisor: dispatch, run (the detached process), cancel, reconcile, wait.
+
+No daemon: `dispatch` starts one detached supervisor per session; it exits when the session ends.
+"""
+import calendar
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+from . import adapters, config, events, policy, state
+from .adapters.base import RunSpec
+from .policy import Blocked
+
+GRACE = float(os.environ.get("QUINTET_RT_GRACE", "5"))  # seconds between graceful, SIGTERM, SIGKILL
+BOOT = ("import sys; sys.path.insert(0, sys.argv[1]); "
+        "from quintet_rt import supervisor; supervisor.main(sys.argv[2], sys.argv[3])")
+RT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, owned=(),
+                  resume_of=None, resume_id=None):
+    """Gate (fail closed), take leases, record the session and spawn its detached supervisor."""
+    access = config.ACCESS[role]
+    adapter = adapters.get(binding["harness"])
+    if resume_id and not adapter.capabilities().get("resume"):
+        raise Blocked("harness %s adapter cannot resume sessions" % binding["harness"])
+    if binding["effort"] and binding["effort"] not in adapter.harness_effort_map():
+        raise Blocked("harness %s does not support effort %r" % (binding["harness"], binding["effort"]))
+    acct = binding["account"]
+    if acct and not os.path.isdir(acct):
+        raise config.ConfigError("account dir %s does not exist" % acct)
+    for p in (acct, store.root):
+        if p and policy.inside(p, cwd):
+            raise Blocked("operator-owned path %s lies inside the worker cwd" % p)
+    if policy.inside(cwd, store.root):
+        raise Blocked("worker cwd lies inside the state dir")
+    chk = policy.check()
+    if not chk["ok"]:
+        raise Blocked("sandbox unavailable: %s" % chk["reason"])
+    sid = state.new_id()
+    fds = []
+    try:
+        if access == "write":
+            fds.append(store.lease("cwd-" + state.digest(os.path.realpath(cwd)), sid))
+            if stream:
+                fds.append(store.lease("stream-%s-%s" % (role, state.digest(stream)), sid))
+        meta = {"id": sid, "role": role, "access": access, "stream": stream, "harness": binding["harness"],
+                "model": binding["model"], "effort": binding["effort"], "account": acct, "cwd": cwd,
+                "owned_paths": list(owned), "timeout": timeout, "resume_of": resume_of, "resume_id": resume_id,
+                "native_session_id": resume_id, "supervisor": None, "child_pid": None, "status": "starting",
+                "created_at": events.now(), "started_at": None, "finished_at": None}
+        store.create(sid, meta, prompt)
+        log = open(store.path(sid, "supervisor.log"), "ab")
+        try:
+            proc = subprocess.Popen([sys.executable, "-I", "-c", BOOT, RT_DIR, store.root, sid],
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=store.root,
+                                    start_new_session=True, pass_fds=fds)
+        except OSError as e:
+            _terminate(store, sid, "failed", "unavailable", "cannot start supervisor: %s" % e)
+            raise
+        finally:
+            log.close()
+        store.update(sid, supervisor={"pid": proc.pid, "token": state.pid_token(proc.pid)})
+    finally:
+        for fd in fds:
+            os.close(fd)  # the supervisor now holds the leases
+    return store.read(sid)
+
+
+class Emitter:
+    """Callable handed to adapters. Injects session.started first, tracks the native id, rejects bad events."""
+
+    def __init__(self, store, sid, harness, writer):
+        self.store, self.sid, self.harness, self.writer = store, sid, harness, writer
+        self.native = store.read(sid).get("native_session_id")
+        self.started, self.texts, self.lock = False, [], threading.Lock()
+        self.rawfd = os.open(store.path(sid, "raw.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+
+    def raw(self, line):
+        os.write(self.rawfd, (line + "\n").encode("utf-8", "replace"))
+
+    def ensure_started(self):
+        if not self.started:
+            self._write({"type": "session.started", "harness": self.harness, "native_session_id": self.native})
+
+    def __call__(self, ev):
+        with self.lock:
+            try:
+                ev = dict(ev)
+                if ev.get("type") == "session.started":
+                    ev.setdefault("harness", self.harness)
+                ev = events.normalize(ev)
+                if ev["type"] == "session.finished":
+                    raise ValueError("adapters must not emit session.finished")
+            except (ValueError, TypeError, AttributeError) as e:
+                ev = {"type": "error", "class": "other", "message": "invalid adapter event: %s" % e, "retry_at": None}
+            if ev["type"] != "session.started":
+                self.ensure_started()
+            self._write(ev)
+
+    def _write(self, ev):
+        if ev["type"] == "session.started":
+            self.started = True
+            if ev["native_session_id"]:
+                self.native = ev["native_session_id"]
+                self.store.update(self.sid, native_session_id=self.native)
+        elif ev["type"] == "text":
+            self.texts.append(ev["text"])
+        self.writer.write(ev)
+
+
+def run(store, sid):
+    meta = store.read(sid)
+    sdir = store.sdir(sid)
+    writer = events.EventWriter(store.path(sid, "events.jsonl"))
+    emit = Emitter(store, sid, meta["harness"], writer)
+    stop = threading.Event()
+    for s in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, lambda *_: stop.set())
+    store.update(sid, status="running", started_at=events.now(),
+                 supervisor={"pid": os.getpid(), "token": state.pid_token(os.getpid())})
+    cancel_ev, reason, result, failure = threading.Event(), None, None, None
+    proc, cred, home, src, seeded = None, None, None, None, {}
+    try:
+        adapter = adapters.get(meta["harness"])
+        cred = adapter.credential_spec()
+        home, src, seeded = policy.seed_scratch(sdir, cred, meta["account"])
+        spec = RunSpec(role=meta["role"], access=meta["access"], cwd=meta["cwd"], prompt=_read(store.path(sid, "prompt.txt")),
+                       model=meta["model"], effort=meta["effort"], session_id=sid, resume_id=meta["resume_id"],
+                       scratch_home=policy.SCRATCH, owned_paths=tuple(meta["owned_paths"]), timeout=meta["timeout"])
+        argv, aenv = adapter.argv_env(spec)
+        bw = policy.find_bwrap()
+        if not bw:
+            raise Blocked("bwrap disappeared; refusing to run unsandboxed")
+        git = policy.git_common_dir(meta["cwd"]) if meta["access"] == "write" else None
+        full = policy.sandbox_argv(meta["access"], meta["cwd"], bw, store.root, home, git) + list(argv)
+        errlog = open(store.path(sid, "harness.stderr"), "ab")
+        try:
+            proc = subprocess.Popen(full, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errlog,
+                                    env=policy.clean_env(cred, aenv), cwd=meta["cwd"], start_new_session=True,
+                                    universal_newlines=True, encoding="utf-8", errors="replace", bufsize=1)
+        finally:
+            errlog.close()
+        store.update(sid, child_pid=proc.pid)
+        box = {}
+
+        def drive():
+            try:
+                box["result"] = adapter.drive(proc, spec, emit, cancel_ev)
+            except BaseException as e:  # adapter bug: recorded below, never lost
+                box["error"] = e
+        t = threading.Thread(target=drive, daemon=True)
+        t.start()
+        deadline = time.monotonic() + meta["timeout"] if meta["timeout"] else None
+        t0, termed = None, False
+        while t.is_alive():
+            t.join(0.1)
+            now = time.monotonic()
+            if reason is None:
+                if stop.is_set() or os.path.exists(store.path(sid, "cancel")):
+                    reason = "cancelled"
+                elif deadline and now > deadline:
+                    reason = "timeout"
+                if reason:
+                    cancel_ev.set()
+                    t0 = now
+                    try:
+                        adapter.cancel(proc)
+                    except Exception:
+                        pass
+            else:
+                if now - t0 > GRACE and not termed:
+                    termed = True
+                    _killpg(proc, signal.SIGTERM)
+                if now - t0 > 2 * GRACE:
+                    _killpg(proc, signal.SIGKILL)
+                if now - t0 > 3 * GRACE:
+                    break  # adapter thread is stuck; it is a daemon thread
+        result = box.get("result")
+        if "error" in box:
+            failure = "adapter error: %r" % (box["error"],)
+        try:
+            proc.wait(GRACE)
+        except subprocess.TimeoutExpired:
+            pass
+    except BaseException as e:
+        failure = "supervisor error: %s: %s" % (type(e).__name__, e)
+        if isinstance(e, Blocked):
+            _err(emit, "policy", str(e))
+    finally:
+        if proc is not None:
+            _killpg(proc, signal.SIGKILL)  # sweep stragglers
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                pass
+        if cred is not None and home:
+            try:
+                policy.writeback(home, src, cred, seeded)
+            except Exception as e:
+                _err(emit, "other", "credential writeback failed: %s" % e)
+        _finish(store, sid, emit, writer, result, reason or ("cancelled" if stop.is_set() else None), failure, proc)
+
+
+def _finish(store, sid, emit, writer, result, reason, failure, proc):
+    """Always write a terminal session.finished, whatever happened."""
+    rc = proc.returncode if proc is not None else None
+    if result and result.get("status") == "completed":
+        status = "completed"
+    elif reason:
+        status = reason
+        if reason == "timeout":
+            _err(emit, "timeout", "session exceeded its timeout")
+    elif result and result.get("status") == "failed":
+        status = "failed"
+    else:
+        status = "crashed"
+        _err(emit, "crash", failure or "harness ended without a result (exit code %s)" % rc)
+    if failure and status != "crashed":
+        _err(emit, "other", failure)
+    emit.ensure_started()
+    text = (result or {}).get("result_text")
+    if text is None:
+        text = "".join(emit.texts)
+    native = (result or {}).get("native_session_id") or emit.native
+    writer.write({"type": "session.finished", "status": status, "result_text": text, "native_session_id": native})
+    store.update(sid, status=status, native_session_id=native, finished_at=events.now(), exit_code=rc)
+
+
+def _err(emit, cls, msg):
+    emit({"type": "error", "class": cls, "message": msg})
+
+
+def _killpg(proc, sig):
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def main(root, sid):
+    run(state.Store(root), sid)
+
+
+def _terminate(store, sid, status, cls, msg):
+    """Write a terminal record for a session whose supervisor is gone (never started, or died)."""
+    with store.locked(sid):
+        _terminate_locked(store, sid, status, cls, msg)
+
+
+def _terminate_locked(store, sid, status, cls, msg):
+    path = store.path(sid, "events.jsonl")
+    meta = store.read(sid)
+    w = events.EventWriter(path)
+    try:
+        if not any(e["type"] == "session.started" for e in events.read_events(path)):
+            w.write({"type": "session.started", "harness": meta["harness"], "native_session_id": meta["native_session_id"]})
+        w.write({"type": "error", "class": cls, "message": msg})
+        w.write({"type": "session.finished", "status": status, "result_text": None,
+                 "native_session_id": meta["native_session_id"]})
+    finally:
+        w.close()
+    store.write(sid, dict(meta, status=status, finished_at=events.now()))
+
+
+def reconcile_one(store, sid):
+    """Mark a running/starting session crashed when its supervisor is gone. Returns True if changed."""
+    with store.locked(sid):
+        meta = store.read(sid)
+        if meta["status"] in events.TERMINAL or store.alive(meta):
+            return False
+        if not meta.get("supervisor") and time.time() - _age(meta["created_at"]) < 30:
+            return False  # dispatch has not recorded the supervisor yet
+        evs = events.read_events(store.path(sid, "events.jsonl"))
+        if evs and evs[-1]["type"] == "session.finished":  # died between journal and session.json
+            store.write(sid, dict(meta, status=evs[-1]["status"], finished_at=events.now()))
+        else:
+            _terminate_locked(store, sid, "crashed", "crash", "supervisor process disappeared (pid/start-time token gone)")
+        return True
+
+
+def _age(iso):
+    return calendar.timegm(time.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S"))
+
+
+def reconcile(store):
+    return [s for s in store.ids() if reconcile_one(store, s)]
+
+
+def cancel(store, sid):
+    meta = store.read(sid)
+    if meta["status"] in events.TERMINAL:
+        return "already_finished"
+    with open(store.path(sid, "cancel"), "w") as f:
+        f.write(events.now())
+    sup = meta.get("supervisor")
+    if meta["status"] == "running" and store.alive(meta):
+        try:
+            os.kill(sup["pid"], signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    else:
+        reconcile_one(store, sid)
+    return "requested"
+
+
+def wait(store, ids, any_mode=False, timeout=None):
+    """Block on session state (local polling, <=0.1s, no model tokens). Returns (done, pending)."""
+    end = time.monotonic() + timeout if timeout is not None else None
+    pending, done = list(ids), []
+    while True:
+        for sid in list(pending):
+            reconcile_one(store, sid)
+            if store.read(sid)["status"] in events.TERMINAL:
+                pending.remove(sid)
+                done.append(sid)
+        if not pending or (any_mode and done):
+            return done, pending
+        if end is not None and time.monotonic() >= end:
+            return done, pending
+        time.sleep(0.1)
