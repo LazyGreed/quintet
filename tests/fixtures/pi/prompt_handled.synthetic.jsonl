@@ -1,0 +1,2 @@
+{"id":"qrt-prompt","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}
+{"id":"qrt-state","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-sess-123","isStreaming":false}}

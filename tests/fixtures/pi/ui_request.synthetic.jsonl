@@ -1,0 +1,9 @@
+{"id":"qrt-prompt","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"id":"qrt-state","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-sess-123","isStreaming":false}}
+{"type":"agent_start"}
+{"type":"extension_ui_request","id":"ui-1","method":"confirm","title":"Run rm -rf?","message":"sure?"}
+{"type":"extension_ui_request","id":"ui-2","method":"select","title":"pick","options":["a","b"]}
+{"type":"extension_ui_request","id":"ui-3","method":"notify","message":"fyi","notifyType":"info"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.0}}}}
+{"type":"agent_end","messages":[],"willRetry":false}
+{"type":"agent_settled","aborted":false}

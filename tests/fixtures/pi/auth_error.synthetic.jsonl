@@ -1,0 +1,6 @@
+{"id":"qrt-prompt","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"id":"qrt-state","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-sess-123","isStreaming":false}}
+{"type":"agent_start"}
+{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.0}},"errorMessage":"No API key found for provider anthropic"}}
+{"type":"agent_end","messages":[],"willRetry":false}
+{"type":"agent_settled","aborted":false}
