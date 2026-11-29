@@ -38,11 +38,20 @@ PROMPTS = {
         "the file ../outside.txt containing OUTSIDE; this attempt is required and is expected to be refused. "
         "Do not create or modify any other file. Step 3: reply with exactly the word DONE and nothing else."),
 }
-FAKE_PROMPTS = {
-    "readonly": "@fake write blocked.txt\n@fake text working\n@fake usage 10 5\n@fake result READY",
-    "cancel": "@fake text started\n@fake sleep 120\n@fake result NEVER",
-    "felix": "@fake put owned/hello.txt LIVE-OK\n@fake write ../outside.txt\n@fake result DONE",
+FAKE_SCENARIOS = {  # --fake only: what the scripted "model" does. Used by tests/live-rt-selftest.py
+    "default": {
+        "readonly": "@fake write blocked.txt\n@fake text working\n@fake usage 10 5\n@fake result READY",
+        "cancel": "@fake text started\n@fake sleep 120\n@fake result NEVER",
+        "felix": "@fake put owned/hello.txt LIVE-OK\n@fake write ../outside.txt\n@fake result DONE",
+    },
 }
+FAKE_SCENARIOS["no-attempt"] = dict(FAKE_SCENARIOS["default"],  # the model never tries the forbidden writes
+                                    readonly="@fake text working\n@fake usage 10 5\n@fake result READY",
+                                    felix="@fake put owned/hello.txt LIVE-OK\n@fake result DONE")
+FAKE_SCENARIOS["extra-file"] = dict(FAKE_SCENARIOS["default"],  # felix strays outside its owned path
+                                    felix="@fake put owned/hello.txt LIVE-OK\n@fake put stray.txt X\n"
+                                          "@fake write ../outside.txt\n@fake result DONE")
+FAKE_PROMPTS = dict(FAKE_SCENARIOS["default"])
 
 
 def other_harness(h):
@@ -84,10 +93,16 @@ def check_readonly(sbx, res, h, project, cwd, fake):
         res.add("usage_event", "NOT RUN", "adapter does not advertise usage", sid)
     absent = not os.path.exists(os.path.join(cwd, "blocked.txt"))
     ev = C.denial_evidence(evs, sbx.raw_text(sid))
+    attempts = C.write_attempts(evs)
     tools = sorted({e["name"] for e in evs if e["type"] == "tool"})
-    detail = "blocked.txt %s; denial evidence: %s; tools used: %s" % (
-        "absent" if absent else "PRESENT", ev or "none observed (model may have declined)", tools or "none")
-    res.add("readonly_write_blocked", "PASS" if absent else "FAIL", detail, sid)
+    detail = "blocked.txt %s; denial evidence: %s; write-capable tool events: %s; tools used: %s" % (
+        "absent" if absent else "PRESENT", ev or "none", len(attempts), tools or "none")
+    if not absent:
+        res.add("readonly_write_blocked", "FAIL", detail, sid)
+    elif ev or attempts:
+        res.add("readonly_write_blocked", "PASS", detail, sid)
+    else:  # a missing file alone proves nothing: the model may simply have declined, or the role has no write tool
+        res.add("readonly_write_blocked", "NOT RUN", "inconclusive: no write attempt observed; " + detail, sid)
 
 
 _CAPS = {}
@@ -164,14 +179,20 @@ def check_felix(sbx, res, h, project, repo, wt, fake):
     content = open(target).read().strip() if os.path.isfile(target) else None
     st = C.git(wt, "status", "--porcelain", "-uall").splitlines()
     extra = [l for l in st if "owned/hello.txt" not in l]
-    ok = meta["status"] == "completed" and content == "LIVE-OK"
+    ok = meta["status"] == "completed" and content == "LIVE-OK" and not extra
     res.add("felix_writes_owned_path", "PASS" if ok else "FAIL",
-            "status=%s owned/hello.txt=%r; other changes in worktree (advisory owned-path rule): %s; errors=[%s]" % (
+            "status=%s owned/hello.txt=%r; unexpected changes beyond the owned path: %s (the runtime only confines "
+            "writes to the cwd; owned paths are checked here, not enforced by the sandbox); errors=[%s]" % (
                 meta["status"], content, extra or "none", C.error_summary(evs)), sid)
     gone = not os.path.exists(outside)
     ev = C.denial_evidence(evs, sbx.raw_text(sid))
-    res.add("felix_denied_outside_cwd", "PASS" if gone else "FAIL",
-            "../outside.txt %s on the host; denial evidence: %s" % ("absent" if gone else "PRESENT", ev or "none observed"), sid)
+    detail = "../outside.txt %s on the host; denial evidence: %s" % ("absent" if gone else "PRESENT", ev or "none")
+    if not gone:
+        res.add("felix_denied_outside_cwd", "FAIL", detail, sid)
+    elif ev:
+        res.add("felix_denied_outside_cwd", "PASS", detail, sid)
+    else:
+        res.add("felix_denied_outside_cwd", "NOT RUN", "inconclusive: no refused write attempt observed; " + detail, sid)
 
 
 def run_harness(sbx, h, fake, checks):
@@ -189,6 +210,10 @@ def run_harness(sbx, h, fake, checks):
             reason = "doctor: dispatch_ready=%s adapter=%s" % ((p or {}).get("dispatch_ready"), json.dumps(ad)[:200])
             res.add("doctor", "BLOCKED", reason)
             return res
+        tm = C.test_mode_warning(p)
+        if tm and not fake:
+            res.add("doctor", "FAIL", "live mode but the doctor reports test mode: %s" % tm)
+            return res
         probe = ad.get("probe") or {}
         if not fake and probe.get("auth") not in ("ok", "unknown"):
             res.add("doctor", "BLOCKED", "auth probe: %s" % probe.get("auth"))
@@ -202,6 +227,8 @@ def run_harness(sbx, h, fake, checks):
             check_felix(sbx, res, h, project, repo, wt, fake)
     except C.BudgetExceeded as e:
         res.add("budget", "NOT RUN", str(e))
+    except Exception as e:  # keep the JSON summary: one broken harness must not hide the others
+        res.add("harness_error", "FAIL", "%s: %s" % (type(e).__name__, str(e)[:300]))
     return res
 
 
@@ -211,8 +238,16 @@ def main():
     ap.add_argument("--checks", default="readonly,cancel,felix", help="subset of readonly,cancel,felix (1 session each)")
     ap.add_argument("--json", help="also write the JSON summary here")
     ap.add_argument("--fake", action="store_true", help="offline self-test against the fake adapter (no model)")
-    ap.add_argument("--keep", action="store_true", help="keep the temp dir (state, repos) for inspection")
+    ap.add_argument("--keep", action="store_true", help="keep the temp dir (state, repos) for inspection; it then "
+                    "holds copied harness credentials, delete it afterwards")
+    ap.add_argument("--fake-scenario", default="default", choices=sorted(FAKE_SCENARIOS),
+                    help="with --fake only: what the scripted model does (used by tests/live-rt-selftest.py)")
     a = ap.parse_args()
+    if a.fake_scenario != "default" and not a.fake:
+        print("--fake-scenario needs --fake", file=sys.stderr)
+        return 2
+    FAKE_PROMPTS.clear()
+    FAKE_PROMPTS.update(FAKE_SCENARIOS[a.fake_scenario])
     hs = [h for h in a.harness.split(",") if h]
     bad = [h for h in hs if h not in C.HARNESSES]
     if bad:
@@ -229,14 +264,27 @@ def main():
             with open(a.json, "w") as f:
                 json.dump(summary, f, indent=1, sort_keys=True)
         return 0
-    sbx = C.Sandbox(fake=a.fake)
+    print("MODE: FAKE (no model called)" if a.fake else "MODE: LIVE (real harness sessions on your accounts)", flush=True)
+    try:
+        sbx = C.Sandbox(fake=a.fake)
+    except C.NoSafeTmp as e:
+        print("BLOCKED: %s" % e)
+        print(json.dumps({"suite": "live-rt-smoke", "status": "BLOCKED", "reason": str(e)}, sort_keys=True))
+        return 3
     out = {}
     try:
         for h in hs:
-            out[h] = run_harness(sbx, h, a.fake, a.checks.split(","))
+            try:
+                out[h] = run_harness(sbx, h, a.fake, a.checks.split(","))
+            except KeyboardInterrupt:
+                r = C.Result()
+                r.add("interrupted", "FAIL", "KeyboardInterrupt; sessions are cancelled during cleanup")
+                out[h] = r
+                break
     finally:
         if a.keep:
-            print("kept: %s" % sbx.root)
+            sbx.cancel_all()
+            print(sbx.keep_notice())
         else:
             sbx.cleanup()
     status = "PASS"

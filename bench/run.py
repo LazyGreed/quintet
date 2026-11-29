@@ -20,6 +20,8 @@ Measured per run (all by this script, nothing is estimated):
 CPU and RSS come from /proc sampled every ~50 ms, so each is a lower bound for CPU of short-lived processes (a
 process that exits between samples keeps its last sampled value) and tiny runs are noisy. N=3 cannot separate
 model-latency variance from runtime overhead; the table reports mean/min/max and does not assert significance.
+The direct arm runs with the runtime's env allowlist and a temp HOME / harness config dir holding only the copied
+credential file, but it is NOT sandboxed (the runtime arm is). The first pair is a cold start unless --warmup K.
 Results go to bench/results/ (git-ignored). Without QUINTET_LIVE=1 and without --fake it prints NOT RUN, exit 0.
 Exit code: 1 on FAIL, 3 on BLOCKED (auth/rate limit/quota/unavailable), else 0.
 """
@@ -28,9 +30,11 @@ import importlib.util
 import json
 import os
 import resource
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -139,13 +143,14 @@ def run_runtime(sbx, project, cwd, brief, fake, timeout):
             break
         time.sleep(0.05)
     latency = time.monotonic() - t0
-    s = sampler.finish() if sampler else {"self_cpu_s": 0.0, "self_rss_mb": 0.0, "tree_cpu_s": 0.0, "tree_rss_mb": 0.0}
+    s = sampler.finish() if sampler else {"self_cpu_s": None, "self_rss_mb": None, "tree_cpu_s": None, "tree_rss_mb": None}
     meta, evs = sbx.meta(sid), sbx.events(sid)
     raw = sbx.raw_text(sid)
     cause = C.blocked_cause(evs)
     clean = meta["status"] == "completed" and not any(e["type"] == "error" for e in evs)
     return {"mode": "runtime", "session": sid, "status": "BLOCKED" if cause else ("PASS" if meta["status"] == "completed" else "FAIL"),
-            "detail": cause or ("session %s" % meta["status"] if meta["status"] != "completed" else ""),
+            "detail": cause or ("session %s" % meta["status"] if meta["status"] != "completed" else
+                                ("" if sampler else "no CPU/RSS samples (supervisor was not observed running)")),
             "latency_s": latency, "sup_cpu_s": s["self_cpu_s"], "sup_rss_mb": s["self_rss_mb"],
             "tree_cpu_s": s["tree_cpu_s"], "tree_rss_mb": s["tree_rss_mb"], "cli_cpu_s": cli_cpu,
             "events": len(evs), "raw_lines": len(raw.splitlines()), "tokens": tokens_of(evs),
@@ -165,11 +170,44 @@ def direct_argv(fake, prompt):
     return argv, {"PI_OFFLINE": "1", "PI_SKIP_VERSION_CHECK": "1"}, msgs
 
 
-def run_direct(sbx, cwd, prompt, fake, timeout):
-    argv, extra, msgs = direct_argv(fake, prompt)
-    env = dict(os.environ)
-    env.pop("QUINTET_WORKER", None)
+def direct_env(fake, scratch, extra):
+    """The direct arm gets what the runtime's arm gets: the policy's env allowlist, HOME and the harness config dir
+    pointing at a temp dir that holds only the credential files (so it reads no real settings and leaves no session
+    files in the real config dir). Unlike the runtime arm it is NOT sandboxed (no bwrap, real filesystem)."""
+    from quintet_rt import policy
+    env = {k: os.environ[k] for k in policy.ENV_ALLOW if k in os.environ}
+    home = os.path.join(scratch, "home")
+    os.makedirs(home)
+    if not fake:
+        from quintet_rt.adapters import pi as pa
+        cred = pa.Adapter().credential_spec()
+        src = os.path.expanduser(os.environ.get(cred.env_var) or cred.default_dir)
+        cfg = os.path.join(scratch, "agent")
+        os.makedirs(cfg, mode=0o700)
+        for name in cred.files:  # never printed or logged
+            f = os.path.join(src, name)
+            if os.path.isfile(f):
+                shutil.copyfile(f, os.path.join(cfg, name))
+                os.chmod(os.path.join(cfg, name), 0o600)
+        env[cred.env_var] = cfg
+    env["HOME"] = home
+    env["QUINTET_WORKER"] = "1"  # same recursion guard as the runtime arm
     env.update(extra)
+    return env
+
+
+def run_direct(sbx, cwd, prompt, fake, timeout):
+    if not prompt:
+        return {"mode": "direct", "status": "FAIL", "detail": "no composed prompt from the runtime arm; pair not run"}
+    argv, extra, msgs = direct_argv(fake, prompt)
+    scratch = tempfile.mkdtemp(prefix="qrt-bench-direct-", dir=sbx.root)
+    try:
+        return _run_direct(sbx, cwd, argv, direct_env(fake, scratch, extra), msgs, fake, timeout)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _run_direct(sbx, cwd, argv, env, msgs, fake, timeout):
     sbx.budget.take("bench direct")
     c0 = rusage_children()
     t0 = time.monotonic()
@@ -245,8 +283,9 @@ def stat(vals):
 def summarize(runs):
     out = {}
     for mode in ("runtime", "direct"):
-        rs = [r for r in runs if r["mode"] == mode and r["status"] == "PASS"]
-        out[mode] = {"runs": len([r for r in runs if r["mode"] == mode]), "passed": len(rs)}
+        meas = [r for r in runs if r["mode"] == mode and not r.get("warmup")]
+        rs = [r for r in meas if r["status"] == "PASS"]
+        out[mode] = {"runs": len(meas), "passed": len(rs)}
         for k in ("latency_s", "sup_cpu_s", "sup_rss_mb", "tree_cpu_s", "tree_rss_mb", "tree_cpu_exact_s", "cli_cpu_s", "events", "raw_lines",
                   "tokens", "interventions"):
             st = stat([r.get(k) for r in rs])
@@ -263,7 +302,8 @@ def fmt(st, nd=2):
 
 def markdown(meta, summ, runs):
     L = ["# quintet-rt benchmark: %s" % meta["label"], "",
-         "- mode: %s; harness: %s; N=%d per path; date: %s" % (meta["mode"], meta["harness"], meta["n"], meta["date"]),
+         "- mode: %s; harness: %s; N=%d per path (+%d warm-up pair(s), excluded); date: %s" % (
+             meta["mode"], meta["harness"], meta["n"], meta["warmup"], meta["date"]),
          "- cells are mean (min-max) over passing runs; CPU/RSS are /proc samples (lower bound for CPU), see bench/README.md",
          "", "| metric | runtime | direct |", "|---|---|---|"]
     rows = [("runs passed / run", None), ("latency (s)", "latency_s"), ("supervisor CPU (s)", "sup_cpu_s"),
@@ -280,7 +320,7 @@ def markdown(meta, summ, runs):
         L.append("| %s | %s | %s |" % (label, cells[0], cells[1]))
     L += ["", "## Runs", "", "| # | mode | status | latency s | detail |", "|---|---|---|---|---|"]
     for i, r in enumerate(runs, 1):
-        L.append("| %d | %s | %s | %s | %s |" % (i, r["mode"], r["status"],
+        L.append("| %d%s | %s | %s | %s | %s |" % (i, " (warm-up)" if r.get("warmup") else "", r["mode"], r["status"],
                                               "%.2f" % r["latency_s"] if "latency_s" in r else "n/a", r.get("detail", "")[:100]))
     return "\n".join(L) + "\n"
 
@@ -289,6 +329,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--fake", action="store_true", help="scripted fake adapter instead of a model (offline)")
     ap.add_argument("-n", type=int, default=3, help="repeats per path (default 3)")
+    ap.add_argument("--warmup", type=int, default=0, help="extra leading pairs excluded from the statistics "
+                    "(default 0: the first pair is a cold start and is included)")
     ap.add_argument("--harness", default="pi", choices=["pi"], help="live baseline is implemented for pi only")
     ap.add_argument("--out", default=os.path.join(HERE, "results"))
     ap.add_argument("--timeout", type=float, default=180)
@@ -298,17 +340,32 @@ def main():
         print("NOT RUN: live benchmark is opt-in; set QUINTET_LIVE=1 (%d short pi sessions) or use --fake" % (2 * a.n))
         print(json.dumps({"suite": "bench", "status": "NOT RUN", "reason": "QUINTET_LIVE is not 1"}, sort_keys=True))
         return 0
-    if a.n < 1:
+    if a.n < 1 or a.warmup < 0:
         print("-n must be >= 1", file=sys.stderr)
         return 2
-    sbx = C.Sandbox(fake=a.fake)
+    print("MODE: FAKE (no model called)" if a.fake else "MODE: LIVE (real %s sessions on your account)" % a.harness, flush=True)
+    try:
+        sbx = C.Sandbox(fake=a.fake)
+    except C.NoSafeTmp as e:
+        print("BLOCKED: %s" % e)
+        print(json.dumps({"suite": "bench", "status": "BLOCKED", "reason": str(e)}, sort_keys=True))
+        return 3
     runs = []
     try:
         project = sbx.project("proj-bench", "claude", {"vera": a.harness})
         repo = sbx.repo("repo-bench", {"README.md": "bench\n"})
+        rc, dj, _ = sbx.rt(project, "doctor", "--json")
+        tm = C.test_mode_warning(dj)
+        if tm and not a.fake:
+            runs.append({"mode": "runtime", "status": "FAIL", "detail": "live mode but the doctor reports test mode: " + tm})
         brief = FAKE_BRIEF if a.fake else LIVE_BRIEF
         prompt = None
-        for i in range(a.n):
+        stop = bool(runs)
+        # pairs 1..warmup are warm-ups (flagged, excluded from the statistics); then n measured pairs
+        for i in range(a.warmup + a.n):
+            if stop:
+                break
+            warm = i < a.warmup
             order = ("runtime", "direct") if i % 2 == 0 else ("direct", "runtime")
             for mode in order:
                 try:
@@ -318,27 +375,33 @@ def main():
                             with open(os.path.join(sbx.sdir(r["session"]), "prompt.txt")) as f:
                                 prompt = f.read()
                     else:
-                        if prompt is None:  # direct first: borrow the runtime's composed prompt via a plan-free header
-                            prompt = brief
-                        r = run_direct(sbx, repo, prompt, a.fake, a.timeout)
+                        r = run_direct(sbx, repo, prompt, a.fake, a.timeout)  # no prompt -> the pair fails, no fallback
                 except C.BudgetExceeded as e:
                     r = {"mode": mode, "status": "NOT RUN", "detail": str(e)}
-                print("  run %d %-7s %-8s %s" % (i + 1, mode, r["status"], ("%.2fs %s" % (r["latency_s"], r["detail"])) if "latency_s" in r else r.get("detail", "")), flush=True)
+                except KeyboardInterrupt:
+                    r = {"mode": mode, "status": "FAIL", "detail": "KeyboardInterrupt"}
+                    stop = True
+                except Exception as e:  # keep writing the result files
+                    r = {"mode": mode, "status": "FAIL", "detail": "%s: %s" % (type(e).__name__, str(e)[:300])}
+                r["warmup"] = warm
+                print("  %s %d %-7s %-8s %s" % ("warmup" if warm else "run", i + 1 - (0 if warm else a.warmup), mode, r["status"],
+                                                ("%.2fs %s" % (r["latency_s"], r["detail"])) if "latency_s" in r else r.get("detail", "")),
+                      flush=True)
                 runs.append(r)
-                if r["status"] in ("BLOCKED", "NOT RUN"):
+                if r["status"] != "PASS":
+                    stop = True
                     break
-            if runs and runs[-1]["status"] in ("BLOCKED", "NOT RUN"):
-                break
     finally:
         if a.keep:
-            print("kept: %s" % sbx.root)
+            sbx.cancel_all()
+            print(sbx.keep_notice())
         else:
             sbx.cleanup()
     sts = [r["status"] for r in runs]
     status = "FAIL" if "FAIL" in sts else "BLOCKED" if "BLOCKED" in sts else "NOT RUN" if (not sts or "NOT RUN" in sts) else "PASS"
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     meta = {"label": "%s %s" % ("fake adapter" if a.fake else "live", a.harness), "mode": "fake" if a.fake else "live",
-            "harness": "fake (scripted)" if a.fake else a.harness, "n": a.n, "date": stamp}
+            "harness": "fake (scripted)" if a.fake else a.harness, "n": a.n, "warmup": a.warmup, "date": stamp}
     summ = summarize(runs)
     doc = {"suite": "bench", "status": status, "meta": meta, "summary": summ, "runs": runs}
     os.makedirs(a.out, exist_ok=True)

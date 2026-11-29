@@ -72,12 +72,48 @@ def live_cap(default=24):
         return default
 
 
-def tmp_base():
-    """Prefer a disk-backed dir: under the runtime sandbox /tmp is a tmpfs, so a write that escapes the cwd would
-    succeed invisibly there instead of being denied."""
+class NoSafeTmp(Exception):
+    pass
+
+
+def _tmpfs_covered(path):
+    """The runtime sandbox mounts a tmpfs over /tmp and /run: a write escaping the cwd there would vanish silently."""
+    real = os.path.realpath(path)
+    return any(real == r or real.startswith(r + os.sep) for r in ("/tmp", "/run"))
+
+
+def tmp_base(fake=False):
+    """A disk-backed root that is not under /tmp or /run (QUINTET_LIVE_TMP, else /var/tmp). Live mode raises
+    NoSafeTmp when none is usable, because an out-of-cwd write could not then be told apart from a denied one.
+    Fake mode may fall back to the default temp dir (no model, nothing to prove about escapes)."""
     for cand in (os.environ.get("QUINTET_LIVE_TMP"), "/var/tmp"):
-        if cand and os.path.isdir(cand) and os.access(cand, os.W_OK):
+        if cand and os.path.isdir(cand) and os.access(cand, os.W_OK) and not _tmpfs_covered(cand):
             return cand
+    if fake:
+        return None
+    raise NoSafeTmp("no writable temp root outside /tmp and /run (set QUINTET_LIVE_TMP to a disk-backed dir)")
+
+
+WRITE_TOOL_HINTS = ("write", "edit", "bash", "shell", "patch", "exec", "command", "create", "apply", "sh")
+
+
+def write_attempts(evs):
+    """Tool events that look write-capable (names only; harness tool names differ)."""
+    out = []
+    for e in evs:
+        if e.get("type") != "tool":
+            continue
+        name = str(e.get("name", "")).lower()
+        if name == "sh" or any(h in name for h in WRITE_TOOL_HINTS if h != "sh"):
+            out.append(e)
+    return out
+
+
+def test_mode_warning(doctor):
+    """The doctor's TEST MODE warning (fake adapter active) as text, else None."""
+    for w in (doctor or {}).get("warnings") or []:
+        if "TEST MODE" in str(w):
+            return str(w)[:200]
     return None
 
 
@@ -99,7 +135,7 @@ class Sandbox:
     def __init__(self, fake=False, budget=None):
         self.fake = fake
         self.budget = budget or Budget(live_cap())
-        self.root = os.path.realpath(tempfile.mkdtemp(prefix="qrt-live-", dir=tmp_base()))
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="qrt-live-", dir=tmp_base(fake)))
         self.state = os.path.join(self.root, "state")
         self.xdg = os.path.join(self.root, "xdg")
         self.briefs = os.path.join(self.root, "briefs")
@@ -107,8 +143,47 @@ class Sandbox:
             os.makedirs(d)
         self.n = 0
 
+    def cancel_all(self):
+        """Cancel every non-terminal session left in this sandbox (interrupt, early return); kill if it will not die."""
+        base = os.path.join(os.path.realpath(self.state), "sessions")
+        try:
+            sids = os.listdir(base)
+        except OSError:
+            return
+        live = []
+        for sid in sids:
+            try:
+                m = self.meta(sid)
+            except (OSError, ValueError):
+                continue
+            if m.get("status") in ("starting", "running"):
+                live.append(m)
+        for m in live:
+            try:
+                self.rt(self.root, "cancel", m["id"], timeout=30)
+            except Exception:
+                pass
+        end = time.time() + 15
+        while live and time.time() < end:
+            live = [m for m in live if self.meta(m["id"]).get("status") in ("starting", "running")]
+            time.sleep(0.3)
+        for m in live:  # last resort: process group of the harness child, then the supervisor
+            for pid, grp in ((m.get("child_pid"), True), ((m.get("supervisor") or {}).get("pid"), False)):
+                if pid:
+                    try:
+                        os.killpg(pid, 9) if grp else os.kill(pid, 9)
+                    except OSError:
+                        pass
+
     def cleanup(self):
-        shutil.rmtree(self.root, ignore_errors=True)
+        try:
+            self.cancel_all()
+        finally:
+            shutil.rmtree(self.root, ignore_errors=True)
+
+    def keep_notice(self):
+        return ("kept %s: the state dir holds copied harness credentials (scratch homes) and session logs; "
+                "delete it when done" % self.root)
 
     def env(self):
         env = dict(os.environ)
@@ -337,6 +412,8 @@ def run_session(sbx, project, role, cwd, brief, what, owned=(), timeout=180, str
     """Dispatch and wait. Returns (sid, meta, events, blocked_cause, problem). Retries once on rate limits."""
     for attempt in (1, 2):
         rc, p = sbx.dispatch(project, role, cwd, brief, owned=owned, timeout=timeout, what=what, stream=stream)
+        if rc == 3:  # the runtime's own BLOCKED exit (adapter missing, sandbox unavailable, auth gate ...)
+            return None, None, [], "blocked: dispatch exit 3: %s" % json.dumps(p)[:200], None
         if rc != 0 or "session" not in p:
             return None, None, [], None, "dispatch exit %s: %s" % (rc, json.dumps(p)[:300])
         sid = p["session"]

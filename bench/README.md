@@ -17,7 +17,15 @@ baseline; other harnesses are NOT RUN here.
 
 ## Method
 
-- N repeats per path, alternating runtime and direct (R D, D R, R D) to spread drift.
+- N repeats per path, alternating runtime and direct (R D, D R, R D) to spread drift. The first pair is a cold
+  start and is included unless `--warmup K` adds K leading pairs that are recorded but excluded from the statistics.
+- The direct arm gets the same env allowlist as the runtime (`policy.ENV_ALLOW`), `QUINTET_WORKER=1`, and a temp
+  `HOME` plus harness config dir holding only a copy of `auth.json` (deleted after each run). It therefore reads no
+  real settings and writes no session files into the real `~/.pi/agent`.
+- Remaining differences, stated plainly: the runtime arm is sandboxed (bwrap: read-only filesystem for this role,
+  masked HOME, namespaces) and supervised; the direct arm is not sandboxed and has no supervisor. The runtime arm
+  also pays for composing the prompt, writing state files and normalizing events. The direct arm reuses the
+  runtime's composed `prompt.txt`; if none exists the pair fails (no fallback to the raw brief).
 - `latency_s`: wall time from just before `dispatch` / `Popen` to the observed terminal state. For the runtime this
   includes starting the CLI, the sandbox and the supervisor.
 - CPU and RSS are read from `/proc` every ~50 ms. Per process the largest CPU value seen is kept, so a process that
@@ -29,23 +37,10 @@ baseline; other harnesses are NOT RUN here.
   runtime's raw log line count is shown for comparison). tokens: input+output from usage events / message usage.
 - interventions: error events, retries, extension dialogs, and any run that did not finish `completed`.
 
-## Sample (one clean live run, pi 1.7.0, N=3, 2026-11-29)
+## Sample (superseded, not comparable to the current direct arm)
 
-All 6 sessions passed with 0 interventions. Cells are mean (min-max).
-
-| metric | runtime | direct |
-|---|---|---|
-| latency (s) | 2.41 (2.30-2.61) | 2.22 (1.92-2.78) |
-| supervisor CPU (s) | 0.047 (0.040-0.050) | n/a |
-| supervisor peak RSS (MB) | 22.11 (22.02-22.18) | n/a |
-| harness tree CPU, sampled (s) | 0.440 (0.430-0.450) | 0.380 (0.370-0.390) |
-| harness tree peak RSS (MB) | 132.15 (128.88-134.49) | 118.85 (117.20-121.41) |
-| harness CPU, exact wait4 (s) | n/a | 0.419 (0.413-0.424) |
-| dispatch CLI CPU (s) | 0.071 (0.068-0.074) | n/a |
-| events | 4 normalized (raw log 16 lines) | 16 raw lines |
-| tokens (in+out) | 2041 (2041-2041) | 2599 (210-7378) |
-
-Reading it: the runtime added roughly 0.2 s of latency on a ~2 s run, about 0.05 s CPU in the supervisor plus
-0.07 s in the CLI, and about 22 MB RSS for the supervisor. The latency ranges overlap, so with N=3 the latency
-difference is not established. The direct token counts varied (7378, then 210 twice); the cause was not
-investigated (provider-side caching is a guess), so tokens are not a like-for-like comparison.
+One earlier live run (pi 1.7.0, N=3, 2026-11-29, 6 sessions, all passed, 0 interventions) measured the direct arm
+with the user's real HOME and `~/.pi/agent`, which the current script no longer does. It is kept only to show the
+order of magnitude (runtime about 2.4 s mean latency vs direct about 2.2 s, ranges overlapping; supervisor about
+0.05 s CPU and 22 MB RSS; dispatch CLI about 0.07 s CPU). A fresh live run with the current method has NOT been
+made (the live session cap for the task was exhausted), so no current sample is committed.

@@ -46,8 +46,16 @@ F = {
 }
 
 
-def route_case(sbx, res, project):
+def missing_adapters(caps, harnesses):
+    return [h for h in harnesses if h not in caps]
+
+
+def route_case(sbx, res, project, fake=False):
     rc, p, _ = sbx.rt(project, "doctor", "--json")
+    tm = C.test_mode_warning(p)
+    if tm and not fake:
+        res.add("config_routes", "FAIL", "live mode but the doctor reports test mode: %s" % tm)
+        return None
     if not p or not p.get("dispatch_ready"):
         res.add("config_routes", "BLOCKED", "doctor not ready: %s" % json.dumps(p)[:300] if p else "doctor failed rc=%s" % rc)
         return None
@@ -58,7 +66,12 @@ def route_case(sbx, res, project):
     return {h: (a.get("capabilities") or {}) for h, a in p["adapters"].items() if a.get("installed")}
 
 
-def handoff_case(sbx, res, project, repo, fake):
+def handoff_case(sbx, res, project, repo, caps, fake):
+    gone = missing_adapters(caps, ("pi", "agy"))
+    if "pi" in gone:
+        res.add("handoff_felix_pi", "BLOCKED", "adapter not installed: pi")
+        res.add("handoff_vera_agy", "NOT RUN", "Felix step did not run")
+        return
     wt = sbx.worktree(repo, "wt-handoff", "handoff")
     sid, meta, evs, cause, prob = C.run_session(sbx, project, "felix", wt, (F if fake else P)["felix"], "felix(pi) writes",
                                                 owned=["owned/"], stream="handoff")
@@ -76,6 +89,9 @@ def handoff_case(sbx, res, project, repo, fake):
             "harness=%s staged=%s file=%r result=%r" % (meta["harness"], staged, body, (fin["result_text"] or "")[:60]), sid)
     ftext = fin["result_text"] or ""
     brief = F["vera"] if fake else P["vera"] % ftext
+    if "agy" in gone:
+        res.add("handoff_vera_agy", "BLOCKED", "adapter not installed: agy")
+        return
     vsid, vmeta, vevs, vcause, vprob = C.run_session(sbx, project, "vera", wt, brief, "vera(agy) verdict", stream="handoff")
     if vprob or vcause or vmeta["status"] != "completed":
         status = "BLOCKED" if vcause else "FAIL"
@@ -91,7 +107,11 @@ def handoff_case(sbx, res, project, repo, fake):
             "harness=%s first line=%r; worktree unchanged by vera=%s" % (vmeta["harness"], first[:60], clean), vsid)
 
 
-def parallel_case(sbx, res, repo, fake):
+def parallel_case(sbx, res, repo, caps, fake):
+    gone = missing_adapters(caps, ("pi", "codex"))
+    if gone:
+        res.add("parallel_felix", "BLOCKED", "adapter not installed: %s" % ",".join(gone))
+        return
     projs = {"pi": sbx.project("proj-par-pi", ROUTE_MAIN, {"felix": "pi"}),
              "codex": sbx.project("proj-par-codex", ROUTE_MAIN, {"felix": "codex"})}
     files = {"pi": ("src/a.txt", "AAA"), "codex": ("src/b.txt", "BBB")}
@@ -104,7 +124,8 @@ def parallel_case(sbx, res, repo, fake):
             rc, p = sbx.dispatch(projs[h], "felix", wts[h], brief, owned=[path], stream="par-" + h,
                                  timeout=180, what="parallel felix(%s)" % h)
             if rc != 0 or "session" not in p:
-                res.add("parallel_felix", "FAIL", "dispatch %s exit %s: %s" % (h, rc, json.dumps(p)[:200]))
+                res.add("parallel_felix", "BLOCKED" if rc == 3 else "FAIL",
+                        "dispatch %s exit %s: %s" % (h, rc, json.dumps(p)[:200]))
                 return
             sids[h] = p["session"]
     except C.BudgetExceeded as e:
@@ -153,10 +174,14 @@ def resume_case(sbx, res, project, repo, caps, fake):
         f.write((F if fake else P)["mem2"])
     rc, p, _ = sbx.rt(project, "resume", sid, "--brief", bf, "--timeout", "180")
     if rc != 0 or not p or "session" not in p:
-        res.add("resume", "FAIL", "resume exit %s: %s" % (rc, json.dumps(p)[:200]), sid)
+        res.add("resume", "BLOCKED" if rc == 3 else "FAIL", "resume exit %s: %s" % (rc, json.dumps(p)[:200]), sid)
         return
     sbx.wait(project, [p["session"]], timeout=210)
     m2, e2 = sbx.meta(p["session"]), sbx.events(p["session"])
+    cause2 = C.blocked_cause(e2)
+    if cause2:
+        res.add("resume", "BLOCKED", "second session: %s" % cause2, p["session"])
+        return
     text = ([e for e in e2 if e["type"] == "session.finished"] or [{"result_text": ""}])[-1]["result_text"] or ""
     ok = m2["status"] == "completed" and "BANANA" in text.upper() and m2["native_session_id"] == meta["native_session_id"]
     res.add("resume", "PASS" if ok else "FAIL", "harness=%s resumed status=%s reply=%r same native id=%s" % (
@@ -177,23 +202,39 @@ def main():
             with open(a.json, "w") as f:
                 json.dump(summary, f, indent=1, sort_keys=True)
         return 0
-    sbx = C.Sandbox(fake=a.fake)
+    print("MODE: FAKE (no model called)" if a.fake else "MODE: LIVE (real harness sessions on your accounts)", flush=True)
+    try:
+        sbx = C.Sandbox(fake=a.fake)
+    except C.NoSafeTmp as e:
+        print("BLOCKED: %s" % e)
+        print(json.dumps({"suite": "live-rt-cross", "status": "BLOCKED", "reason": str(e)}, sort_keys=True))
+        return 3
     res = C.Result()
     try:
         project = sbx.project("proj-cross", ROUTE_MAIN, CONFIG)
         repo = sbx.repo("repo-cross", {"README.md": "cross\n", "owned/.gitkeep": "", "src/.gitkeep": ""})
-        caps = route_case(sbx, res, project)
+        caps = route_case(sbx, res, project, a.fake)
         if caps is not None:
-            for fn in (lambda: handoff_case(sbx, res, project, repo, a.fake),
-                       lambda: parallel_case(sbx, res, repo, a.fake),
+            for fn in (lambda: handoff_case(sbx, res, project, repo, caps, a.fake),
+                       lambda: parallel_case(sbx, res, repo, caps, a.fake),
                        lambda: resume_case(sbx, res, project, repo, caps, a.fake)):
                 try:
                     fn()
                 except C.BudgetExceeded as e:
                     res.add("budget", "NOT RUN", str(e))
+                except KeyboardInterrupt:
+                    res.add("interrupted", "FAIL", "KeyboardInterrupt; sessions are cancelled during cleanup")
+                    break
+                except Exception as e:  # keep the JSON summary
+                    res.add("case_error", "FAIL", "%s: %s" % (type(e).__name__, str(e)[:300]))
+    except KeyboardInterrupt:
+        res.add("interrupted", "FAIL", "KeyboardInterrupt; sessions are cancelled during cleanup")
+    except Exception as e:
+        res.add("setup_error", "FAIL", "%s: %s" % (type(e).__name__, str(e)[:300]))
     finally:
         if a.keep:
-            print("kept: %s" % sbx.root)
+            sbx.cancel_all()
+            print(sbx.keep_notice())
         else:
             sbx.cleanup()
     summary = {"suite": "live-rt-cross", "mode": "fake" if a.fake else "live", "status": res.status,
