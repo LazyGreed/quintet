@@ -1,20 +1,30 @@
 """Fail-closed sandbox policy: bubblewrap argv, scratch credential home, env allowlist."""
 import glob
 import hashlib
+import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 
+try:
+    import pwd
+except ImportError:  # non-POSIX: the sandbox is Linux-only anyway
+    pwd = None
+
+RUN = "/run"  # tmpfs'd inside the sandbox: host unix sockets (docker, dbus, ssh agents...) live under it
+CRED_MAX = 1 << 20  # largest credential file accepted for write-back (bytes)
 SCRATCH = "/tmp/qhome"  # where the per-session scratch home appears inside the sandbox
 ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "TERM", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
              "http_proxy", "https_proxy", "all_proxy", "no_proxy")
-GIT_POLICY = ("Felix may write the stream worktree plus the shared git objects/, refs/, logs/ and its own "
-              "worktrees/<id>/ dir; hooks/, config, info/, packed-refs and the worktree's .git pointer, commondir and "
-              "gitdir files are read-only. Refs of OTHER branches and worktrees stay writable (objects/refs are shared): "
-              "that is verified by the gates, not enforced by the sandbox. Global git config is not visible (HOME is a "
-              "scratch dir), so commits need identity via env or -c.")
+GIT_POLICY = ("Every role can read the repository (git log/diff/status work, even when the repo lives under a hidden "
+              "HOME). Felix may write the stream worktree plus the shared git objects/, refs/, logs/ and its own "
+              "worktrees/<id>/ dir; hooks/, config, info/, packed-refs, config.worktree and the worktree's .git pointer, "
+              "commondir and gitdir files are read-only. Refs of OTHER branches and worktrees stay writable (objects/refs "
+              "are shared): that is verified by the gates, not enforced by the sandbox. Global git config is not visible "
+              "(HOME is a scratch dir), so commits need identity via env or -c.")
 
 
 class Blocked(Exception):
@@ -44,10 +54,21 @@ def git_dirs(cwd):
     return tuple(os.path.realpath(os.path.join(cwd, x)) for x in lines[:2])
 
 
+def _passwd_home():
+    try:
+        return pwd.getpwuid(os.getuid()).pw_dir if pwd else None
+    except (KeyError, OSError):
+        return None
+
+
 def masked_dirs(home=None):
-    """Directories that can hold credentials, hidden behind an empty tmpfs: the real HOME, /root, /run/user/*."""
-    home = os.path.realpath(home or os.path.expanduser("~"))
-    out = [home] if home not in ("/", "") else []
+    """Directories that can hold credentials, hidden behind an empty tmpfs: $HOME, the passwd-database home (they
+    differ when HOME is overridden), /root, /run/user/*."""
+    out = []
+    for h in (home or os.path.expanduser("~"), _passwd_home()):
+        h = os.path.realpath(h) if h else ""
+        if h not in ("", "/"):
+            out.append(h)
     out += [d for d in ["/root"] + sorted(glob.glob("/run/user/*")) if os.path.isdir(d)]
     return [d for i, d in enumerate(out) if d not in out[:i]]
 
@@ -96,26 +117,54 @@ def _ro_if_exists(*paths):
     return a
 
 
-def git_binds(cwd, gitdir, common):
-    """Narrow write access for felix. Linked worktree: rw objects/refs/logs and worktrees/<id>, with the pointer
-    files that could re-aim git at attacker-chosen config/hooks forced read-only. Plain checkout (git dir is the
-    common dir): the dir is rw for HEAD/index, with hooks, config, info and packed-refs forced read-only."""
+def git_binds(access, cwd, gitdir, common):
+    """Git mounts, to follow the cwd bind. EVERY role gets the common dir read-only (it may sit under a hidden HOME or
+    outside the cwd), so git log/diff/status work. Felix additionally gets rw sub-binds. Linked worktree: objects/,
+    refs/, logs/ and worktrees/<id>. Plain checkout (git dir is the common dir): the dir itself. In both, hooks/,
+    config, info/, packed-refs, config.worktree and the pointer files that could re-aim git at attacker-chosen
+    config/hooks are forced read-only afterwards (later mounts win)."""
+    write, linked = access == "write", gitdir != common
+    outside = not inside(common, cwd)
     a = []
-    if gitdir == common:
-        if not inside(common, cwd):
-            a += ["--bind", common, common]
-        return a + _ro_if_exists(*[os.path.join(common, n) for n in ("hooks", "config", "info", "packed-refs",
-                                                                     "config.worktree")])
-    for n in ("objects", "refs", "logs"):
-        d = os.path.join(common, n)
-        if os.path.isdir(d):
-            a += ["--bind", d, d]
-    a += ["--bind", gitdir, gitdir]
-    a += _ro_if_exists(*[os.path.join(gitdir, n) for n in ("commondir", "gitdir", "config.worktree")])
-    dotgit = os.path.join(cwd, ".git")
-    if os.path.isfile(dotgit):
-        a += _ro_if_exists(dotgit)
+    if linked or outside:
+        a += ["--ro-bind", common, common]
+    if not write:
+        return a + _ro_if_exists(*{os.path.join(d, "config.worktree") for d in (gitdir, common)})
+    rw_parent = gitdir  # the one dir whose files the worker can create
+    if linked:
+        for n in ("objects", "refs", "logs"):
+            d = os.path.join(common, n)
+            if os.path.isdir(d):
+                a += ["--bind", d, d]
+        a += ["--bind", gitdir, gitdir]
+    elif outside:
+        a += ["--bind", common, common]
+    a += _ro_if_exists(*[os.path.join(common, n) for n in ("hooks", "config", "info", "packed-refs")])
+    if linked:
+        a += _ro_if_exists(*[os.path.join(gitdir, n) for n in ("commondir", "gitdir")])
+        dotgit = os.path.join(cwd, ".git")
+        if os.path.isfile(dotgit):
+            a += _ro_if_exists(dotgit)
+    # config.worktree is read when extensions.worktreeConfig is on: pin it. A missing file is overlaid with
+    # /dev/null (bwrap leaves an empty read-only placeholder) so it cannot be created either.
+    for cw in sorted({os.path.join(gitdir, "config.worktree"), os.path.join(common, "config.worktree")}):
+        if os.path.exists(cw):
+            a += ["--ro-bind", cw, cw]
+        elif os.path.dirname(cw) == rw_parent:
+            a += ["--ro-bind", "/dev/null", cw]
     return a
+
+
+def resolver_paths():
+    """Name-resolution files that live under /run (systemd-resolved, NetworkManager...): re-exposed read-only
+    individually so the sockets next to them stay hidden."""
+    cands = [os.path.realpath("/etc/resolv.conf")] + [os.path.join(RUN, "systemd", "resolve", n)
+                                                      for n in ("stub-resolv.conf", "resolv.conf")]
+    out = []
+    for c in cands:
+        if inside(c, RUN) and os.path.isfile(c) and not os.path.islink(c) and c not in out:
+            out.append(c)
+    return out
 
 
 def check_cwd(cwd, home=None):
@@ -128,14 +177,18 @@ def check_cwd(cwd, home=None):
 
 
 def sandbox_argv(access, cwd, bwrap, state_root=None, scratch_real=None, git=None, expose=(), home=None):
-    """bwrap prefix. Mount order matters (later wins): ro root, tmpfs over HOME,/root,/run/user/* and the state dir,
-    read-only re-exposure of harness install trees, the cwd (rw only for write access), scratch home, git binds."""
+    """bwrap prefix. Mount order matters (later wins): ro root, tmpfs over /tmp and /run (host sockets), the
+    resolver files, tmpfs over HOME,/root,/run/user/* and the state dir, read-only re-exposure of harness install
+    trees, the cwd (rw only for write access), scratch home, git binds."""
     cwd = os.path.realpath(cwd)
     masks = check_cwd(cwd, home)
     a = [bwrap, "--die-with-parent", "--unshare-all", "--share-net", "--ro-bind", "/", "/",
-         "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+         "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", RUN]
+    for p in resolver_paths():
+        a += ["--ro-bind", p, p]
     for m in masks:
-        a += ["--tmpfs", m]
+        if not inside(m, RUN):  # already hidden by the /run tmpfs
+            a += ["--tmpfs", m]
     if state_root:
         a += ["--tmpfs", os.path.realpath(state_root)]  # hide other sessions' journals and credentials
     for d in expose:
@@ -143,8 +196,8 @@ def sandbox_argv(access, cwd, bwrap, state_root=None, scratch_real=None, git=Non
     a += ["--bind" if access == "write" else "--ro-bind", cwd, cwd]  # also re-exposes cwd under a tmpfs
     if scratch_real:
         a += ["--bind", scratch_real, SCRATCH]
-    if access == "write" and git:
-        a += git_binds(cwd, git[0], git[1])
+    if git:
+        a += git_binds(access, cwd, git[0], git[1])
     return a + ["--chdir", cwd, "--"]
 
 
@@ -207,22 +260,82 @@ def seed_scratch(sdir, cred, account):
     return home, src, seeded
 
 
-def writeback(home, src, cred, seeded):
-    """Copy credentials back to the source dir only if they changed during the session."""
+def _read_regular(path):
+    """Contents of a regular, single-link file of at most CRED_MAX bytes, opened without following symlinks.
+    ValueError describes the refusal; FileNotFoundError means absent."""
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("not a regular file")
+    if st.st_nlink != 1:
+        raise ValueError("hard-linked file")
+    if st.st_size > CRED_MAX:
+        raise ValueError("larger than %d bytes" % CRED_MAX)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise ValueError("cannot open without following symlinks: %s" % e)
+    with os.fdopen(fd, "rb") as f:
+        st2 = os.fstat(f.fileno())
+        if not stat.S_ISREG(st2.st_mode) or st2.st_nlink != 1 or (st2.st_dev, st2.st_ino) != (st.st_dev, st.st_ino):
+            raise ValueError("file changed while being read")
+        data = f.read(CRED_MAX + 1)
+    if len(data) > CRED_MAX:
+        raise ValueError("larger than %d bytes" % CRED_MAX)
+    return data
+
+
+def writeback(home, src, cred, seeded, refused=None):
+    """Copy credentials the harness refreshed back to the source dir. The scratch home is writable by the (untrusted)
+    worker, so every file is lstat-checked (regular, one link, size cap), opened with O_NOFOLLOW, parsed when it is
+    JSON, and only written when its content changed. The destination is replaced atomically (temp file + rename) and
+    never when it is a symlink or not a regular file. Refusals are appended to `refused` as "name: reason"."""
+    refused = [] if refused is None else refused
     if not src or not os.path.isdir(src):
         return []
     changed = []
     for name in cred.files:
+        if "/" in name or name in ("", ".", ".."):
+            refused.append("%s: invalid credential file name" % name)
+            continue
         p = os.path.join(home, name)
-        if os.path.isfile(p) and _sha(p) != seeded.get(name):
-            tmp = os.path.join(src, ".%s.qrt-tmp" % name)
-            with open(p, "rb") as f:
-                data = f.read()
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            data = _read_regular(p)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as e:
+            refused.append("%s: %s" % (name, e))
+            continue
+        if hashlib.sha256(data).hexdigest() == seeded.get(name):
+            continue  # unchanged
+        if name.endswith(".json"):
+            try:
+                json.loads(data.decode("utf-8"))
+            except ValueError:
+                refused.append("%s: not valid JSON" % name)
+                continue
+        dest = os.path.join(src, name)
+        try:
+            dst = os.lstat(dest)
+        except FileNotFoundError:
+            dst = None
+        if dst is not None and not stat.S_ISREG(dst.st_mode):
+            refused.append("%s: destination is not a regular file (symlink or special file)" % name)
+            continue
+        fd, tmp = tempfile.mkstemp(dir=src, prefix=".%s.qrt-" % name)
+        try:
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
-            os.replace(tmp, os.path.join(src, name))
-            changed.append(name)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, dest)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        changed.append(name)
     return changed
 
 
@@ -240,7 +353,7 @@ def restrictions(role_access, adapter, sandbox_ok):
     """What is actually enforced for a role+harness, by mechanism."""
     fs = "unavailable (sandbox blocked)"
     if sandbox_ok:
-        fs = "enforced: writes confined to cwd + git objects/refs/logs/worktree dir; HOME hidden" if role_access == "write" else "enforced: read-only filesystem; HOME hidden"
+        fs = "enforced: writes confined to cwd + git objects/refs/logs/worktree dir; HOME and /run sockets hidden" if role_access == "write" else "enforced: read-only filesystem; HOME and /run sockets hidden"
     return {"tool_restriction": adapter.tool_restriction(role_access),
             "filesystem_restriction": fs,
             "network_restriction": "none (network shared; provider API access required)",

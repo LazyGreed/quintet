@@ -47,6 +47,8 @@ for line in req["prompt"].splitlines():
     elif cmd == "ls": out(k="text", text="ls " + ",".join(sorted(os.listdir(arg))))
     elif cmd == "append":
         path, _, data = arg.partition(" "); open(path, "a").write(data)
+    elif cmd == "put":
+        path, _, data = arg.partition(" "); open(path, "w").write(data)
     elif cmd == "echo": out(k="text", text=req["prompt"])
     elif cmd == "result": result = arg
     elif cmd == "exit": sys.exit(int(arg))

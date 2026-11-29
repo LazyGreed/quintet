@@ -17,6 +17,8 @@ from .policy import Blocked
 GRACE = float(os.environ.get("QUINTET_RT_GRACE", "5"))  # seconds between graceful, SIGTERM, SIGKILL
 BOOT = ("import sys; sys.path.insert(0, sys.argv[1]); "
         "from quintet_rt import supervisor; supervisor.main(sys.argv[2], sys.argv[3])")
+TEXTS_CAP = 1 << 20     # chars of text kept as the fallback result_text
+RAW_CAP = 64 << 20      # bytes of raw provider output kept in raw.jsonl; the rest is dropped with a marker
 RT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -27,6 +29,8 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
     adapter = adapters.get(binding["harness"])
     if resume_id and not adapter.capabilities().get("resume"):
         raise Blocked("harness %s adapter cannot resume sessions" % binding["harness"])
+    if resume_id and not events.valid_native_id(resume_id):
+        raise Blocked("malformed native session id %r; refusing to pass it to a harness" % (resume_id,))
     if binding["effort"] and binding["effort"] not in adapter.harness_effort_map():
         raise Blocked("harness %s does not support effort %r" % (binding["harness"], binding["effort"]))
     acct = binding["account"]
@@ -64,7 +68,23 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
             raise
         finally:
             log.close()
-        store.update(sid, supervisor={"pid": proc.pid, "token": state.pid_token(proc.pid)})
+        token = None
+        for _ in range(40):  # the identity token is mandatory: without it reconcile could never tell dead from alive
+            token = state.pid_token(proc.pid)
+            if token is not None or proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        if token is None and proc.poll() is not None and store.read(sid)["status"] in events.TERMINAL:
+            return store.read(sid)  # the session was so quick it already finished and was reaped: nothing to identify
+        if token is None:
+            _killpg(proc, signal.SIGKILL)
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                pass
+            _terminate(store, sid, "crashed", "crash", "supervisor exited or could not be identified at startup")
+            raise Blocked("supervisor for session %s exited or could not be identified at startup" % sid)
+        store.update(sid, supervisor={"pid": proc.pid, "token": token})
     finally:
         for fd in fds:
             os.close(fd)  # the supervisor now holds the leases
@@ -78,10 +98,20 @@ class Emitter:
         self.store, self.sid, self.harness, self.writer = store, sid, harness, writer
         self.native = store.read(sid).get("native_session_id")
         self.started, self.texts, self.lock = False, [], threading.Lock()
+        self.text_len, self.text_cut = 0, False
+        self.rawlock, self.raw_len, self.raw_cut = threading.Lock(), 0, False
         self.rawfd = os.open(store.path(sid, "raw.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
 
     def raw(self, line):
-        os.write(self.rawfd, (line + "\n").encode("utf-8", "replace"))
+        data = (line + "\n").encode("utf-8", "replace")
+        with self.rawlock:
+            if self.raw_len + len(data) > RAW_CAP:
+                if not self.raw_cut:
+                    self.raw_cut = True
+                    os.write(self.rawfd, b'{"qrt":"raw.jsonl truncated: size cap reached"}\n')
+                return
+            self.raw_len += len(data)
+            os.write(self.rawfd, data)
 
     def ensure_started(self):
         if not self.started:
@@ -109,7 +139,12 @@ class Emitter:
                 self.native = ev["native_session_id"]
                 self.store.update(self.sid, native_session_id=self.native)
         elif ev["type"] == "text":
-            self.texts.append(ev["text"])
+            room = TEXTS_CAP - self.text_len
+            if room > 0:
+                self.texts.append(ev["text"][:room])
+                self.text_len += len(self.texts[-1])
+            if len(ev["text"]) > max(room, 0):
+                self.text_cut = True
         self.writer.write(ev)
 
 
@@ -136,7 +171,7 @@ def run(store, sid):
         bw = policy.find_bwrap()
         if not bw:
             raise Blocked("bwrap disappeared; refusing to run unsandboxed")
-        git = policy.git_dirs(meta["cwd"]) if meta["access"] == "write" else None
+        git = policy.git_dirs(meta["cwd"])
         env = policy.clean_env(cred, aenv)
         expose = policy.exposure(argv, adapter.readonly_paths(), policy.masked_dirs(), env.get("PATH"))
         full = policy.sandbox_argv(meta["access"], meta["cwd"], bw, store.root, home, git, expose) + list(argv)
@@ -202,7 +237,10 @@ def run(store, sid):
                 pass
         if cred is not None and home:
             try:
-                policy.writeback(home, src, cred, seeded)
+                refused = []
+                policy.writeback(home, src, cred, seeded, refused)
+                for r in refused:
+                    _err(emit, "policy", "credential writeback refused: " + r)
             except Exception as e:
                 _err(emit, "other", "credential writeback failed: %s" % e)
         _finish(store, sid, emit, writer, result, reason or ("cancelled" if stop.is_set() else None), failure, proc)
@@ -227,8 +265,10 @@ def _finish(store, sid, emit, writer, result, reason, failure, proc):
     emit.ensure_started()
     text = (result or {}).get("result_text")
     if text is None:
-        text = "".join(emit.texts)
-    native = (result or {}).get("native_session_id") or emit.native
+        text = "".join(emit.texts) + ("\n[truncated: text size cap reached]" if emit.text_cut else "")
+    native = (result or {}).get("native_session_id")
+    if not events.valid_native_id(native):
+        native = emit.native
     writer.write({"type": "session.finished", "status": status, "result_text": text, "native_session_id": native})
     store.update(sid, status=status, native_session_id=native, finished_at=events.now(), exit_code=rc)
 
@@ -263,12 +303,12 @@ def _terminate_locked(store, sid, status, cls, msg):
     path = store.path(sid, "events.jsonl")
     meta = store.read(sid)
     w = events.EventWriter(path)
+    native = meta["native_session_id"] if events.valid_native_id(meta["native_session_id"]) else None
     try:
         if not any(e["type"] == "session.started" for e in events.read_events(path)):
-            w.write({"type": "session.started", "harness": meta["harness"], "native_session_id": meta["native_session_id"]})
+            w.write({"type": "session.started", "harness": meta["harness"], "native_session_id": native})
         w.write({"type": "error", "class": cls, "message": msg})
-        w.write({"type": "session.finished", "status": status, "result_text": None,
-                 "native_session_id": meta["native_session_id"]})
+        w.write({"type": "session.finished", "status": status, "result_text": None, "native_session_id": native})
     finally:
         w.close()
     store.write(sid, dict(meta, status=status, finished_at=events.now()))

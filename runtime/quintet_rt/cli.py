@@ -1,6 +1,7 @@
 """quintet-rt command line. JSON on stdout (doctor: text unless --json).
 
-Exit codes: 0 ok, 1 session failed, 2 usage/config error, 3 BLOCKED (policy/capability), 124 timeout.
+Exit codes: 0 ok, 1 session failed, 2 usage/config error, 3 BLOCKED (policy/capability; doctor: sandbox
+unavailable), 124 timeout.
 """
 import argparse
 import json
@@ -104,7 +105,7 @@ def _plan(cfg, role, cwd, root):
                env_keys=sorted(policy.clean_env(cred, aenv)),
                effort_supported=(b["effort"] is None or b["effort"] in adapter.harness_effort_map()),
                sandbox_argv=policy.sandbox_argv(
-                   access, cwd, bw, root, "<scratch-home>", policy.git_dirs(cwd) if access == "write" else None,
+                   access, cwd, bw, root, "<scratch-home>", policy.git_dirs(cwd),
                    policy.exposure(argv, adapter.readonly_paths(), policy.masked_dirs(),
                                    policy.clean_env(cred, aenv).get("PATH"))) if bw else None)
     return out
@@ -175,7 +176,7 @@ def run(a, out):
         except config.ConfigError as e:
             cfg, srcs, err = None, [], str(e)
         r = _doctor(project, cfg, srcs, err)
-        return (r if a.json else _doctor_text(r)), 0
+        return (r if a.json else _doctor_text(r)), 0 if r["sandbox"]["ok"] else 3  # 3 = BLOCKED, like dispatch
     cfg, _ = config.load(project)
     if a.cmd == "plan":
         return _plan(cfg, a.role, _cwd(a.cwd or os.getcwd()), state.state_dir(project)), 0
@@ -193,6 +194,8 @@ def run(a, out):
             raise UsageError("session %s is still %s" % (a.id, old["status"]))
         if not old["native_session_id"]:
             raise Blocked("session %s has no native session id to resume" % a.id)
+        if not events.valid_native_id(old["native_session_id"]):
+            raise Blocked("session %s has a malformed native session id; refusing to pass it to a harness" % a.id)
         if cfg is None or cfg["agents"][old["role"]]["harness"] != old["harness"]:
             raise UsageError("configured harness for %s no longer matches the session's (%s)" % (old["role"], old["harness"]))
         res = _launch(a, store, cfg, old["role"], old["cwd"], _brief(a.brief), stream=old["stream"],

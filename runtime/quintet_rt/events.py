@@ -1,6 +1,7 @@
 """Normalized worker events: one JSON object per line, monotonic seq, UTC timestamp."""
 import json
 import os
+import re
 import threading
 import time
 
@@ -16,8 +17,13 @@ FIELDS = {
     "error": ("class", "message", "retry_at"),
     "session.finished": ("status", "result_text", "native_session_id"),
 }
+NATIVE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")  # no leading '-', no whitespace/slashes: argv-safe
 DEFAULTS = {"native_session_id": None, "cost_usd": None, "retry_at": None, "cache": 0,
             "input": 0, "output": 0, "message": "", "result_text": None}
+
+
+def valid_native_id(value):
+    return isinstance(value, str) and NATIVE_ID_RE.fullmatch(value) is not None
 
 
 def now():
@@ -38,6 +44,8 @@ def normalize(ev):
             out[f] = DEFAULTS[f]
         else:
             raise ValueError("%s: missing field %r" % (t, f))
+    if out.get("native_session_id") is not None and not valid_native_id(out["native_session_id"]):
+        raise ValueError("native_session_id must match %s" % NATIVE_ID_RE.pattern)
     if t == "text" and not isinstance(out["text"], str):
         raise ValueError("text must be a string")
     if t == "tool" and not (isinstance(out["name"], str) and isinstance(out["status"], str)):
@@ -64,7 +72,7 @@ def read_events(path, after=0):
                     ev = json.loads(line)
                 except ValueError:
                     continue  # torn or foreign line
-                if ev.get("seq", 0) > after:
+                if isinstance(ev, dict) and isinstance(ev.get("seq"), int) and ev["seq"] > after:
                     out.append(ev)
     except FileNotFoundError:
         pass
@@ -79,6 +87,15 @@ class EventWriter:
         self.seq = evs[-1]["seq"] if evs else 0
         self.lock = threading.Lock()
         self.fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:  # a writer killed mid-line leaves a torn tail: end it so our first event is not glued onto it
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                if f.tell():
+                    f.seek(-1, os.SEEK_END)
+                    if f.read(1) != b"\n":
+                        os.write(self.fd, b"\n")
+        except OSError:
+            pass
 
     def write(self, ev):
         ev = normalize(ev)

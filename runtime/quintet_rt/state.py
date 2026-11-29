@@ -71,7 +71,10 @@ class Store:
         return os.path.join(self.sdir(sid), name)
 
     def ids(self):
-        return sorted(os.listdir(os.path.join(self.root, "sessions")))
+        """Sessions that have a session.json (a dir mid-creation or left by a crash has none: skipped)."""
+        base = os.path.join(self.root, "sessions")
+        return sorted(n for n in os.listdir(base)
+                      if ID_RE.match(n) and os.path.isfile(os.path.join(base, n, "session.json")))
 
     def create(self, sid, meta, prompt):
         d = self.sdir(sid)
@@ -112,8 +115,12 @@ class Store:
             return meta
 
     def alive(self, meta):
+        """Live only with an identity token: a missing token can never match (None == None would keep a dead or
+        unidentifiable supervisor 'alive' forever), so such a session is reconciled as crashed."""
         sup = meta.get("supervisor")
-        return bool(sup) and pid_token(sup["pid"]) == sup["token"]
+        if not isinstance(sup, dict) or not isinstance(sup.get("pid"), int) or sup.get("token") is None:
+            return False
+        return pid_token(sup["pid"]) == sup["token"]
 
     def lease(self, name, sid):
         """Exclusive flock lease. The supervisor inherits the fd, so a dead supervisor frees it."""
