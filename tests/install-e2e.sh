@@ -1713,7 +1713,8 @@ rt_inst() {
   rt_rc=0
   "$root/install.sh" --no-tui --no-web "$@" > "$tmp/rt-out" 2> "$tmp/rt-err" || rt_rc=$?
 }
-rt_runtime_block_count() { grep -Fxc '## Heterogeneous runtime' "$1" || true; }
+rt_runtime_block_count() { grep -Fxc '## Runtime' "$1" || true; }
+rt_data() { printf '%s' "$XDG_DATA_HOME/quintet"; }
 
 # Help documents every new option and variable.
 "$root/install.sh" --help > "$tmp/rt-help"
@@ -1813,16 +1814,21 @@ assert c == {'version': 1, 'main': {'harness': 'claude'}, 'agents': {
     'vera': {'harness': 'claude', 'model': 'opus'},
     'iris': {'harness': 'pi', 'account': sys.argv[2]}}}, c
 PY
-[[ -x "$rt_proj/.quintet/runtime/quintet-rt" && -f "$rt_proj/.quintet/runtime/quintet_rt/cli.py" ]]
-for role in felix vera iris nora; do [[ -f "$rt_proj/.quintet/agents/$role.md" ]]; done
+# Runtime code lives only under the user's data directory; the project gets runtime.json and nothing else,
+# so a write-role worker in the project cannot change code the coordinator runs.
+[[ -x "$XDG_DATA_HOME/quintet/runtime/quintet-rt" && -f "$XDG_DATA_HOME/quintet/runtime/quintet_rt/cli.py" ]]
+for role in felix vera iris nora; do [[ -f "$XDG_DATA_HOME/quintet/agents/$role.md" ]]; done
+[[ "$(find "$rt_proj/.quintet" | sort | tr '\n' ' ')" == "$rt_proj/.quintet $rt_proj/.quintet/runtime.json " ]]
+[[ -z "$(find "$rt_proj" \( -name 'quintet-rt' -o -name 'quintet_rt' -o -name '.quintet-runtime-*' \) | head -n1)" ]]
+# The core refuses a project config inside a write role's cwd; the installer says so.
+grep -Fq 'RUNTIME WARN a write role routed through the runtime cannot use the project config' "$tmp/rt-out"
 # The launcher works from the install and agrees with the preview.
-"$rt_proj/.quintet/runtime/quintet-rt" --project "$rt_proj" plan felix > "$tmp/rt-plan"
+"$XDG_DATA_HOME/quintet/runtime/quintet-rt" --project "$rt_proj" plan felix > "$tmp/rt-plan"
 grep -Fq 'runtime' "$tmp/rt-plan"
 # Only the coordinator harness's instruction file carries the runtime section (once), with no polling.
 [[ "$(rt_runtime_block_count "$rt_proj/CLAUDE.md")" -eq 1 ]]
-grep -Fq 'quintet-rt dispatch' "$rt_proj/CLAUDE.md"
-grep -Fq 'quintet-rt wait' "$rt_proj/CLAUDE.md"
-grep -Fq 'never changes a role' "$rt_proj/CLAUDE.md"
+grep -Fq '`~/.local/share/quintet/runtime/quintet-rt plan <role>`' "$rt_proj/CLAUDE.md"
+grep -Fq '`dispatch|wait|result`; never poll. Same authority.' "$rt_proj/CLAUDE.md"
 [[ "$(rt_runtime_block_count "$rt_proj/AGENTS.md")" -eq 0 ]]
 assert_absent 'quintet-rt' "$rt_proj/AGENTS.md"
 if grep -rlF 'quintet-rt' "$rt_proj/.claude/agents" "$rt_proj/.codex/agents" 2>/dev/null; then
@@ -1833,7 +1839,7 @@ if grep -rIlF 'CANARY-SECRET-TOKEN' "$rt_proj" "$tmp/rt-out" "$tmp/rt-err" "$HOM
   echo "credential contents leaked" >&2; exit 1
 fi
 [[ -z "$(find "$rt_proj" "$HOME" -name 'auth.json' | head -n1)" ]]
-[[ -z "$(find "$rt_proj/.quintet" -perm /o+w | head -n1)" ]]
+[[ -z "$(find "$rt_proj/.quintet" "$XDG_DATA_HOME/quintet" -perm /o+w | head -n1)" ]]
 # Idempotent: a rerun changes nothing and adds no backups.
 snapshot_tree "$rt_proj" "$tmp/rt-first"
 snapshot_tree "$HOME" "$tmp/rt-first-home"
@@ -1845,6 +1851,16 @@ diff -u "$tmp/rt-first" "$tmp/rt-second"
 diff -u "$tmp/rt-first-home" "$tmp/rt-second-home"
 [[ -z "$(find "$rt_proj" -name '*quintet-backup*' | head -n1)" ]]
 chmod 600 "$rt_account/auth.json" 2>/dev/null || true
+# A read-only role routed in project scope has no write-role problem, so no warning.
+rt_fresh
+rt_inst --harness claude --scope project --target "$rt_proj" --vera codex
+[[ "$rt_rc" -eq 0 ]]
+assert_absent 'RUNTIME WARN a write role' "$tmp/rt-out"
+# Global scope has no project config, so no warning even for a write role.
+rt_fresh
+rt_inst --harness claude --scope global --felix codex
+[[ "$rt_rc" -eq 0 ]]
+assert_absent 'RUNTIME WARN a write role' "$tmp/rt-out"
 # Dry-run writes nothing even when a role routes through the runtime.
 rt_fresh
 snapshot_tree "$rt_proj" "$tmp/rt-dry-before"
@@ -1880,7 +1896,7 @@ grep -Fqx 'Keep this.' "$rt_proj/AGENTS.md"
 # Explicit runtime request with every role native writes a main-only config; env works too.
 rt_fresh
 rt_inst --harness claude --scope project --target "$rt_proj" --with-runtime
-[[ "$rt_rc" -eq 0 && -f "$rt_proj/.quintet/runtime.json" && -x "$rt_proj/.quintet/runtime/quintet-rt" ]]
+[[ "$rt_rc" -eq 0 && -f "$rt_proj/.quintet/runtime.json" && -x "$XDG_DATA_HOME/quintet/runtime/quintet-rt" && ! -e "$rt_proj/.quintet/runtime" ]]
 python3 -I -B -c 'import json,sys; c=json.load(open(sys.argv[1])); assert c=={"version":1,"main":{"harness":"claude"}}, c' "$rt_proj/.quintet/runtime.json"
 rt_fresh
 QUINTET_WITH_RUNTIME=1 rt_inst --harness claude --scope project --target "$rt_proj"
@@ -1900,7 +1916,7 @@ if cmp -s "$rt_proj/.quintet/runtime.json" "$tmp/rt-orig-config"; then echo "con
 rt_inst --scope project --target "$rt_proj" --uninstall-runtime
 [[ "$rt_rc" -eq 0 ]]
 cmp "$rt_proj/.quintet/runtime.json" "$tmp/rt-orig-config"
-[[ ! -e "$rt_proj/.quintet/runtime" && ! -e "$rt_proj/.quintet/agents" && ! -e "$rt_proj/.quintet/.quintet-runtime-manifest" ]]
+[[ ! -e "$XDG_DATA_HOME/quintet" ]]
 # The native install is untouched, and a second uninstall is a no-op.
 [[ -f "$rt_proj/CLAUDE.md" && -f "$rt_proj/.claude/agents/felix.md" ]]
 rt_inst --scope project --target "$rt_proj" --uninstall-runtime
@@ -1911,17 +1927,17 @@ cmp "$rt_proj/.quintet/runtime.json" "$tmp/rt-orig-config"
 rt_fresh
 rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
 [[ "$rt_rc" -eq 0 ]]
-printf '# mine\n' >> "$rt_proj/.quintet/runtime/quintet_rt/cli.py"
+printf '# mine\n' >> "$XDG_DATA_HOME/quintet/runtime/quintet_rt/cli.py"
 printf '\n' >> "$rt_proj/.quintet/runtime.json"
 printf 'user note\n' > "$rt_proj/.quintet/NOTES.txt"
-cp "$rt_proj/.quintet/runtime/quintet_rt/cli.py" "$tmp/rt-edited-cli"
+cp "$XDG_DATA_HOME/quintet/runtime/quintet_rt/cli.py" "$tmp/rt-edited-cli"
 cp "$rt_proj/.quintet/runtime.json" "$tmp/rt-edited-config"
 rt_inst --scope project --target "$rt_proj" --uninstall-runtime
 [[ "$rt_rc" -eq 0 ]]
-cmp "$rt_proj/.quintet/runtime/quintet_rt/cli.py" "$tmp/rt-edited-cli"
+cmp "$XDG_DATA_HOME/quintet/runtime/quintet_rt/cli.py" "$tmp/rt-edited-cli"
 cmp "$rt_proj/.quintet/runtime.json" "$tmp/rt-edited-config"
 grep -Fqx 'user note' "$rt_proj/.quintet/NOTES.txt"
-[[ ! -e "$rt_proj/.quintet/runtime/quintet-rt" && ! -e "$rt_proj/.quintet/agents" ]]
+[[ ! -e "$XDG_DATA_HOME/quintet/runtime/quintet-rt" && ! -e "$XDG_DATA_HOME/quintet/agents" ]]
 grep -Fq 'KEEP' "$tmp/rt-out"
 
 # A BLOCKED doctor does not pass silently: exit 3, config kept, a marker, and a rerun clears it.
@@ -1931,9 +1947,9 @@ PATH="$tmp/rtblockbin:$rt_base_path" rt_inst --harness claude --scope project --
 grep -Fq 'RUNTIME BLOCKED' "$tmp/rt-out"
 grep -Fq 'PARTIAL' "$tmp/rt-out"
 assert_absent '^DONE$' "$tmp/rt-out"
-[[ -f "$rt_proj/.quintet/runtime.json" && -f "$rt_proj/.quintet/.quintet-runtime-blocked" ]]
+[[ -f "$rt_proj/.quintet/runtime.json" && -f "$XDG_DATA_HOME/quintet/.quintet-runtime-blocked" && ! -e "$rt_proj/.quintet/.quintet-runtime-blocked" ]]
 rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
-[[ "$rt_rc" -eq 0 && ! -e "$rt_proj/.quintet/.quintet-runtime-blocked" ]]
+[[ "$rt_rc" -eq 0 && ! -e "$XDG_DATA_HOME/quintet/.quintet-runtime-blocked" ]]
 grep -Fqx 'DONE' "$tmp/rt-out"
 
 # Refuse symlinked targets; nothing is written through them.
@@ -1943,7 +1959,15 @@ ln -s "$tmp/rt-elsewhere" "$rt_proj/.quintet"
 rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
 [[ "$rt_rc" -ne 0 ]]
 grep -Fq 'Refusing symlinked path' "$tmp/rt-err"
-[[ -z "$(find "$tmp/rt-elsewhere" -mindepth 1 | head -n1)" ]]
+[[ -z "$(find "$tmp/rt-elsewhere" -mindepth 1 | head -n1)" && ! -e "$XDG_DATA_HOME/quintet" ]]
+# A symlinked data directory is refused too, and nothing is written through it.
+rt_fresh
+mkdir -p "$tmp/rt-elsewhere2" "$XDG_DATA_HOME"
+ln -s "$tmp/rt-elsewhere2" "$XDG_DATA_HOME/quintet"
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -ne 0 ]]
+grep -Fq 'Refusing symlinked path' "$tmp/rt-err"
+[[ -z "$(find "$tmp/rt-elsewhere2" -mindepth 1 | head -n1)" && ! -e "$rt_proj/.quintet" ]]
 rt_fresh
 mkdir -p "$rt_proj/.quintet"
 printf 'precious\n' > "$tmp/rt-precious"
@@ -1953,15 +1977,66 @@ rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
 grep -Fqx 'precious' "$tmp/rt-precious"
 grep -Fq 'Refusing symlinked path' "$tmp/rt-err"
 
-# An Antigravity coordinator cannot take the runtime section (rule budget): fail closed, undo, explain.
+# Every harness is a valid coordinator with any worker routing. Antigravity has the tightest rule budget
+# (24000 bytes), so its coordinator file must carry the runtime section and still load whole.
+rt_agy_cap=24000
+for sc in project global; do
+  rt_fresh
+  rt_scope_args=(--scope "$sc"); [[ "$sc" != project ]] || rt_scope_args+=(--target "$rt_proj")
+  rt_inst --harness antigravity "${rt_scope_args[@]}" --coordinator agy --felix pi --vera claude --iris codex --nora pi
+  [[ "$rt_rc" -eq 0 ]] || { cat "$tmp/rt-err" >&2; exit 1; }
+  grep -Fqx 'DONE' "$tmp/rt-out"
+  if [[ "$sc" == project ]]; then rt_rules="$rt_proj/.agents/rules/AGENTS.md"; else rt_rules="$HOME/.gemini/config/plugins/quintet/rules/AGENTS.md"; fi
+  [[ "$(wc -c < "$rt_rules")" -le "$rt_agy_cap" ]]
+  [[ "$(rt_runtime_block_count "$rt_rules")" -eq 1 ]]
+  grep -Fq 'quintet-rt plan <role>' "$rt_rules"
+  grep -Fq 'ROUTING felix harness=pi route=runtime access=write' "$tmp/rt-out"
+  grep -Fq 'ROUTING vera harness=claude route=runtime access=read-only' "$tmp/rt-out"
+  [[ -x "$XDG_DATA_HOME/quintet/runtime/quintet-rt" ]]
+  # The base rules (no runtime) stay within the budget with room for the section: nothing was cut.
+  rt_fresh
+  rt_scope_args=(--scope "$sc"); [[ "$sc" != project ]] || rt_scope_args+=(--target "$rt_proj")
+  rt_inst --harness antigravity "${rt_scope_args[@]}"
+  [[ "$rt_rc" -eq 0 ]]
+  if [[ "$sc" == project ]]; then rt_plain="$rt_proj/.agents/rules/AGENTS.md"; else rt_plain="$HOME/.gemini/config/plugins/quintet/rules/AGENTS.md"; fi
+  [[ "$(rt_runtime_block_count "$rt_plain")" -eq 0 ]]
+  [[ "$(wc -c < "$rt_rules")" -gt "$(wc -c < "$rt_plain")" ]]
+  # With the section removed, the routed file equals the plain one: the base text is unchanged.
+  awk '$0 == "## Runtime" { skip = 2; next } skip > 0 { skip--; next } { print }' "$rt_rules" | cmp -s - "$rt_plain" ||
+    { echo "runtime install changed base antigravity rules ($sc)" >&2; exit 1; }
+done
+# One case per coordinator harness: only its instruction file gets the section, within every budget.
+rt_cases=(
+  "pi|--harness pi --scope project|AGENTS.md|--felix claude --vera codex --iris agy"
+  "claude|--harness claude --scope project|CLAUDE.md|--felix codex --vera pi --nora agy"
+  "codex|--harness codex --scope project|AGENTS.md|--felix agy --vera claude --iris pi"
+  "agy|--harness antigravity --scope project|.agents/rules/AGENTS.md|--felix codex --vera pi --iris claude --nora codex"
+)
+for entry in "${rt_cases[@]}"; do
+  IFS='|' read -r coord base file extra <<< "$entry"
+  rt_fresh
+  # shellcheck disable=SC2086
+  rt_inst $base --target "$rt_proj" --coordinator "$coord" $extra
+  [[ "$rt_rc" -eq 0 ]] || { cat "$tmp/rt-err" >&2; exit 1; }
+  grep -Fqx 'DONE' "$tmp/rt-out"
+  [[ "$(rt_runtime_block_count "$rt_proj/$file")" -eq 1 ]]
+  grep -Fq 'route: runtime' "$rt_proj/$file"
+  [[ "$(grep -rlFx '## Runtime' "$rt_proj" | wc -l)" -eq 1 ]]
+  case "$coord" in codex) [[ "$(wc -c < "$rt_proj/$file")" -le 32768 ]] ;; agy) [[ "$(wc -c < "$rt_proj/$file")" -le "$rt_agy_cap" ]] ;; esac
+  [[ -x "$XDG_DATA_HOME/quintet/runtime/quintet-rt" && "$(find "$rt_proj/.quintet" -type f | wc -l)" -eq 1 ]]
+done
+# Both scopes share one copy of the code: removing one scope keeps it, the last removal deletes it.
 rt_fresh
-snapshot_tree "$rt_proj" "$tmp/rt-agy-before"
-rt_inst --harness antigravity --scope project --target "$rt_proj" --felix codex
-[[ "$rt_rc" -ne 0 ]]
-grep -Fq 'does not fit' "$tmp/rt-err"
-snapshot_tree "$rt_proj" "$tmp/rt-agy-after"
-diff -u "$tmp/rt-agy-before" "$tmp/rt-agy-after"
-# ...but Antigravity can be a worker harness.
+rt_inst --harness claude --scope global --felix codex
+[[ "$rt_rc" -eq 0 ]]
+rt_inst --harness claude --scope project --target "$rt_proj" --vera codex
+[[ "$rt_rc" -eq 0 ]]
+rt_inst --scope project --target "$rt_proj" --uninstall-runtime
+[[ "$rt_rc" -eq 0 && -x "$XDG_DATA_HOME/quintet/runtime/quintet-rt" && -f "$XDG_CONFIG_HOME/quintet/runtime.json" && ! -e "$rt_proj/.quintet" ]]
+grep -Fq 'still used by 1 other install scope' "$tmp/rt-out"
+rt_inst --scope global --uninstall-runtime
+[[ "$rt_rc" -eq 0 && ! -e "$XDG_DATA_HOME/quintet" && ! -e "$XDG_CONFIG_HOME/quintet" ]]
+# Antigravity as a worker harness.
 rt_fresh
 rt_inst --harness claude --scope project --target "$rt_proj" --vera agy
 [[ "$rt_rc" -eq 0 ]]

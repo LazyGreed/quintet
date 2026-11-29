@@ -243,6 +243,8 @@ def test_runtime_routing(root: Path):
     # felix -> claude, with a model; then an invalid effort shows an error and a valid one clears it.
     session.send(ARROW_DOWN + ENTER + ENTER)
     session.expect(b'ROUTING felix harness=claude route=runtime access=write')
+    # A project config cannot serve a write role whose cwd contains it; the preview says so.
+    session.expect(b'RUNTIME WARN a write role routed through the runtime cannot use the project config')
     session.send(b'm')
     session.expect(b'felix model [')
     session.send(b'opus' + ENTER)
@@ -263,15 +265,20 @@ def test_runtime_routing(root: Path):
     session.expect(b'Routing')
     session.expect(b'ROUTING felix harness=claude model=opus effort=high route=runtime access=write')
     session.expect(b'ROUTING vera harness=pi route=native access=read-only')
+    session.expect(b'RUNTIME WARN a write role routed through the runtime')
     assert not (project / '.quintet').exists()  # the review is a dry run
     session.send(ENTER)
     session.expect(b'DONE')
     session.finish()
     config = json.loads((project / '.quintet/runtime.json').read_text())
     assert config['agents']['felix'] == {'harness': 'claude', 'model': 'opus', 'effort': 'high'}, config
-    assert os.access(project / '.quintet/runtime/quintet-rt', os.X_OK)
-    assert (project / '.quintet/agents/felix.md').is_file()
-    assert 'quintet-rt dispatch' in (project / 'AGENTS.md').read_text()
+    # The runtime code is only under the user's data directory; the project keeps just runtime.json.
+    data = Path(os.environ['XDG_DATA_HOME']) / 'quintet'
+    assert os.access(data / 'runtime/quintet-rt', os.X_OK)
+    assert (data / 'agents/felix.md').is_file()
+    assert sorted(p.name for p in (project / '.quintet').rglob('*')) == ['runtime.json'], list((project / '.quintet').rglob('*'))
+    assert not list(project.rglob('quintet-rt')) and not list(project.rglob('quintet_rt'))
+    assert 'quintet-rt plan <role>' in (project / 'AGENTS.md').read_text()
 
 
 def test_runtime_all_native_default(root: Path):

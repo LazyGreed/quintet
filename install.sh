@@ -78,16 +78,19 @@ Heterogeneous runtime (optional): run a role on another harness through quintet-
   QUINTET_<ROLE>_MODEL/_EFFORT/_ACCOUNT, QUINTET_WITH_RUNTIME=1; flags win.
   A role routes through the runtime when its harness differs from the coordinator's or it
   has a model, effort, or account. Only then (or with --with-runtime) the installer writes
-  runtime.json (global: ${XDG_CONFIG_HOME:-~/.config}/quintet; project: PROJECT/.quintet), copies
-  the runtime and agent profiles (global: ${XDG_DATA_HOME:-~/.local/share}/quintet; project:
-  PROJECT/.quintet; launcher: runtime/quintet-rt), adds a routing section to the coordinator's
-  instructions, and runs `quintet-rt doctor` (read-only; no model calls). A BLOCKED doctor keeps
-  the config, writes .quintet-runtime-blocked beside the runtime, and exits 3. All-native
-  choices write nothing. The Antigravity rule budget has no room for the routing section, so
-  Antigravity cannot be the coordinator of a runtime install (it can be a worker harness).
+  runtime.json (global: ${XDG_CONFIG_HOME:-~/.config}/quintet; project: PROJECT/.quintet),
+  copies the runtime and agent profiles to ${XDG_DATA_HOME:-~/.local/share}/quintet for both
+  scopes (launcher: runtime/quintet-rt; a project install writes nothing else under PROJECT,
+  so a write-role worker cannot change code the coordinator runs), adds a short routing section
+  to the coordinator's instructions, and runs `quintet-rt doctor` (read-only; no model calls).
+  A BLOCKED doctor keeps the config, writes .quintet-runtime-blocked beside the runtime, and
+  exits 3. All-native choices write nothing. quintet-rt refuses a config path inside a write
+  role's cwd, so a project runtime.json cannot serve a write role (Felix) whose cwd is the
+  project or a parent; use a cwd outside the project (a separate worktree) or a global install (read-only
+  roles are unaffected).
   --routing-preview prints the resolved routing and exits. --uninstall-runtime removes only
-  what the installer added (files changed since are kept) and restores the backed-up
-  runtime.json; rerun the plain install to refresh coordinator instructions.
+  what the installer added for this scope (files changed since are kept; the shared code goes
+  with the last scope using it) and restores the backed-up runtime.json; rerun the plain install to refresh coordinator instructions.
 USAGE
 }
 # kind is h|m|e|a; the role name coordinator is main.
@@ -441,28 +444,23 @@ def inside(path, root):
     path, root = os.path.abspath(path), os.path.abspath(root)
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
+def act_scope_id(a):
+    if a[0] == "global":
+        print("global")
+    else:
+        print("p-" + hashlib.sha256(os.path.realpath(a[1]).encode()).hexdigest()[:16])
+
 def act_uninstall(a):
-    dry, qroot, cfg, manifest = a[0] == "1", a[1], a[2], a[3]
-    m = read_manifest(manifest)
+    dry, qroot, cfg, record, manifest = a[0] == "1", a[1], a[2], a[3], a[4]
+    m = read_manifest(record)
     if m is None:
-        print("NOTHING no runtime manifest at %s; nothing to remove" % manifest)
+        print("NOTHING no runtime install recorded for this scope at %s; nothing to remove" % record)
         return
     tag = " (dry run)" if dry else ""
     def drop(p):
         if not dry:
             os.remove(p)
         print("REMOVE %s%s" % (p, tag))
-    for want, p in m["files"]:
-        if not inside(p, qroot):
-            print("KEEP %s (outside the runtime root)" % p)
-        elif os.path.islink(p):
-            print("KEEP %s (symlink)" % p)
-        elif not os.path.exists(p):
-            continue
-        elif not os.path.isfile(p) or sha(p) != want:
-            print("KEEP %s (modified since install)" % p)
-        else:
-            drop(p)
     c = m["config"]
     if c:
         want, p, backup = c
@@ -488,6 +486,35 @@ def act_uninstall(a):
                 print("RESTORE %s from %s%s" % (p, backup, tag))
             else:
                 drop(p)
+    drop(record)
+    if not dry:
+        for d in (os.path.dirname(cfg),):
+            if os.path.basename(d) in ("quintet", ".quintet"):
+                try:
+                    os.rmdir(d)
+                except OSError:
+                    pass
+    # The runtime code is shared by every scope; remove it with the last scope that uses it.
+    try:
+        others = [f for f in os.listdir(qroot)
+                  if f.startswith(".quintet-runtime-scope.") and os.path.join(qroot, f) != record]
+    except OSError:
+        others = []
+    if others:
+        print("KEEP %s (runtime still used by %d other install scope(s))" % (qroot, len(others)))
+        return
+    fm = read_manifest(manifest)
+    for want, p in (fm["files"] if fm else []):
+        if not inside(p, qroot):
+            print("KEEP %s (outside the runtime root)" % p)
+        elif os.path.islink(p):
+            print("KEEP %s (symlink)" % p)
+        elif not os.path.exists(p):
+            continue
+        elif not os.path.isfile(p) or sha(p) != want:
+            print("KEEP %s (modified since install)" % p)
+        else:
+            drop(p)
     marker = os.path.join(qroot, ".quintet-runtime-blocked")
     if os.path.isfile(marker) and not os.path.islink(marker):
         drop(marker)
@@ -497,14 +524,15 @@ def act_uninstall(a):
                 for f in files:
                     if f.endswith(".pyc"):
                         os.remove(os.path.join(root, f))
-        os.remove(manifest)
+        if os.path.exists(manifest):
+            os.remove(manifest)
         cands = [os.path.join(qroot, "runtime", "quintet_rt", "adapters", "__pycache__"),
                  os.path.join(qroot, "runtime", "quintet_rt", "__pycache__"),
                  os.path.join(qroot, "runtime", "quintet_rt", "adapters"),
                  os.path.join(qroot, "runtime", "quintet_rt"), os.path.join(qroot, "runtime"),
-                 os.path.join(qroot, "agents"), qroot, os.path.dirname(cfg)]
+                 os.path.join(qroot, "agents"), qroot]
         for d in cands:
-            if os.path.basename(d) in ("quintet", ".quintet", "runtime", "quintet_rt", "adapters", "agents", "__pycache__"):
+            if os.path.basename(d) in ("quintet", "runtime", "quintet_rt", "adapters", "agents", "__pycache__"):
                 try:
                     os.rmdir(d)
                 except OSError:
@@ -546,7 +574,7 @@ def act_doctor(a):
     print("RUNTIME doctor ok; dispatch_ready=%s" % r.get("dispatch_ready"))
 
 ACTIONS = {"build": act_build, "cfg-state": act_cfg_state, "manifest": act_manifest,
-           "uninstall": act_uninstall, "doctor": act_doctor}
+           "uninstall": act_uninstall, "doctor": act_doctor, "scope-id": act_scope_id}
 if len(sys.argv) < 2 or sys.argv[1] not in ACTIONS:
     die("unknown action")
 ACTIONS[sys.argv[1]](sys.argv[2:])
@@ -557,19 +585,33 @@ rt_py() { python3 -I -B -c "$RT_PY" "$@"; }
 rt_norm() { if [[ "$1" == antigravity ]]; then printf agy; else printf '%s' "$1"; fi; }
 rt_coord=''
 rt_qroot=''; rt_qstop=''; rt_cfg=''; rt_cfgstop=''; rt_used=''; rt_blocked=0
+# Runtime code, agent profiles, and records live only under the user's data directory,
+# for both scopes: a project directory is writable by a write-role worker, which must
+# not be able to change code the coordinator later runs. A project install writes only
+# PROJECT/.quintet/runtime.json.
 rt_paths() {
   local data cfgh
+  data="${XDG_DATA_HOME-}"; [[ "$data" == /* ]] || data="$HOME/.local/share"
+  rt_qroot="$data/quintet"; rt_qstop="$data"
   if [[ "$scope" == global ]]; then
-    data="${XDG_DATA_HOME-}"; [[ "$data" == /* ]] || data="$HOME/.local/share"
     cfgh="${XDG_CONFIG_HOME-}"; [[ "$cfgh" == /* ]] || cfgh="$HOME/.config"
-    rt_qroot="$data/quintet"; rt_qstop="$data"
     rt_cfg="$cfgh/quintet/runtime.json"; rt_cfgstop="$cfgh"
   else
-    rt_qroot="$target/.quintet"; rt_qstop="$target"
     rt_cfg="$target/.quintet/runtime.json"; rt_cfgstop="$target"
   fi
 }
-rt_launcher_display() { printf '%s' "$rt_qroot/runtime/quintet-rt"; }
+# One record per install scope (global, or one per project); the shared code is removed
+# with the last record.
+rt_scope_record() {
+  local id
+  if [[ "$scope" == global ]]; then id=global; else id="$(rt_py scope-id project "$target")" || return 1; fi
+  printf '%s' "$rt_qroot/.quintet-runtime-scope.$id"
+}
+# The launcher as the coordinator is told to run it; ~ keeps the section short.
+rt_launcher_display() {
+  local p="$rt_qroot/runtime/quintet-rt"
+  if [[ -n "$HOME" && "$HOME" != / && "$p" == "$HOME"/* ]]; then printf '~/%s' "${p#"$HOME"/}"; else printf '%s' "$p"; fi
+}
 # The instruction file the coordinator harness reads; only it gets the runtime section.
 rt_coordinator_file() {
   case "$rt_coord:$scope" in
@@ -668,6 +710,11 @@ rt_resolve() {
   rt_used="$(printf '%s\n' "$rt_report" | sed -n 's/^RUNTIME_HARNESSES //p')"
   if (($(printf '%s\n' "$rt_report" | sed -n 's/^RUNTIME_ROLES //p') > 0)) || ((rt_with)); then rt_enabled=1; fi
   rt_report="$(printf '%s\n' "$rt_report" | grep -v '^RUNTIME_')"
+  # The core refuses a config path inside a write role's cwd (configs are operator-owned),
+  # so a project runtime.json cannot serve a write role whose cwd is the project or a parent.
+  if [[ "$scope" == project ]] && printf '%s\n' "$rt_report" | grep -q ' route=runtime access=write '; then
+    rt_report="$rt_report"$'\n'"RUNTIME WARN a write role routed through the runtime cannot use the project config $rt_cfg while its cwd contains it (the project or a parent): quintet-rt refuses to dispatch. Use a cwd outside the project (such as a separate worktree) or a global install."
+  fi
   if ((rt_preview_only)); then
     printf '%s\n' "$rt_report"
     if ((rt_enabled)); then printf 'RUNTIME runtime.json: %s\n' "$rt_cfg"; else printf 'RUNTIME all roles native: no runtime files or runtime.json written\n'; fi
@@ -677,9 +724,10 @@ rt_resolve() {
 }
 
 install_runtime() {
-  local f dst mode role st state prior_backup='-' backup='-' ours=0 write_cfg=1 manifest tmp
+  local f dst mode role st state prior_backup='-' backup='-' ours=0 write_cfg=1 manifest record tmp
   local -a rels=() dsts=()
   manifest="$rt_qroot/.quintet-runtime-manifest"
+  record="$(rt_scope_record)" || return 1
   while IFS= read -r f; do rels+=("$f"); done < <(cd "$source_dir/runtime" && find quintet-rt quintet_rt -type f -not -name '*.pyc' -not -path '*/__pycache__/*' | LC_ALL=C sort)
   rt_nolink "$rt_qroot" "$rt_qstop" || return 1
   rt_nolink "$rt_cfg" "$rt_cfgstop" || return 1
@@ -697,7 +745,7 @@ install_runtime() {
     rt_put_atomic "$source_dir/agents/$role.md" "$dst" 644 || return 1
     dsts+=("$dst")
   done
-  st="$(rt_py cfg-state "$manifest" "$rt_cfg")" || return 1
+  st="$(rt_py cfg-state "$record" "$rt_cfg")" || return 1
   state="${st%% *}"; prior_backup="${st#* }"
   if [[ "$state" != absent && "$rt_cfg_given" == 0 ]]; then write_cfg=0; fi
   if ((write_cfg)); then
@@ -714,10 +762,14 @@ install_runtime() {
   fi
   ((dry)) && return 0
   tmp="$(mktemp)" || return 1
-  if ! rt_py manifest "$tmp" "$( ((ours)) && printf '%s' "$rt_cfg" || printf -- '-')" "$backup" "${dsts[@]}"; then
+  if ! rt_py manifest "$tmp" - - "${dsts[@]}"; then
     rm -f -- "$tmp"; return 1
   fi
   rt_put_atomic "$tmp" "$manifest" 644 || { rm -f -- "$tmp"; return 1; }
+  if ! rt_py manifest "$tmp" "$( ((ours)) && printf '%s' "$rt_cfg" || printf -- '-')" "$backup"; then
+    rm -f -- "$tmp"; return 1
+  fi
+  rt_put_atomic "$tmp" "$record" 644 || { rm -f -- "$tmp"; return 1; }
   rm -f -- "$tmp"
 }
 
@@ -739,7 +791,7 @@ rt_run_doctor() {
 }
 
 rt_uninstall_run() {
-  local opts=0 r k var
+  local opts=0 r k var record
   for r in "${rt_roles[@]}"; do for k in h m e a; do var="rt_${k}_$r"; [[ -z "${!var}" ]] || opts=1; done; done
   if ((opts || rt_with || rt_preview_only)); then
     echo '--uninstall-runtime cannot be combined with runtime options.' >&2; exit 2
@@ -747,7 +799,8 @@ rt_uninstall_run() {
   command -v python3 >/dev/null || { echo 'Python 3 is required to uninstall the runtime.' >&2; exit 2; }
   rt_nolink "$rt_qroot" "$rt_qstop" || exit 1
   rt_nolink "$rt_cfg" "$rt_cfgstop" || exit 1
-  rt_py uninstall "$dry" "$rt_qroot" "$rt_cfg" "$rt_qroot/.quintet-runtime-manifest"
+  record="$(rt_scope_record)" || exit 1
+  rt_py uninstall "$dry" "$rt_qroot" "$rt_cfg" "$record" "$rt_qroot/.quintet-runtime-manifest"
 }
 
 # Personality belongs to the main agent; specialist roles are unchanged.
@@ -812,10 +865,10 @@ render_coordinator() {
       $0 == "<!-- QUINTET RUNTIME START -->" { if (inb) bad = 1; inb = 1; next }
       $0 == "<!-- QUINTET RUNTIME END -->" {
         if (!inb) bad = 1
-        if (keep == 1) print "Launcher: `" ENVIRON["QUINTET_LAUNCHER"] "`."
         inb = 0; if (keep != 1) after = 1; next
       }
       inb && keep != 1 { next }
+      inb { while ((i = index($0, "<launcher>")) > 0) $0 = substr($0, 1, i - 1) ENVIRON["QUINTET_LAUNCHER"] substr($0, i + 10) }
       after { after = 0; if ($0 == "") next }
       { print }
       END { if (inb || bad) exit 1 }
@@ -1011,7 +1064,7 @@ refuse_oversized() {
   printf 'Cannot publish %s: %s bytes exceeds %s. The harness cannot load this file whole%s.\n' \
     "$dst" "$bytes" "$limit" "$qualification" >&2
   if ((rt_enabled)) && [[ "$dst" == "$(rt_coordinator_file)" ]]; then
-    printf 'The runtime routing section does not fit; choose another coordinator harness or install without the runtime.\n' >&2
+    printf 'The runtime routing section does not fit; shorten the personality or use a shorter data path (XDG_DATA_HOME).\n' >&2
   fi
   return 1
 }
