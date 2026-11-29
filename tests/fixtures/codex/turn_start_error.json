@@ -1,0 +1,58 @@
+{
+ "_synthetic": "SYNTHETIC hand-written scenario for tests/fixtures/codex/fake_server.py; not captured from a real Codex.",
+ "_scenario": "turn/start itself is rejected with a JSON-RPC error that reads like an auth failure",
+ "on": {
+  "initialize": [
+   {
+    "reply": {
+     "userAgent": "synthetic/0",
+     "codexHome": "/tmp/qhome",
+     "platformFamily": "unix",
+     "platformOs": "linux"
+    }
+   },
+   {
+    "send": {
+     "method": "remoteControl/status/changed",
+     "params": {
+      "status": "disabled"
+     }
+    }
+   }
+  ],
+  "thread/start": [
+   {
+    "reply": {
+     "thread": {
+      "id": "0194f0aa-0000-7000-8000-000000000001"
+     },
+     "model": "synthetic-model",
+     "approvalPolicy": "never",
+     "sandbox": {
+      "type": "readOnly",
+      "networkAccess": false
+     },
+     "cwd": "/work"
+    }
+   },
+   {
+    "send": {
+     "method": "thread/started",
+     "params": {
+      "thread": {
+       "id": "0194f0aa-0000-7000-8000-000000000001"
+      }
+     }
+    }
+   }
+  ],
+  "turn/start": [
+   {
+    "reply_error": {
+     "code": -32000,
+     "message": "401 Unauthorized: please log in"
+    }
+   }
+  ]
+ }
+}

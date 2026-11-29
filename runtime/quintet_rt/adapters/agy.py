@@ -1,0 +1,297 @@
+"""Antigravity (`agy`) adapter: one headless session over `--input-format stream-json --output-format stream-json`.
+
+Flags checked against `agy --help` (agy 1.5.20): --input-format, --output-format, --model, --effort
+(low|medium|high|xhigh|max), --conversation, --mode (accept-edits|auto|plan), --settings (inline JSON or a path),
+--disable-slash-commands. `--dangerously-skip-permissions` is never used. `--sandbox` is deliberately not used.
+
+Boundaries, stated honestly:
+  * bwrap (the runtime sandbox) is the only enforced boundary. `--mode plan` and `--settings` permission rules
+    are advisory: agy documents no OS-level enforcement for them, so tool_restriction() reports "advisory" and
+    never "enforced". Permission requests that agy cannot resolve are soft-denied by agy in print mode.
+  * the write role runs `--mode accept-edits` (file edits accepted, other tool permissions soft-denied), not
+    `--mode auto`, so a felix run under agy may be unable to execute commands; WRITE_MODE can be changed.
+
+Protocol assumptions taken from the vendor documentation only (NO offline or live samples were obtained and no
+model call was made, so every one of these is UNVERIFIED against the binary):
+  * input line: {"event":"user","message":{"content":"<text>"}}; one turn per line; closing stdin ends the
+    session and agy exits 0;
+  * output lines: {"event":"init","conversation_id":...}, {"event":"step_update","step_update":{state,
+    step_type,text_delta,tool_name,tool_info:{name,error}}}, {"event":"result","result":{status,response,error,
+    conversation_id,usage:{input_tokens,output_tokens,cache_read_tokens}}};
+  * result.status in SUCCESS|ERROR|CANCELED|INTERRUPTED|INVALID|WAITING|RUNNING. SUCCESS completes the session;
+    ERROR/INVALID/CANCELED/INTERRUPTED fail it; WAITING (a request the runtime cannot answer) fails it with a
+    policy error rather than hanging; RUNNING and unknown statuses are not final;
+  * result.error is a string or {"type","message"}; the error class is inferred from that text, so a
+    differently worded provider error becomes class "other";
+  * credentials: the Google-account login lives in the OS keyring, which the sandbox hides, so only
+    GEMINI_API_KEY (passed through, with modelProvider "gemini") is usable inside the sandbox. Without it the
+    probe reports auth "unknown" and a run will most likely end with an auth error or no result;
+  * auth failures printed only to stderr leave no result event: the session is then reported as crashed (None);
+  * there is no documented flag that disables agy sub-agents, MCP servers or plugins; the runtime sets
+    QUINTET_WORKER=1 and the prompt header forbids delegation, both advisory. --disable-slash-commands is set;
+  * SIGINT ends the turn with INTERRUPTED (documented); the process group is signalled so the sandboxed agy,
+    not just bwrap, receives it.
+Anything that is not a recognised JSON object line goes to emit.raw only.
+"""
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import threading
+
+from . import base
+from .. import events
+from ..policy import Blocked
+
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+READ_MODE = "plan"
+WRITE_MODE = "accept-edits"
+# Advisory permission rules (`action(target)`; unparseable rules are ignored by agy, which is why these are not
+# a boundary): never push, and for read roles no edits.
+DENY_ALL = ("command(git push)",)
+DENY_READ = ("edit(*)", "write(*)")
+EXIT_WAIT = 5.0
+
+
+def classify_error(text):
+    """Infer a runtime error class from agy's error text."""
+    m = (text or "").lower()
+    if re.search(r"effort|reasoning", m) and re.search(r"unsupported|not supported|invalid|unknown|not available", m):
+        return "unsupported"
+    if re.search(r"unauthenticated|unauthori[sz]ed|not (logged|signed) in|log ?in|sign ?in|credential|api key|\b401\b|permission_denied|\b403\b", m):
+        return "auth"
+    if re.search(r"quota|resource_exhausted|exhausted|billing|insufficient", m):
+        return "quota"
+    if re.search(r"rate.?limit|\b429\b|too many requests", m):
+        return "rate_limit"
+    if re.search(r"model.*(not found|unsupported|not supported|unknown)|unknown model", m):
+        return "unsupported"
+    if re.search(r"unavailable|overloaded|\b50[0234]\b|timed? ?out|deadline", m):
+        return "unavailable"
+    return "other"
+
+
+def _error_text(err):
+    if isinstance(err, dict):
+        return " ".join(str(x) for x in (err.get("type"), err.get("message")) if x)
+    return str(err) if err else ""
+
+
+class _Session:
+    def __init__(self, adapter, proc, spec, emit, cancel_event):
+        self.adapter, self.proc, self.spec, self.emit, self.cancel_event = adapter, proc, spec, emit, cancel_event
+        self.lines = queue.Queue()
+        self.native = None
+        self.started = False
+        self.texts = []
+        self.tools = {}
+        self.result = None
+
+    def pump(self):
+        try:
+            for line in self.proc.stdout:
+                self.lines.put(line)
+        except (OSError, ValueError):
+            pass
+        self.lines.put(None)
+
+    def start_session(self, cid):
+        if cid is not None and not events.valid_native_id(cid):
+            cid = None
+        if cid and not self.native:
+            self.native = cid
+        if not self.started:
+            self.started = True
+            self.emit({"type": "session.started", "harness": self.adapter.name, "native_session_id": self.native})
+
+    def send_prompt(self):
+        line = json.dumps({"event": "user", "message": {"content": self.spec.prompt}}) + "\n"
+        try:
+            self.proc.stdin.write(line)
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            return False
+        return True
+
+    def run(self):
+        threading.Thread(target=self.pump, daemon=True).start()
+        try:
+            if not self.send_prompt():
+                return None
+            while self.result is None:
+                try:
+                    line = self.lines.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if line is None:
+                    return None  # stream ended without a result event
+                self.line(line.rstrip("\n"))
+            return self.result
+        finally:
+            self.shutdown()
+
+    def line(self, text):
+        self.emit.raw(text)
+        try:
+            msg = json.loads(text)
+        except ValueError:
+            return
+        if not isinstance(msg, dict):
+            return
+        kind = msg.get("event")
+        if kind == "init":
+            self.start_session(msg.get("conversation_id"))
+        elif kind == "step_update" and isinstance(msg.get("step_update"), dict):
+            self.step(msg["step_update"])
+        elif kind == "result" and isinstance(msg.get("result"), dict):
+            self.final(msg["result"])
+        # any other event (including a vendor event this adapter does not know) is raw-only
+
+    def step(self, st):
+        self.start_session(st.get("conversation_id"))
+        kind, state = st.get("step_type"), st.get("state")
+        if kind == "agent_response":
+            d = st.get("text_delta")
+            if isinstance(d, str) and d:
+                self.texts.append(d)
+                self.emit({"type": "text", "text": d})
+        elif kind == "tool":
+            info = st.get("tool_info") if isinstance(st.get("tool_info"), dict) else {}
+            name = str(st.get("tool_name") or info.get("name") or "tool")[:200]
+            idx = st.get("step_index")
+            if state == "DONE":
+                self.tools.pop(idx, None)
+                self.emit({"type": "tool", "name": name, "status": "error" if info.get("error") else "ok"})
+            elif idx not in self.tools:
+                self.tools[idx] = name
+                self.emit({"type": "tool", "name": name, "status": "started"})
+
+    def final(self, res):
+        status = res.get("status")
+        self.start_session(res.get("conversation_id"))
+        if status in (None, "RUNNING") or not isinstance(status, str):
+            return
+        u = res.get("usage")
+        if isinstance(u, dict):
+            def n(k):
+                v = u.get(k)
+                return v if isinstance(v, int) and not isinstance(v, bool) else 0
+            self.emit({"type": "usage", "input": n("input_tokens"), "output": n("output_tokens"),
+                       "cache": n("cache_read_tokens"), "cost_usd": None})
+        resp = res.get("response")
+        text = resp if isinstance(resp, str) and resp.strip() else ("".join(self.texts) if self.texts else None)
+        if status == "SUCCESS":
+            self.result = self.done("completed", text)
+        elif status in ("CANCELED", "INTERRUPTED"):
+            if not self.cancel_event.is_set():
+                self.emit({"type": "error", "class": "other", "message": "agy ended the turn: " + status})
+            self.result = self.done("failed", text)
+        elif status == "WAITING":
+            self.emit({"type": "error", "class": "policy",
+                       "message": "agy is waiting for input or a permission this runtime cannot grant"})
+            self.result = self.done("failed", text)
+        else:  # ERROR, INVALID, anything else final
+            msg = _error_text(res.get("error")) or "agy reported status %s" % status
+            self.emit({"type": "error", "class": classify_error(msg), "message": msg[:500]})
+            self.result = self.done("failed", text)
+
+    def done(self, status, text):
+        return {"status": status, "result_text": text, "native_session_id": self.native}
+
+    def shutdown(self):
+        try:
+            self.proc.stdin.close()
+        except (OSError, ValueError, AttributeError):
+            pass
+        try:
+            self.proc.wait(EXIT_WAIT)
+        except (subprocess.TimeoutExpired, AttributeError, OSError):
+            pass
+
+
+class Adapter(base.Adapter):
+    name = "agy"
+    # The scratch home is fresh per session and agy keeps conversations under $HOME, so a stored conversation id
+    # does not exist in a later session until the core persists the scratch home. The --conversation path is
+    # implemented and tested.
+    RESUME_PERSISTED = False
+
+    def capabilities(self):
+        return {"resume": self.RESUME_PERSISTED, "steer": False, "interrupt": True, "usage": True,
+                "structured_errors": True, "min_version": None}
+
+    def probe(self):
+        exe = shutil.which("agy")
+        out = {"binary": exe, "version": None, "auth": "unknown"}
+        if not exe:
+            out["auth"] = "missing"
+            return out
+        try:
+            r = subprocess.run([exe, "--version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               universal_newlines=True, timeout=15)
+            m = re.search(r"(\d+\.\d+\.\d+\S*)", r.stdout or "")
+            out["version"] = m.group(1) if m else None
+        except (OSError, subprocess.SubprocessError):
+            pass
+        # The Google login sits in the OS keyring and cannot be inspected passively; only an API key is checkable.
+        out["auth"] = "ok" if os.environ.get("GEMINI_API_KEY") else "unknown"
+        return out
+
+    def credential_spec(self):
+        # No agy config-dir variable is documented, so the env var below is a harmless placeholder (the runtime
+        # always sets HOME to the scratch home). No credential files are copied.
+        return base.CredSpec("QUINTET_AGY_HOME", None, (), ("GEMINI_API_KEY",))
+
+    def harness_effort_map(self):
+        return {e: e for e in EFFORTS}
+
+    def tool_restriction(self, access):
+        # --mode plan / permission rules are advisory; there is no enforced agy-side restriction.
+        return "advisory" if access in ("read", "write") else "none"
+
+    def readonly_paths(self):
+        return []
+
+    def settings(self, spec):
+        s = {"permissions": {"deny": list(DENY_ALL) + (list(DENY_READ) if spec.access == "read" else [])}}
+        if os.environ.get("GEMINI_API_KEY"):
+            s["modelProvider"] = "gemini"
+        return s
+
+    def argv_env(self, spec):
+        if spec.access not in ("read", "write"):
+            raise Blocked("agy adapter: unknown access %r" % (spec.access,))
+        if spec.effort is not None and spec.effort not in self.harness_effort_map():
+            raise Blocked("agy does not support effort %r" % (spec.effort,))
+        if spec.resume_id is not None and not events.valid_native_id(spec.resume_id):
+            raise Blocked("agy: malformed native session id")
+        found = shutil.which("agy")
+        if not found:
+            raise Blocked("agy binary not found on PATH")
+        argv = [os.path.realpath(found), "--input-format", "stream-json", "--output-format", "stream-json",
+                "--mode", READ_MODE if spec.access == "read" else WRITE_MODE, "--disable-slash-commands",
+                "--settings", json.dumps(self.settings(spec), separators=(",", ":"), sort_keys=True)]
+        if spec.model:
+            argv += ["--model", spec.model]
+        if spec.effort:
+            argv += ["--effort", self.harness_effort_map()[spec.effort]]
+        if spec.resume_id:
+            argv += ["--conversation", spec.resume_id]
+        return argv, {}
+
+    def drive(self, proc, spec, emit, cancel_event):
+        return _Session(self, proc, spec, emit, cancel_event).run()
+
+    def cancel(self, proc):
+        """SIGINT to the harness process group (agy ends the turn with INTERRUPTED); the supervisor escalates to
+        SIGTERM and SIGKILL. Never signals a group other than the child's own."""
+        try:
+            pgid = os.getpgid(proc.pid)
+            if pgid == proc.pid and pgid != os.getpgrp():
+                os.killpg(pgid, signal.SIGINT)
+        except (OSError, AttributeError, TypeError, ValueError):
+            pass
+        base.Adapter.cancel(self, proc)

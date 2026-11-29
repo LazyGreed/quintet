@@ -1,0 +1,4 @@
+# SYNTHETIC hand-written stream (shapes from vendor docs, not captured from a real agy)
+{"event":"init","conversation_id":"conv-0001","init":{"cwd":"/work","tools":[],"permission_mode":"plan"}}
+{"event":"step_update","step_update":{"conversation_id":"conv-0001","step_index":2,"step_type":"agent_response","state":"ACTIVE","text_delta":"partial"}}
+@exit 1
