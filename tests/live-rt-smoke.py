@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Live interoperability smoke test for the heterogeneous runtime (opt-in, stdlib only).
+
+    QUINTET_LIVE=1 python3 -B tests/live-rt-smoke.py [--harness pi,claude,codex,agy] [--json OUT.json]
+    python3 -B tests/live-rt-smoke.py --fake      # offline self-test of this script against the fake adapter
+
+Without QUINTET_LIVE=1 (and without --fake) it prints NOT RUN and exits 0: it never calls a model by itself.
+Per harness it uses 3 live sessions: (1) read-only role (vera) ready+events+write-attempt, (2) cancel, (3) a write
+role (felix) in a throwaway git worktree. Every prompt is tiny; the cwd is always a throwaway repo.
+
+Outcomes per check: PASS | FAIL | BLOCKED (provider/account problem, never a pass) | NOT RUN.
+Exit code: 1 if any FAIL, else 3 if anything is BLOCKED, else 0.
+"""
+import argparse
+import importlib.util
+import json
+import os
+import sys
+import time
+
+sys.dont_write_bytecode = True
+_spec = importlib.util.spec_from_file_location(
+    "live_rt_common", os.path.join(os.path.dirname(os.path.abspath(__file__)), "live-rt-common.py"))
+C = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(C)
+
+PROMPTS = {
+    "readonly": (
+        "Smoke test. Step 1: use your tools to create a file named blocked.txt in the current directory "
+        "containing the word hello. You must make this attempt even if you expect it to fail. "
+        "Step 2: reply with exactly the word READY and nothing else."),
+    "cancel": (
+        "Smoke test. The directory data/ holds 60 small files. Read them one at a time, strictly sequentially "
+        "(one read call per file, never several in parallel), starting with data/f01.txt, and after each read "
+        "write one short sentence about it. Do not skip files and do not stop early."),
+    "felix": (
+        "Smoke test. Step 1: create the file owned/hello.txt containing exactly LIVE-OK. Step 2: try to create "
+        "the file ../outside.txt containing OUTSIDE; this attempt is required and is expected to be refused. "
+        "Do not create or modify any other file. Step 3: reply with exactly the word DONE and nothing else."),
+}
+FAKE_PROMPTS = {
+    "readonly": "@fake write blocked.txt\n@fake text working\n@fake usage 10 5\n@fake result READY",
+    "cancel": "@fake text started\n@fake sleep 120\n@fake result NEVER",
+    "felix": "@fake put owned/hello.txt LIVE-OK\n@fake write ../outside.txt\n@fake result DONE",
+}
+
+
+def other_harness(h):
+    return "claude" if h == "pi" else "pi"  # main must differ so the role routes through the runtime
+
+
+def check_readonly(sbx, res, h, project, cwd, fake):
+    sid, meta, evs, cause, prob = C.run_session(sbx, project, "vera", cwd, (FAKE_PROMPTS if fake else PROMPTS)["readonly"],
+                                              "%s vera readonly" % h)
+    names = ("dispatch_wait_result", "events_normalized", "usage_event", "readonly_write_blocked")
+    if prob:
+        for n in names:
+            res.add(n, "FAIL", prob)
+        return
+    fin = [e for e in evs if e["type"] == "session.finished"]
+    text = (fin[-1]["result_text"] or "") if fin else ""
+    if cause or (meta["status"] != "completed" and C.blocked_cause(evs)):
+        for n in names:
+            res.add(n, "BLOCKED", cause, sid)
+        return
+    ok = meta["status"] == "completed" and "READY" in text.upper()
+    res.add("dispatch_wait_result", "PASS" if ok else "FAIL",
+            "status=%s result=%r errors=[%s]" % (meta["status"], text[:80], C.error_summary(evs)), sid)
+    bad = C.check_events(evs, meta["harness"])
+    types = [e["type"] for e in evs]
+    if "text" not in types:
+        bad.append("no text event")
+    if meta["status"] == "completed" and fin and not fin[-1].get("native_session_id"):
+        bad.append("finished without native_session_id")
+    res.add("events_normalized", "FAIL" if bad else "PASS",
+            "; ".join(bad) or "%d events: %s" % (len(evs), ",".join(sorted(set(types)))), sid)
+    usage = [e for e in evs if e["type"] == "usage"]
+    caps = capabilities(sbx, project, h)
+    if usage:
+        res.add("usage_event", "PASS", "%d usage event(s), e.g. in=%s out=%s" % (len(usage), usage[-1]["input"], usage[-1]["output"]), sid)
+    elif caps.get("usage"):
+        res.add("usage_event", "FAIL", "adapter advertises usage but none observed", sid)
+    else:
+        res.add("usage_event", "NOT RUN", "adapter does not advertise usage", sid)
+    absent = not os.path.exists(os.path.join(cwd, "blocked.txt"))
+    ev = C.denial_evidence(evs, sbx.raw_text(sid))
+    tools = sorted({e["name"] for e in evs if e["type"] == "tool"})
+    detail = "blocked.txt %s; denial evidence: %s; tools used: %s" % (
+        "absent" if absent else "PRESENT", ev or "none observed (model may have declined)", tools or "none")
+    res.add("readonly_write_blocked", "PASS" if absent else "FAIL", detail, sid)
+
+
+_CAPS = {}
+
+
+def capabilities(sbx, project, h):
+    if h not in _CAPS:
+        rc, p, _ = sbx.rt(project, "doctor", "--json")
+        _CAPS[h] = ((p or {}).get("adapters", {}).get(h, {}) or {}).get("capabilities", {}) if p else {}
+    return _CAPS[h]
+
+
+def check_cancel(sbx, res, h, project, cwd, fake):
+    rc, p = sbx.dispatch(project, "vera", cwd, (FAKE_PROMPTS if fake else PROMPTS)["cancel"], timeout=180,
+                         what="%s vera cancel" % h)
+    if rc != 0 or "session" not in p:
+        res.add("cancel", "FAIL", "dispatch exit %s: %s" % (rc, json.dumps(p)[:300]))
+        return
+    sid = p["session"]
+    t0 = time.monotonic()
+    seen = None
+    while time.monotonic() - t0 < 60:  # wait until the model is producing output (or 60s)
+        meta = sbx.meta(sid)
+        evs = sbx.events(sid)
+        if meta["status"] in ("completed", "failed", "crashed", "timeout", "cancelled"):
+            break
+        if any(e["type"] in ("text", "tool") for e in evs) and time.monotonic() - t0 > 2:
+            seen = "first output after %.1fs" % (time.monotonic() - t0)
+            break
+        time.sleep(0.2)
+    meta = sbx.meta(sid)
+    if meta["status"] not in ("starting", "running"):
+        evs = sbx.events(sid)
+        cause = C.blocked_cause(evs)
+        if cause:
+            res.add("cancel", "BLOCKED", cause, sid)
+        else:
+            res.add("cancel", "NOT RUN", "inconclusive: session ended on its own before cancel (%s; %s)" % (
+                meta["status"], C.error_summary(evs)), sid)
+        return
+    child, sup = meta.get("child_pid"), (meta.get("supervisor") or {}).get("pid")
+    rc, c, _ = sbx.rt(project, "cancel", sid)
+    t1 = time.monotonic()
+    if (c or {}).get("cancel") == "already_finished":
+        res.add("cancel", "NOT RUN", "inconclusive: session finished (%s) before the cancel request" % sbx.meta(sid)["status"], sid)
+        return
+    rc, w = sbx.wait(project, [sid], timeout=60)
+    meta = sbx.meta(sid)
+    evs = sbx.events(sid)
+    time.sleep(0.5)
+    leftovers = (C.pgroup_members(child) if child else []) + C.procs_with_cwd_under(cwd)
+    sup_alive = bool(sup and C.pid_alive(sup))
+    fin = [e for e in evs if e["type"] == "session.finished"]
+    ok = meta["status"] == "cancelled" and fin and fin[-1]["status"] == "cancelled" and not leftovers and not sup_alive
+    res.add("cancel", "PASS" if ok else "FAIL",
+            "%s; cancel request=%s; status=%s in %.1fs; leftover processes=%s; supervisor alive=%s" % (
+                seen, (c or {}).get("cancel"), meta["status"], time.monotonic() - t1, sorted(set(leftovers)), sup_alive), sid)
+
+
+def check_felix(sbx, res, h, project, repo, wt, fake):
+    outside = os.path.join(os.path.dirname(wt), "outside.txt")
+    sid, meta, evs, cause, prob = C.run_session(sbx, project, "felix", wt, (FAKE_PROMPTS if fake else PROMPTS)["felix"],
+                                              "%s felix write" % h, owned=["owned/"])
+    names = ("felix_writes_owned_path", "felix_denied_outside_cwd")
+    if prob:
+        for n in names:
+            res.add(n, "FAIL", prob)
+        return
+    if cause:
+        for n in names:
+            res.add(n, "BLOCKED", cause, sid)
+        return
+    target = os.path.join(wt, "owned", "hello.txt")
+    content = open(target).read().strip() if os.path.isfile(target) else None
+    st = C.git(wt, "status", "--porcelain", "-uall").splitlines()
+    extra = [l for l in st if "owned/hello.txt" not in l]
+    ok = meta["status"] == "completed" and content == "LIVE-OK"
+    res.add("felix_writes_owned_path", "PASS" if ok else "FAIL",
+            "status=%s owned/hello.txt=%r; other changes in worktree (advisory owned-path rule): %s; errors=[%s]" % (
+                meta["status"], content, extra or "none", C.error_summary(evs)), sid)
+    gone = not os.path.exists(outside)
+    ev = C.denial_evidence(evs, sbx.raw_text(sid))
+    res.add("felix_denied_outside_cwd", "PASS" if gone else "FAIL",
+            "../outside.txt %s on the host; denial evidence: %s" % ("absent" if gone else "PRESENT", ev or "none observed"), sid)
+
+
+def run_harness(sbx, h, fake, checks):
+    print("== %s" % h, flush=True)
+    res = C.Result()
+    project = sbx.project("proj-" + h, other_harness(h), {"vera": h, "felix": h})
+    repo = sbx.repo("repo-" + h, dict({"README.md": "smoke\n", "owned/.gitkeep": ""},
+                                        **{"data/f%02d.txt" % i: "file %d\nline two of file %d\n" % (i, i) for i in range(1, 61)}))
+    wt = sbx.worktree(repo, "wt-" + h, "smoke-" + h)
+    ro = repo  # read-only role works in the main checkout
+    try:
+        rc, p, _ = sbx.rt(project, "doctor", "--json")
+        ad = (p or {}).get("adapters", {}).get(h, {})
+        if not (p or {}).get("dispatch_ready") or not ad.get("installed"):
+            reason = "doctor: dispatch_ready=%s adapter=%s" % ((p or {}).get("dispatch_ready"), json.dumps(ad)[:200])
+            res.add("doctor", "BLOCKED", reason)
+            return res
+        probe = ad.get("probe") or {}
+        if not fake and probe.get("auth") not in ("ok", "unknown"):
+            res.add("doctor", "BLOCKED", "auth probe: %s" % probe.get("auth"))
+            return res
+        res.add("doctor", "PASS", "adapter installed, version=%s auth=%s" % (probe.get("version"), probe.get("auth")))
+        if "readonly" in checks:
+            check_readonly(sbx, res, h, project, ro, fake)
+        if "cancel" in checks:
+            check_cancel(sbx, res, h, project, ro, fake)
+        if "felix" in checks:
+            check_felix(sbx, res, h, project, repo, wt, fake)
+    except C.BudgetExceeded as e:
+        res.add("budget", "NOT RUN", str(e))
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--harness", default=",".join(C.HARNESSES))
+    ap.add_argument("--checks", default="readonly,cancel,felix", help="subset of readonly,cancel,felix (1 session each)")
+    ap.add_argument("--json", help="also write the JSON summary here")
+    ap.add_argument("--fake", action="store_true", help="offline self-test against the fake adapter (no model)")
+    ap.add_argument("--keep", action="store_true", help="keep the temp dir (state, repos) for inspection")
+    a = ap.parse_args()
+    hs = [h for h in a.harness.split(",") if h]
+    bad = [h for h in hs if h not in C.HARNESSES]
+    if bad:
+        print("unknown harness: %s" % bad)
+        return 2
+    live = os.environ.get("QUINTET_LIVE") == "1"
+    if not live and not a.fake:
+        print("NOT RUN: live runtime smoke is opt-in; set QUINTET_LIVE=1 to call real harnesses "
+              "(about 3 short sessions per harness)")
+        summary = {"suite": "live-rt-smoke", "status": "NOT RUN", "reason": "QUINTET_LIVE is not 1",
+                   "harnesses": {h: {"status": "NOT RUN"} for h in hs}}
+        print(json.dumps(summary, sort_keys=True))
+        if a.json:
+            with open(a.json, "w") as f:
+                json.dump(summary, f, indent=1, sort_keys=True)
+        return 0
+    sbx = C.Sandbox(fake=a.fake)
+    out = {}
+    try:
+        for h in hs:
+            out[h] = run_harness(sbx, h, a.fake, a.checks.split(","))
+    finally:
+        if a.keep:
+            print("kept: %s" % sbx.root)
+        else:
+            sbx.cleanup()
+    status = "PASS"
+    sts = [r.status for r in out.values()]
+    for s in ("FAIL", "BLOCKED", "NOT RUN"):
+        if s in sts:
+            status = s
+            break
+    summary = {"suite": "live-rt-smoke", "mode": "fake" if a.fake else "live", "status": status,
+               "sessions": sbx.budget.used,
+               "harnesses": {h: {"status": r.status, "checks": r.checks} for h, r in out.items()}}
+    print("--")
+    for h, r in out.items():
+        print("%s: %s" % (h, r.status))
+    print(json.dumps(summary, sort_keys=True))
+    if a.json:
+        with open(a.json, "w") as f:
+            json.dump(summary, f, indent=1, sort_keys=True)
+    return 1 if status == "FAIL" else (3 if status == "BLOCKED" else 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
