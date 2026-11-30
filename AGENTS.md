@@ -134,6 +134,11 @@ Deployment requires separate validation and authorization.
 
 Source default is [v2](workflows/v2.md). <!-- QUINTET WORKFLOW -->
 
+<!-- QUINTET RUNTIME START -->
+## Runtime
+`<launcher> plan <role>`; if `route: runtime`: `dispatch|wait|result`; never poll. Same authority.
+<!-- QUINTET RUNTIME END -->
+
 ## Web research
 
 - Prefer local evidence for repository behavior. Use native web tools for

@@ -11,6 +11,25 @@ dry=0
 with_web=1
 tui_mode=auto
 explicit_args=0
+harness_set=0
+# Heterogeneous runtime choices. h/m/e/a = harness/model/effort/account per role
+# (main is the coordinator). Environment seeds them; flags override.
+rt_roles=(main felix vera iris nora)
+rt_with=0
+rt_preview_only=0
+rt_uninstall=0
+rt_enabled=0
+rt_report=''
+rt_json_file=''
+for _rt_pair in main:COORDINATOR felix:FELIX vera:VERA iris:IRIS nora:NORA; do
+  _rt_role="${_rt_pair%%:*}"
+  _rt_up="${_rt_pair#*:}"
+  _rt_var="QUINTET_$_rt_up"; printf -v "rt_h_$_rt_role" '%s' "${!_rt_var-}"
+  _rt_var="QUINTET_${_rt_up}_MODEL"; printf -v "rt_m_$_rt_role" '%s' "${!_rt_var-}"
+  _rt_var="QUINTET_${_rt_up}_EFFORT"; printf -v "rt_e_$_rt_role" '%s' "${!_rt_var-}"
+  _rt_var="QUINTET_${_rt_up}_ACCOUNT"; printf -v "rt_a_$_rt_role" '%s' "${!_rt_var-}"
+done
+[[ "${QUINTET_WITH_RUNTIME-}" != 1 ]] || rt_with=1
 
 usage() {
   cat <<'USAGE'
@@ -19,6 +38,9 @@ Usage: ./install.sh                       # interactive Pi/Claude Code/Antigravi
        ./install.sh --harness pi|claude|antigravity|codex --scope global|project
                     [--workflow v1|v2] [--target PROJECT_DIR] [--with-web|--no-web]
                     [--dry-run] [--no-tui]
+                    [--coordinator H] [--felix H] [--vera H] [--iris H] [--nora H]
+                    [--model ROLE=MODEL] [--effort ROLE=LEVEL] [--account ROLE=DIR]
+                    [--with-runtime] [--routing-preview] [--uninstall-runtime]
 
 Use arrows and Enter/Space to configure the TUI; preview before installing.
 Workflow: v1 sequences coordinator handoffs; v2 (default) uses revision-bound review.
@@ -47,11 +69,53 @@ Use --no-web to omit web tool grants the installer adds to worker profiles.
 Codex uses its own web settings.
 --no-web does not skip the Pi package installs. No bundled settings files are copied.
 Existing model/provider settings are preserved.
+Heterogeneous runtime (optional): run a role on another harness through quintet-rt.
+  H is pi|claude|codex|agy (antigravity is accepted for agy). --coordinator names the
+  main harness and must be one of --harness (default: the only harness). A role with no
+  option uses the coordinator's harness. ROLE is coordinator|felix|vera|iris|nora; LEVEL is
+  low|medium|high|xhigh|max; DIR is an absolute account directory (never read or written).
+  Environment: QUINTET_COORDINATOR, QUINTET_FELIX/VERA/IRIS/NORA (harness),
+  QUINTET_<ROLE>_MODEL/_EFFORT/_ACCOUNT, QUINTET_WITH_RUNTIME=1; flags win.
+  A role routes through the runtime when its harness differs from the coordinator's or it
+  has a model, effort, or account. Only then (or with --with-runtime) the installer writes
+  runtime.json (global: ${XDG_CONFIG_HOME:-~/.config}/quintet; project: PROJECT/.quintet),
+  copies the runtime and agent profiles to ${XDG_DATA_HOME:-~/.local/share}/quintet for both
+  scopes (launcher: runtime/quintet-rt; a project install writes nothing else under PROJECT,
+  so a write-role worker cannot change code the coordinator runs), adds a short routing section
+  to the coordinator's instructions, and runs `quintet-rt doctor` (read-only; no model calls).
+  A BLOCKED doctor keeps the config, writes .quintet-runtime-blocked beside the runtime, and
+  exits 3. All-native choices write nothing. quintet-rt refuses a config path inside a write
+  role's cwd, so a project runtime.json cannot serve a write role (Felix) whose cwd is the
+  project or a parent; use a cwd outside the project (a separate worktree) or a global install (read-only
+  roles are unaffected).
+  --routing-preview prints the resolved routing and exits. --uninstall-runtime removes only
+  what the installer added for this scope (files changed since are kept; the shared code goes
+  with the last scope using it) and restores the backed-up runtime.json; rerun the plain install to refresh coordinator instructions.
 USAGE
+}
+# kind is h|m|e|a; the role name coordinator is main.
+rt_set() {
+  local kind="$1" role="$2"
+  case "$role" in
+    coordinator) role=main ;;
+    main|felix|vera|iris|nora) ;;
+    *) printf 'Invalid role: %s (expected coordinator, felix, vera, iris, or nora)\n' "$role" >&2; exit 2 ;;
+  esac
+  printf -v "rt_${kind}_${role}" '%s' "$3"
+}
+rt_set_pair() {
+  [[ "$2" == *=* ]] || { printf 'Expected ROLE=VALUE for --%s, got: %s\n' "$1" "$2" >&2; exit 2; }
+  case "$1" in model) rt_set m "${2%%=*}" "${2#*=}" ;; effort) rt_set e "${2%%=*}" "${2#*=}" ;; account) rt_set a "${2%%=*}" "${2#*=}" ;; esac
 }
 while (($#)); do
   case "$1" in
-    --harness) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; harness="$2"; explicit_args=1; shift 2 ;;
+    --harness) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; harness="$2"; harness_set=1; explicit_args=1; shift 2 ;;
+    --coordinator) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; rt_set h coordinator "$2"; explicit_args=1; shift 2 ;;
+    --felix|--vera|--iris|--nora) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; rt_set h "${1#--}" "$2"; explicit_args=1; shift 2 ;;
+    --model|--effort|--account) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; rt_set_pair "${1#--}" "$2"; explicit_args=1; shift 2 ;;
+    --with-runtime) rt_with=1; explicit_args=1; shift ;;
+    --routing-preview) rt_preview_only=1; explicit_args=1; shift ;;
+    --uninstall-runtime) rt_uninstall=1; explicit_args=1; shift ;;
     --scope) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; scope="$2"; explicit_args=1; shift 2 ;;
     --workflow)
       [[ $# -ge 2 ]] || { usage >&2; exit 2; }
@@ -70,6 +134,15 @@ while (($#)); do
     *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
 done
+# The interface cannot carry runtime-only operations; refuse rather than silently drop them.
+if [[ "$tui_mode" == on ]]; then
+  for _tui_conflict in "$rt_uninstall:--uninstall-runtime" "$rt_preview_only:--routing-preview"; do
+    if [[ "${_tui_conflict%%:*}" == 1 ]]; then
+      echo "${_tui_conflict#*:} cannot be combined with --tui; use --no-tui." >&2
+      exit 2
+    fi
+  done
+fi
 # No-argument terminal invocation opens the TUI. Automation must pass flags.
 if [[ "$tui_mode" == on ]] || [[ "$tui_mode" == auto && "$explicit_args" == 0 ]]; then
   if [[ -t 0 && -t 1 ]]; then
@@ -85,6 +158,8 @@ if [[ "$tui_mode" == on ]] || [[ "$tui_mode" == auto && "$explicit_args" == 0 ]]
   fi
 fi
 [[ "$scope" == global || "$scope" == project ]] || { echo 'Invalid scope' >&2; exit 2; }
+# A coordinator choice without --harness selects that harness alone.
+if [[ "$harness_set" == 0 && -n "$rt_h_main" ]]; then harness="$rt_h_main"; fi
 IFS=',' read -r -a _harness_list <<< "$harness"
 for _h in "${_harness_list[@]}"; do
   case "$_h" in
@@ -174,9 +249,11 @@ abort_install() {
   local status="${1:-1}"
   trap - ERR
   set +e
+  [[ -z "$rt_json_file" ]] || rm -f -- "$rt_json_file"
   if ((rollback_armed)); then
     rollback_this_run
   fi
+  if ((${#rt_transient[@]})); then rm -f -- "${rt_transient[@]}"; fi
   exit "$status"
 }
 
@@ -225,8 +302,10 @@ save_antigravity_rule() {
 }
 
 # Never overwrite an existing nonidentical file silently.
+put_last_backup=''
 put() {
   local src="$1" dst="$2" rule_backups="${3:-}" replaced_from='' backup stamp
+  put_last_backup=''
   if [[ -f "$dst" ]] && cmp -s "$src" "$dst"; then return 0; fi
   report "WRITE $dst"
   if [[ -n "$rule_backups" && -e "$dst" ]]; then
@@ -241,6 +320,7 @@ put() {
     backup="$dst.quintet-backup-${stamp}-$$"
     cp -p -- "$dst" "$backup" || return 1
     replaced_from="$backup"
+    put_last_backup="$backup"
   fi
   if [[ -n "$replaced_from" ]]; then
     note_rollback replace "$dst" "$replaced_from"
@@ -248,6 +328,605 @@ put() {
     note_rollback create_file "$dst"
   fi
   cp -- "$src" "$dst" || return 1
+}
+
+# ---- Heterogeneous runtime (optional) --------------------------------------
+# Python does validation, the routing preview, manifests and uninstall. It never
+# reads credential files; an account is only recorded as a directory path.
+RT_PY="$(cat <<'PY'
+import hashlib, json, os, sys
+
+def die(msg, code=2):
+    sys.stderr.write(msg + "\n")
+    sys.exit(code)
+
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def norm(h):
+    return "agy" if h == "antigravity" else h
+
+def read_manifest(path):
+    if os.path.islink(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().split("\n")
+    except OSError:
+        return None
+    if lines[0] != "quintet-runtime-manifest\t1":
+        return None
+    m = {"files": [], "config": None}
+    for ln in lines[1:]:
+        p = ln.split("\t")
+        if p[0] == "file" and len(p) == 3:
+            m["files"].append((p[1], p[2]))
+        elif p[0] == "config" and len(p) == 4:
+            m["config"] = (p[1], p[2], p[3])
+    return m
+
+def fmt(b):
+    s = " harness=" + b["harness"]
+    for k in ("model", "effort", "account"):
+        if b.get(k):
+            s += " %s=%s" % (k, b[k])
+    return s
+
+def act_build(a):
+    src, coord, out = a[0], norm(a[1]), a[2]
+    v = a[3:]
+    sys.path.insert(0, os.path.join(src, "runtime"))
+    try:
+        from quintet_rt import config
+    except ImportError as e:
+        die("Cannot load the runtime config module from %s/runtime: %s" % (src, e))
+    roles = ("main", "felix", "vera", "iris", "nora")
+    vals = {r: dict(zip("hmea", v[i * 4:i * 4 + 4])) for i, r in enumerate(roles)}
+    for r in roles:
+        for k, x in vals[r].items():
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in x):
+                die("Invalid runtime value for %s: control characters are not allowed" % r)
+    def binding(r, default):
+        b = {"harness": norm(vals[r]["h"]) or default}
+        for key, k in (("model", "m"), ("effort", "e"), ("account", "a")):
+            if vals[r][k]:
+                b[key] = vals[r][k]
+        return b
+    doc = {"version": 1, "main": binding("main", coord)}
+    agents = {r: binding(r, coord) for r in roles[1:] if any(vals[r].values())}
+    if agents:
+        doc["agents"] = agents
+    try:
+        cfg = config.merge(config.validate(doc, "runtime.json"))
+    except config.ConfigError as e:
+        die("Invalid runtime configuration: %s" % e)
+    print("COORDINATOR" + fmt(cfg["main"]) + " route=host")
+    used = []
+    n = 0
+    for r in roles[1:]:
+        b = cfg["agents"][r]
+        route = config.route(cfg, r)
+        access = "write" if config.ACCESS[r] == "write" else "read-only"
+        if route == "native":
+            note = "native subagent; limits come from the harness profile"
+        else:
+            n += 1
+            if b["harness"] not in used:
+                used.append(b["harness"])
+            note = ("quintet-rt sandbox: writes confined to the dispatch cwd" if access == "write"
+                    else "quintet-rt sandbox: cwd mounted read-only") + "; see quintet-rt doctor"
+        print("ROUTING %s%s route=%s access=%s note=%s" % (r, fmt(b), route, access, note))
+    print("RUNTIME_ROLES %d" % n)
+    print("RUNTIME_HARNESSES %s" % ",".join(used))
+    if out:
+        with open(out, "w", encoding="utf-8") as f:
+            json.dump(doc, f, indent=2, sort_keys=True)
+            f.write("\n")
+
+def act_cfg_state(a):
+    manifest, cfg = a
+    if not os.path.lexists(cfg):
+        print("absent -")
+        return
+    m = read_manifest(manifest)
+    c = m and m["config"]
+    if c and c[1] == cfg and os.path.isfile(cfg) and not os.path.islink(cfg):
+        # "edited": our file, changed since we wrote it; the recorded backup is still the original.
+        print(("ours " if sha(cfg) == c[0] else "edited ") + (c[2] or "-"))
+    else:
+        print("foreign -")
+
+def act_manifest(a):
+    out, cfg, backup = a[0], a[1], a[2]
+    files = a[3:]
+    lines = ["quintet-runtime-manifest\t1"]
+    for p in files:
+        if "\t" in p or "\n" in p:
+            die("Unsupported character in path: %r" % p)
+        lines.append("file\t%s\t%s" % (sha(p), p))
+    if cfg != "-":
+        if "\t" in cfg or "\t" in backup or "\n" in cfg or "\n" in backup:
+            die("Unsupported character in path")
+        lines.append("config\t%s\t%s\t%s" % (sha(cfg), cfg, "" if backup == "-" else backup))
+    with open(out, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+def inside(path, root):
+    path, root = os.path.abspath(path), os.path.abspath(root)
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+def act_scope_id(a):
+    if a[0] == "global":
+        print("global")
+    else:
+        print("p-" + hashlib.sha256(os.path.realpath(a[1]).encode()).hexdigest()[:16])
+
+def escapes(path, root):
+    # True when a directory component between root and path is a symlink that resolves
+    # outside root (a lexical check would still call the path inside the root).
+    real_root = os.path.realpath(root)
+    rel = os.path.relpath(os.path.abspath(path), os.path.abspath(root))
+    cur = os.path.abspath(root)
+    for part in rel.split(os.sep)[:-1]:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur) and not inside(os.path.realpath(cur), real_root):
+            return cur
+    return None
+
+def act_uninstall(a):
+    dry, qroot, cfg, record, manifest = a[0] == "1", a[1], a[2], a[3], a[4]
+    m = read_manifest(record)
+    if m is None:
+        print("NOTHING no runtime install recorded for this scope at %s; nothing to remove" % record)
+        return
+    # Refuse before removing anything when the install tree was redirected outside its root.
+    fm = read_manifest(manifest)
+    probes = [p for _, p in (fm["files"] if fm else []) if inside(p, qroot)]
+    probes += [os.path.join(qroot, d, "x") for d in ("runtime", "agents", os.path.join("runtime", "quintet_rt"),
+               os.path.join("runtime", "quintet_rt", "adapters"))]
+    for p in probes:
+        bad = escapes(p, qroot)
+        if bad:
+            sys.stderr.write("Refusing to uninstall: %s is a symlink to %s, outside the runtime root %s\n"
+                             % (bad, os.path.realpath(bad), qroot))
+            sys.exit(1)
+    tag = " (dry run)" if dry else ""
+    def drop(p):
+        if not dry:
+            os.remove(p)
+        print("REMOVE %s%s" % (p, tag))
+    c = m["config"]
+    if c:
+        want, p, backup = c
+        if p != cfg:
+            print("KEEP %s (not this scope's runtime.json)" % p)
+        elif os.path.islink(p):
+            print("KEEP %s (symlink)" % p)
+        elif not os.path.exists(p):
+            pass
+        elif not os.path.isfile(p) or sha(p) != want:
+            print("KEEP %s (modified since install)" % p)
+        else:
+            ok = (backup and not os.path.islink(backup) and os.path.isfile(backup)
+                  and os.path.dirname(backup) == os.path.dirname(p)
+                  and os.path.basename(backup).startswith(os.path.basename(p) + ".quintet-backup-"))
+            if ok:
+                if not dry:
+                    tmp = "%s.quintet-tmp-%d" % (p, os.getpid())
+                    with open(backup, "rb") as s, open(tmp, "wb") as d:
+                        d.write(s.read())
+                    os.replace(tmp, p)
+                    os.remove(backup)
+                print("RESTORE %s from %s%s" % (p, backup, tag))
+            else:
+                drop(p)
+    drop(record)
+    if not dry:
+        for d in (os.path.dirname(cfg),):
+            if os.path.basename(d) in ("quintet", ".quintet"):
+                try:
+                    os.rmdir(d)
+                except OSError:
+                    pass
+    # The runtime code is shared by every scope; remove it with the last scope that uses it.
+    try:
+        others = [f for f in os.listdir(qroot)
+                  if f.startswith(".quintet-runtime-scope.") and os.path.join(qroot, f) != record]
+    except OSError:
+        others = []
+    if others:
+        print("KEEP %s (runtime still used by %d other install scope(s))" % (qroot, len(others)))
+        return
+    for want, p in (fm["files"] if fm else []):
+        if not inside(p, qroot):
+            print("KEEP %s (outside the runtime root)" % p)
+        elif os.path.islink(p):
+            print("KEEP %s (symlink)" % p)
+        elif not os.path.exists(p):
+            continue
+        elif not os.path.isfile(p) or sha(p) != want:
+            print("KEEP %s (modified since install)" % p)
+        else:
+            drop(p)
+    marker = os.path.join(qroot, ".quintet-runtime-blocked")
+    if os.path.isfile(marker) and not os.path.islink(marker):
+        drop(marker)
+    if not dry:
+        for root, dirs, files in os.walk(os.path.join(qroot, "runtime"), topdown=False):
+            if os.path.basename(root) == "__pycache__":
+                for f in files:
+                    if f.endswith(".pyc"):
+                        os.remove(os.path.join(root, f))
+        if os.path.exists(manifest):
+            os.remove(manifest)
+        cands = [os.path.join(qroot, "runtime", "quintet_rt", "adapters", "__pycache__"),
+                 os.path.join(qroot, "runtime", "quintet_rt", "__pycache__"),
+                 os.path.join(qroot, "runtime", "quintet_rt", "adapters"),
+                 os.path.join(qroot, "runtime", "quintet_rt"), os.path.join(qroot, "runtime"),
+                 os.path.join(qroot, "agents"), qroot]
+        for d in cands:
+            if os.path.basename(d) in ("quintet", "runtime", "quintet_rt", "adapters", "agents", "__pycache__"):
+                try:
+                    os.rmdir(d)
+                except OSError:
+                    pass
+    print("REMOVE %s%s" % (manifest, tag))
+
+def act_doctor(a):
+    path, used, status = a[0], [h for h in a[1].split(",") if h], a[2]
+    try:
+        with open(path, encoding="utf-8") as f:
+            r = json.load(f)
+    except (OSError, ValueError):
+        print("RUNTIME BLOCKED: doctor produced no usable report (exit %s)" % status)
+        sys.exit(3)
+    for w in r.get("warnings", []):
+        print("RUNTIME WARN %s" % w)
+    blocked = None
+    if not r["sandbox"]["ok"]:
+        blocked = "sandbox unavailable: %s" % r["sandbox"].get("reason")
+    elif r["config"].get("error"):
+        blocked = "config error: %s" % r["config"]["error"]
+    elif status not in ("0", "3"):
+        blocked = "doctor exited %s" % status
+    for h in used:
+        ad = r["adapters"].get(h, {})
+        if not ad.get("installed"):
+            print("RUNTIME WARN adapter %s not installed: %s" % (h, ad.get("reason")))
+        elif ad.get("probe_error"):
+            print("RUNTIME WARN adapter %s probe failed: %s" % (h, ad["probe_error"]))
+        else:
+            print("RUNTIME adapter %s installed probe=%s" % (h, json.dumps(ad.get("probe"), sort_keys=True)[:200]))
+    for row in r.get("matrix", []):
+        if row.get("route") == "runtime" and row.get("tool_restriction") is not None:
+            print("RUNTIME role %s/%s tool=%s fs=%s net=%s" % (row["role"], row["harness"], row.get("tool_restriction"),
+                                                              row.get("filesystem_restriction"), row.get("network_restriction")))
+    if blocked:
+        print("RUNTIME BLOCKED: %s" % blocked)
+        sys.exit(3)
+    print("RUNTIME doctor ok; dispatch_ready=%s" % r.get("dispatch_ready"))
+
+ACTIONS = {"build": act_build, "cfg-state": act_cfg_state, "manifest": act_manifest,
+           "uninstall": act_uninstall, "doctor": act_doctor, "scope-id": act_scope_id}
+if len(sys.argv) < 2 or sys.argv[1] not in ACTIONS:
+    die("unknown action")
+ACTIONS[sys.argv[1]](sys.argv[2:])
+PY
+)"
+rt_py() { python3 -I -B -c "$RT_PY" "$@"; }
+
+rt_norm() { if [[ "$1" == antigravity ]]; then printf agy; else printf '%s' "$1"; fi; }
+rt_coord=''
+rt_qroot=''; rt_qstop=''; rt_cfg=''; rt_cfgstop=''; rt_used=''; rt_blocked=0
+# Runtime code, agent profiles, and records live only under the user's data directory,
+# for both scopes: a project directory is writable by a write-role worker, which must
+# not be able to change code the coordinator later runs. A project install writes only
+# PROJECT/.quintet/runtime.json.
+# Only runtime operations call this: a native-only install never reads HOME or the XDG
+# variables for the runtime, so a missing or relative HOME cannot break it. Paths are
+# rejected when they hold control characters (a newline could otherwise inject lines into
+# the instruction text or the records). Returns 2 on any problem; callers exit.
+rt_paths() {
+  local data cfgh home="${HOME-}"
+  data="${XDG_DATA_HOME-}"
+  if [[ "$data" != /* ]]; then
+    if [[ "$home" != /* ]]; then
+      echo 'Cannot locate the user data directory: set HOME or XDG_DATA_HOME to an absolute path.' >&2
+      return 2
+    fi
+    data="$home/.local/share"
+  fi
+  rt_qroot="$data/quintet"; rt_qstop="$data"
+  if [[ "$scope" == global ]]; then
+    cfgh="${XDG_CONFIG_HOME-}"
+    if [[ "$cfgh" != /* ]]; then
+      if [[ "$home" != /* ]]; then
+        echo 'Cannot locate the user config directory: set HOME or XDG_CONFIG_HOME to an absolute path.' >&2
+        return 2
+      fi
+      cfgh="$home/.config"
+    fi
+    rt_cfg="$cfgh/quintet/runtime.json"; rt_cfgstop="$cfgh"
+  else
+    rt_cfg="$target/.quintet/runtime.json"; rt_cfgstop="$target"
+  fi
+  if [[ "$rt_qroot$rt_cfg" =~ [[:cntrl:]] ]]; then
+    echo 'Invalid runtime path: control characters are not allowed in HOME, XDG_DATA_HOME, XDG_CONFIG_HOME, or the project path.' >&2
+    return 2
+  fi
+}
+# One record per install scope (global, or one per project); the shared code is removed
+# with the last record.
+rt_scope_record() {
+  local id
+  if [[ "$scope" == global ]]; then id=global; else id="$(rt_py scope-id project "$target")" || return 1; fi
+  printf '%s' "$rt_qroot/.quintet-runtime-scope.$id"
+}
+# The launcher as the coordinator is told to run it; ~ keeps the section short.
+rt_launcher_display() {
+  local p="$rt_qroot/runtime/quintet-rt" home="${HOME-}"
+  [[ -n "$rt_qroot" ]] || return 0
+  if [[ -n "$home" && "$home" != / && "$p" == "$home"/* ]]; then printf '~/%s' "${p#"$home"/}"; else printf '%s' "$p"; fi
+}
+# The instruction file the coordinator harness reads; only it gets the runtime section.
+rt_coordinator_file() {
+  case "$rt_coord:$scope" in
+    pi:global) printf '%s' "$pi_agent_dir/AGENTS.md" ;;
+    pi:project|codex:project) printf '%s' "$target/AGENTS.md" ;;
+    claude:global) printf '%s' "$HOME/.claude/CLAUDE.md" ;;
+    claude:project) printf '%s' "$target/CLAUDE.md" ;;
+    codex:global) printf '%s' "${CODEX_HOME:-$HOME/.codex}/AGENTS.md" ;;
+    agy:global) printf '%s' "$HOME/.gemini/config/plugins/quintet/rules/AGENTS.md" ;;
+    agy:project) printf '%s' "$target/.agents/rules/AGENTS.md" ;;
+    *) return 1 ;;
+  esac
+}
+# Refuse a symlink at path or at any parent below stop.
+rt_nolink() {
+  local p="$1" stop="$2"
+  while [[ "$p" != "$stop" && "$p" != / && "$p" != . ]]; do
+    if [[ -L "$p" ]]; then printf 'Refusing symlinked path: %s\n' "$p" >&2; return 1; fi
+    p="$(dirname -- "$p")"
+  done
+}
+# Like put, for files the runtime reads: atomic replace, explicit mode, backup of any
+# differing file, no symlinks. A fourth argument "transient" is for files Quintet itself
+# wrote earlier: the previous copy is kept only until the install finishes (for rollback),
+# so no unrecorded backup is left beside it.
+rt_transient=()
+rt_put_atomic() {
+  local src="$1" dst="$2" mode="$3" keep="${4:-backup}" tmp stamp backup need
+  put_last_backup=''
+  if [[ -L "$dst" ]]; then printf 'Refusing symlinked path: %s\n' "$dst" >&2; return 1; fi
+  # An owner-unreadable file of ours cannot be compared or backed up; make it readable first.
+  if ((!dry)) && [[ -f "$dst" && ! -r "$dst" ]]; then chmod u+r -- "$dst" || return 1; fi
+  if [[ -f "$dst" ]] && cmp -s "$src" "$dst"; then
+    # Same content: do not rewrite it, and do not override a stricter mode the user chose.
+    # Only restore an owner bit the runtime cannot work without (read, and execute for programs).
+    if ((!dry)); then
+      need=$((8#$mode & 8#500))
+      if [[ -z "$(find "$dst" -prune -perm "-$(printf '%o' "$need")")" ]]; then
+        chmod "u+$( ((need & 8#100)) && printf rx || printf r)" -- "$dst" || return 1
+      fi
+    fi
+    return 0
+  fi
+  if [[ -e "$dst" && ! -f "$dst" ]]; then printf 'Not a regular file: %s\n' "$dst" >&2; return 1; fi
+  report "WRITE $dst"
+  ((dry)) && return 0
+  mkparent "$dst" || return 1
+  if [[ -e "$dst" && "$keep" == transient ]]; then
+    backup="$(mktemp)" || return 1
+    rt_transient+=("$backup")
+    cp -p -- "$dst" "$backup" || return 1
+    note_rollback replace "$dst" "$backup"
+  elif [[ -e "$dst" ]]; then
+    stamp="$(date +%Y%m%d%H%M%S)" || return 1
+    backup="$dst.quintet-backup-${stamp}-$$"
+    cp -p -- "$dst" "$backup" || return 1
+    put_last_backup="$backup"
+    note_rollback replace "$dst" "$backup"
+  else
+    note_rollback create_file "$dst"
+  fi
+  tmp="$(mktemp "$dst.quintet-tmp.XXXXXX")" || return 1
+  if ! { cp -- "$src" "$tmp" && chmod "$mode" -- "$tmp" && mv -f -- "$tmp" "$dst"; }; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+# Free-form runtime values come from flags, the environment, or the TUI. Reject control
+# characters (newline, CR, tab, DEL, ...) and unbounded lengths here, before any value is
+# written to a report, manifest, or config. NUL cannot reach bash variables at all.
+rt_validate_values() {
+  local r k var v name kind max
+  for r in "${rt_roles[@]}"; do
+    for k in h m e a; do
+      var="rt_${k}_$r"; v="${!var}"
+      [[ -n "$v" ]] || continue
+      name="$r"; [[ "$r" != main ]] || name=coordinator
+      case "$k" in
+        h) kind=harness; max=32 ;;
+        m) kind=model; max=128 ;;
+        e) kind=effort; max=32 ;;
+        a) kind=account; max=4096 ;;
+      esac
+      if [[ "$v" =~ [[:cntrl:]] ]]; then
+        printf 'Invalid %s for %s: control characters are not allowed.\n' "$kind" "$name" >&2; exit 2
+      fi
+      if ((${#v} > max)); then
+        printf 'Invalid %s for %s: longer than %d characters.\n' "$kind" "$name" "$max" >&2; exit 2
+      fi
+      if [[ "$k" == a && "$v" != /* ]]; then
+        printf 'Invalid account for %s: expected an absolute directory path.\n' "$name" >&2; exit 2
+      fi
+    done
+  done
+}
+
+# Validate options, build the routing, and decide whether the runtime is installed.
+rt_resolve() {
+  local r k var h coord uniq='' count=0 in_list=0 opts=0 args=() rc=0
+  rt_validate_values
+  rt_cfg_given=0
+  for r in "${rt_roles[@]}"; do
+    for k in h m e a; do
+      var="rt_${k}_$r"
+      [[ -n "${!var}" ]] || continue
+      rt_cfg_given=1
+      if [[ "$r" != main || "$k" != h ]]; then opts=1; fi
+    done
+  done
+  if ((!(rt_with || rt_preview_only || opts))); then
+    # A bare --coordinator only has to name an installed harness.
+    if [[ -n "$rt_h_main" ]]; then
+      coord="$(rt_norm "$rt_h_main")"
+      case "$coord" in pi|claude|codex|agy) ;; *) echo "Invalid harness for coordinator: $rt_h_main (use pi, claude, codex, or agy)" >&2; exit 2 ;; esac
+      IFS=',' read -r -a _rt_hl <<< "$harness"
+      for h in "${_rt_hl[@]}"; do [[ "$(rt_norm "$h")" != "$coord" ]] || in_list=1; done
+      ((in_list)) || { echo "The coordinator harness $coord is not among the installed harnesses ($harness)." >&2; exit 2; }
+    fi
+    return 0
+  fi
+  command -v python3 >/dev/null || { echo 'Python 3 is required for the heterogeneous runtime options.' >&2; exit 2; }
+  [[ -f "$source_dir/runtime/quintet-rt" ]] || { echo "The runtime is missing from $source_dir/runtime." >&2; exit 2; }
+  IFS=',' read -r -a _rt_hl <<< "$harness"
+  for h in "${_rt_hl[@]}"; do
+    h="$(rt_norm "$h")"
+    [[ ",$uniq," == *",$h,"* ]] && continue
+    uniq="${uniq:+$uniq,}$h"; count=$((count+1))
+  done
+  coord="$(rt_norm "$rt_h_main")"
+  if [[ -z "$coord" ]]; then
+    ((count == 1)) || { echo 'Several harnesses are selected; name the coordinator with --coordinator.' >&2; exit 2; }
+    coord="$uniq"
+  fi
+  [[ ",$uniq," == *",$coord,"* ]] || { echo "The coordinator harness $coord is not among the installed harnesses ($harness)." >&2; exit 2; }
+  for r in "${rt_roles[@]}"; do
+    for k in h m e a; do var="rt_${k}_$r"; args+=("${!var}"); done
+  done
+  rt_json_file="$(mktemp)" || exit 1
+  rt_report="$(rt_py build "$source_dir" "$coord" "$rt_json_file" "${args[@]}")" || rc=$?
+  if ((rc)); then rm -f -- "$rt_json_file"; rt_json_file=''; exit "$rc"; fi
+  rt_coord="$coord"
+  rt_used="$(printf '%s\n' "$rt_report" | sed -n 's/^RUNTIME_HARNESSES //p')"
+  # The count line is anchored and numeric; any other shape means the build output is untrusted.
+  if [[ ! "$rt_report" =~ (^|$'\n')RUNTIME_ROLES\ ([0-9]+)($'\n'|$) ]]; then
+    echo 'The runtime build produced no valid role count.' >&2; rm -f -- "$rt_json_file"; rt_json_file=''; exit 2
+  fi
+  if ((10#${BASH_REMATCH[2]} > 0)) || ((rt_with)); then rt_enabled=1; fi
+  if ((rt_enabled)); then rt_paths || { rm -f -- "$rt_json_file"; rt_json_file=''; exit 2; }; fi
+  rt_report="$(printf '%s\n' "$rt_report" | grep -v '^RUNTIME_')"
+  # The core refuses a config path inside a write role's cwd (configs are operator-owned),
+  # so a project runtime.json cannot serve a write role whose cwd is the project or a parent.
+  if [[ "$scope" == project ]] && printf '%s\n' "$rt_report" | grep -q ' route=runtime access=write '; then
+    rt_report="$rt_report"$'\n'"RUNTIME WARN a write role routed through the runtime cannot use the project config $rt_cfg while its cwd contains it (the project or a parent): quintet-rt refuses to dispatch. Use a cwd outside the project (such as a separate worktree) or a global install."
+  fi
+  if ((rt_preview_only)); then
+    printf '%s\n' "$rt_report"
+    if ((rt_enabled)); then printf 'RUNTIME runtime.json: %s\n' "$rt_cfg"; else printf 'RUNTIME all roles native: no runtime files or runtime.json written\n'; fi
+    rm -f -- "$rt_json_file"; rt_json_file=''
+    exit 0
+  fi
+}
+
+install_runtime() {
+  local f dst mode role st state prior_backup='-' backup='-' ours=0 write_cfg=1 keep_record=0 manifest record tmp
+  local -a rels=() dsts=()
+  manifest="$rt_qroot/.quintet-runtime-manifest"
+  record="$(rt_scope_record)" || return 1
+  while IFS= read -r f; do rels+=("$f"); done < <(cd "$source_dir/runtime" && find quintet-rt quintet_rt -type f -not -name '*.pyc' -not -path '*/__pycache__/*' | LC_ALL=C sort)
+  rt_nolink "$rt_qroot" "$rt_qstop" || return 1
+  rt_nolink "$rt_cfg" "$rt_cfgstop" || return 1
+  for f in "${rels[@]}"; do rt_nolink "$rt_qroot/runtime/$f" "$rt_qstop" || return 1; done
+  for role in nora felix vera iris; do rt_nolink "$rt_qroot/agents/$role.md" "$rt_qstop" || return 1; done
+  report "RUNTIME install to $rt_qroot"
+  for f in "${rels[@]}"; do
+    dst="$rt_qroot/runtime/$f"; mode=644
+    [[ "$f" != quintet-rt ]] || mode=755
+    rt_put_atomic "$source_dir/runtime/$f" "$dst" "$mode" || return 1
+    dsts+=("$dst")
+  done
+  for role in nora felix vera iris; do
+    dst="$rt_qroot/agents/$role.md"
+    rt_put_atomic "$source_dir/agents/$role.md" "$dst" 644 || return 1
+    dsts+=("$dst")
+  done
+  st="$(rt_py cfg-state "$record" "$rt_cfg")" || return 1
+  state="${st%% *}"; prior_backup="${st#* }"
+  if [[ "$state" != absent && "$rt_cfg_given" == 0 ]]; then write_cfg=0; fi
+  if ((write_cfg)); then
+    # Our own earlier output needs no backup; anything else is saved before it is replaced.
+    rt_put_atomic "$rt_json_file" "$rt_cfg" 644 "$( [[ "$state" == ours ]] && printf transient || printf backup)" || return 1
+    case "$state" in
+      absent) ours=1; backup='-' ;;
+      ours) ours=1; backup="$prior_backup" ;;
+      # The user changed our file: the recorded original stays the restore point, and the
+      # saved copy of their edit is reported. With no recorded original, restore that copy.
+      edited)
+        ours=1
+        if [[ "$prior_backup" != - ]]; then backup="$prior_backup"
+        elif [[ -n "$put_last_backup" ]]; then backup="$put_last_backup"; fi ;;
+      *) if [[ -n "$put_last_backup" ]]; then ours=1; backup="$put_last_backup"; fi ;;
+    esac
+    if [[ -n "$put_last_backup" && ( "$state" == foreign || "$state" == edited ) ]]; then
+      report "BACKUP existing runtime.json -> $put_last_backup"
+    fi
+  else
+    report "KEEP $rt_cfg (existing runtime.json unchanged)"
+    case "$state" in
+      ours) ours=1; backup="$prior_backup" ;;
+      # Leave the record as it is: re-recording would adopt the user's edit as our output.
+      edited) keep_record=1 ;;
+    esac
+  fi
+  ((dry)) && return 0
+  tmp="$(mktemp)" || return 1
+  if ! rt_py manifest "$tmp" - - "${dsts[@]}"; then
+    rm -f -- "$tmp"; return 1
+  fi
+  rt_put_atomic "$tmp" "$manifest" 644 transient || { rm -f -- "$tmp"; return 1; }
+  if ((keep_record)); then rm -f -- "$tmp"; return 0; fi
+  if ! rt_py manifest "$tmp" "$( ((ours)) && printf '%s' "$rt_cfg" || printf -- '-')" "$backup"; then
+    rm -f -- "$tmp"; return 1
+  fi
+  rt_put_atomic "$tmp" "$record" 644 transient || { rm -f -- "$tmp"; return 1; }
+  rm -f -- "$tmp"
+}
+
+# Read-only doctor of the installed copy. A blocked doctor marks the install and exits 3.
+rt_run_doctor() {
+  local json status=0 summary marker="$rt_qroot/.quintet-runtime-blocked" launcher="$rt_qroot/runtime/quintet-rt" reason
+  json="$(mktemp)" || return 1
+  PYTHONDONTWRITEBYTECODE=1 python3 -B "$launcher" --project "${target:-$PWD}" doctor --json > "$json" 2>/dev/null || status=$?
+  summary="$(rt_py doctor "$json" "$rt_used" "$status")" || rt_blocked=1
+  rm -f -- "$json"
+  printf '%s\n' "$summary"
+  if ((rt_blocked)); then
+    reason="$(printf '%s\n' "$summary" | sed -n 's/^RUNTIME BLOCKED: //p' | head -n 1)"
+    if [[ -L "$marker" ]]; then rm -f -- "$marker"; fi
+    printf 'blocked: %s\n' "${reason:-doctor failed}" > "$marker.tmp.$$" && mv -f -- "$marker.tmp.$$" "$marker"
+  else
+    rm -f -- "$marker"
+  fi
+}
+
+rt_uninstall_run() {
+  local opts=0 r k var record
+  for r in "${rt_roles[@]}"; do for k in h m e a; do var="rt_${k}_$r"; [[ -z "${!var}" ]] || opts=1; done; done
+  if ((opts || rt_with || rt_preview_only)); then
+    echo '--uninstall-runtime cannot be combined with runtime options.' >&2; exit 2
+  fi
+  command -v python3 >/dev/null || { echo 'Python 3 is required to uninstall the runtime.' >&2; exit 2; }
+  rt_nolink "$rt_qroot" "$rt_qstop" || exit 1
+  rt_nolink "$rt_cfg" "$rt_cfgstop" || exit 1
+  record="$(rt_scope_record)" || exit 1
+  rt_py uninstall "$dry" "$rt_qroot" "$rt_cfg" "$record" "$rt_qroot/.quintet-runtime-manifest"
 }
 
 # Personality belongs to the main agent; specialist roles are unchanged.
@@ -304,8 +983,22 @@ install_personality() {
 }
 render_coordinator() {
   local marker='Source default is [v2](workflows/v2.md). <!-- QUINTET WORKFLOW -->'
+  local with_rt="${1:-0}"
   # Skip any managed block and its trailing separator in a self-installed checkout.
+  # The runtime section is kept only for the coordinator file of a heterogeneous install.
   if ! managed_outside_text "$source_dir/AGENTS.md" |
+    QUINTET_LAUNCHER="$(rt_launcher_display)" awk -v keep="$with_rt" '
+      $0 == "<!-- QUINTET RUNTIME START -->" { if (inb) bad = 1; inb = 1; next }
+      $0 == "<!-- QUINTET RUNTIME END -->" {
+        if (!inb) bad = 1
+        inb = 0; if (keep != 1) after = 1; next
+      }
+      inb && keep != 1 { next }
+      inb { while ((i = index($0, "<launcher>")) > 0) $0 = substr($0, 1, i - 1) ENVIRON["QUINTET_LAUNCHER"] substr($0, i + 10) }
+      after { after = 0; if ($0 == "") next }
+      { print }
+      END { if (inb || bad) exit 1 }
+    ' |
     awk -v marker="$marker" '
       NR == FNR { policy = policy (FNR == 1 ? "#" : "") $0 "\n"; next }
       $0 == "" { blanks++; next }
@@ -326,7 +1019,9 @@ render_coordinator() {
 
 # Both global and project scopes install the full coordinator contract and personality.
 render_instructions() {
-  render_coordinator
+  local with_rt=0
+  if ((rt_enabled)) && [[ "$1" == "$(rt_coordinator_file)" ]]; then with_rt=1; fi
+  render_coordinator "$with_rt"
 }
 
 role_description() {
@@ -494,6 +1189,9 @@ refuse_oversized() {
   instruction_refused=1
   printf 'Cannot publish %s: %s bytes exceeds %s. The harness cannot load this file whole%s.\n' \
     "$dst" "$bytes" "$limit" "$qualification" >&2
+  if ((rt_enabled)) && [[ "$dst" == "$(rt_coordinator_file)" ]]; then
+    printf 'The runtime routing section does not fit; shorten the personality or use a shorter data path (XDG_DATA_HOME).\n' >&2
+  fi
   return 1
 }
 
@@ -515,7 +1213,7 @@ install_instructions() {
   local dst="$1" rule_backups="${2:-}" rendered temp result=0
   rendered="$(mktemp)" || return 1
   if ! temp="$(mktemp)"; then rm -f -- "$rendered"; return 1; fi
-  if ! render_instructions > "$rendered" ||
+  if ! render_instructions "$dst" > "$rendered" ||
     ! render_instruction_update "$dst" "$rendered" "$temp" ||
     ! refuse_oversized "$temp" "$dst" ||
     ! put "$temp" "$dst" "$rule_backups"; then
@@ -567,7 +1265,7 @@ merge_carried_instructions() {
   if ! outside="$(mktemp)"; then rm -f -- "$rendered"; return 2; fi
   if ! temp="$(mktemp)"; then rm -f -- "$rendered" "$outside"; return 2; fi
   if ((dry)); then current="$temp"; fi
-  if ! render_instructions > "$rendered" ||
+  if ! render_instructions "$dst" > "$rendered" ||
     { ((dry)) && ! render_instruction_update "$dst" "$rendered" "$temp"; } ||
     ! managed_outside_text "$current" > "$outside" ||
     ! write_carried_rules "$temp" "$outside" "$carried" ||
@@ -1136,9 +1834,16 @@ install_codex() {
   install_skills "$skills_root"
 }
 
+if ((rt_uninstall)); then rt_paths || exit 2; rt_uninstall_run; exit $?; fi
+rt_resolve
 trap 'abort_install $?' ERR
 resolve_personality || abort_install $?
 report "WORKFLOW $workflow"
+if [[ -n "$rt_report" ]]; then
+  printf '%s\n' "$rt_report"
+  ((rt_enabled)) || report 'RUNTIME all roles native: no runtime files or runtime.json written'
+fi
+if ((rt_enabled)); then install_runtime || abort_install $?; fi
 if has_harness pi; then install_pi_runtime || abort_install $?; fi
 install_personality || abort_install $?
 if has_harness pi; then install_one pi || abort_install $?; fi
@@ -1149,9 +1854,19 @@ if has_harness antigravity || has_harness agy; then install_one antigravity || a
 # Summary lines are not part of the tree. Do not undo a finished install if one fails.
 rollback_armed=0
 if [[ -n "$pi_settings_backup" ]]; then rm -f -- "$pi_settings_backup"; fi
+if ((${#rt_transient[@]})); then rm -f -- "${rt_transient[@]}"; fi
+[[ -z "$rt_json_file" ]] || rm -f -- "$rt_json_file"
+if ((rt_enabled)); then
+  if ((dry)); then report 'RUNTIME doctor skipped (dry run)'; else rt_run_doctor; fi
+fi
 
 if ((with_web)) && { has_harness pi || has_harness claude || has_harness antigravity || has_harness agy; }; then
   report 'WEB: added worker tool grants for Nora/Felix/Vera. Runtime access depends on the harness and provider configuration.'
 fi
 report 'MODELS: choose per-agent model/effort; model and provider settings unchanged.'
+if ((rt_blocked)); then
+  report 'PARTIAL: files installed but the runtime is BLOCKED (see RUNTIME lines); roles routed through it cannot be dispatched yet.'
+  echo "Runtime BLOCKED. Fix the cause and rerun the installer, or run: $(rt_launcher_display) doctor" >&2
+  exit 3
+fi
 report 'DONE'

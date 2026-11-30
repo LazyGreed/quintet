@@ -11,6 +11,21 @@ quintet_tui() {
 
   local ti_pi=0 ti_claude=0 ti_agy=0 ti_scope="$scope" ti_target="${target:-$PWD}"
   local ti_workflow="$workflow" ti_web="$with_web"
+  # Runtime routing, per role in order: coordinator felix vera iris nora. Seeded from
+  # options/environment; the child installer then gets everything through flags only.
+  local ti_rt_roles=(coordinator felix vera iris nora) ti_rt_vars=(main felix vera iris nora)
+  local ti_rt_h=() ti_rt_m=() ti_rt_e=() ti_rt_a=() ti_rt_with="$rt_with" _ti_i _ti_v
+  for _ti_i in 0 1 2 3 4; do
+    _ti_v="rt_h_${ti_rt_vars[_ti_i]}"; ti_rt_h[_ti_i]="${!_ti_v}"; [[ "${ti_rt_h[_ti_i]}" != antigravity ]] || ti_rt_h[_ti_i]=agy
+    _ti_v="rt_m_${ti_rt_vars[_ti_i]}"; ti_rt_m[_ti_i]="${!_ti_v}"
+    _ti_v="rt_e_${ti_rt_vars[_ti_i]}"; ti_rt_e[_ti_i]="${!_ti_v}"
+    _ti_v="rt_a_${ti_rt_vars[_ti_i]}"; ti_rt_a[_ti_i]="${!_ti_v}"
+  done
+  unset QUINTET_COORDINATOR QUINTET_WITH_RUNTIME
+  for _ti_v in FELIX VERA IRIS NORA; do
+    unset "QUINTET_$_ti_v" "QUINTET_${_ti_v}_MODEL" "QUINTET_${_ti_v}_EFFORT" "QUINTET_${_ti_v}_ACCOUNT"
+  done
+  unset QUINTET_COORDINATOR_MODEL QUINTET_COORDINATOR_EFFORT QUINTET_COORDINATOR_ACCOUNT
   local _ti_h _ti_list=()
   IFS=',' read -r -a _ti_list <<< "$harness"
   for _ti_h in "${_ti_list[@]}"; do
@@ -66,10 +81,11 @@ quintet_tui() {
     _quintet_tui_line 7 "($([[ "$ti_workflow" == v2 ]] && echo '*' || echo ' ')) v2  Dependency graph and revision-bound review"
     printf '\n%sOPTIONAL%s\n' "$ti_bold" "$ti_reset" >&3
     _quintet_tui_line 8 "[$([[ $ti_web -eq 1 ]] && echo x || echo ' ')] Web search and fetch (Pi extension / Claude & Antigravity native tools)"
+    printf '   Runtime routing: %s  (press r to configure)\n' "$(_quintet_tui_rt_summary)" >&3
     printf '\n' >&3
     _quintet_tui_line 9 'Review installation →'
     _quintet_tui_line 10 'Cancel'
-    printf '\n↑/↓ or j/k navigate  ·  Space/Enter select  ·  Esc quit\n' >&3
+    printf '\n↑/↓ or j/k navigate  ·  Space/Enter select  ·  r runtime routing  ·  Esc quit\n' >&3
     [[ -z "$ti_message" ]] || printf '\n%s\n' "$ti_message" >&3
   }
   _quintet_tui_readkey() {
@@ -103,6 +119,82 @@ quintet_tui() {
     ti_args=(--harness "$(_quintet_tui_harness)" --scope "$ti_scope" --workflow "$ti_workflow")
     [[ "$ti_scope" != project ]] || ti_args+=(--target "$ti_target")
     if ((ti_web)); then ti_args+=(--with-web); else ti_args+=(--no-web); fi
+    local i r
+    for i in 0 1 2 3 4; do
+      r="${ti_rt_roles[i]}"
+      [[ -z "${ti_rt_h[i]}" ]] || ti_args+=("--$r" "${ti_rt_h[i]}")
+      [[ -z "${ti_rt_m[i]}" ]] || ti_args+=(--model "$r=${ti_rt_m[i]}")
+      [[ -z "${ti_rt_e[i]}" ]] || ti_args+=(--effort "$r=${ti_rt_e[i]}")
+      [[ -z "${ti_rt_a[i]}" ]] || ti_args+=(--account "$r=${ti_rt_a[i]}")
+    done
+    if ((ti_rt_with)); then ti_args+=(--with-runtime); fi
+  }
+  _quintet_tui_rt_summary() {
+    local i custom=0
+    for i in 0 1 2 3 4; do
+      [[ -z "${ti_rt_h[i]}${ti_rt_m[i]}${ti_rt_e[i]}${ti_rt_a[i]}" ]] || custom=1
+    done
+    if ((custom || ti_rt_with)); then printf 'configured'; else printf 'all native'; fi
+  }
+  _quintet_tui_rt_next() {
+    case "$1" in '') printf pi ;; pi) printf claude ;; claude) printf codex ;; codex) printf agy ;; *) printf '' ;; esac
+  }
+  # Edit one text field of a role; empty input keeps it, '-' clears it.
+  _quintet_tui_rt_edit() {
+    local kind="$1" i="$2" cur new=''
+    case "$kind" in m) cur="${ti_rt_m[i]}" ;; e) cur="${ti_rt_e[i]}" ;; a) cur="${ti_rt_a[i]}" ;; esac
+    printf '\033[?25h\n%s %s [%s] (- clears): ' "${ti_rt_roles[i]}" "$([[ $kind == m ]] && echo model || { [[ $kind == e ]] && echo effort || echo account; })" "$cur" >&3
+    IFS= read -r new <&3 || return 1
+    [[ -n "$new" ]] || return 0
+    [[ "$new" != - ]] || new=''
+    case "$kind" in m) ti_rt_m[i]="$new" ;; e) ti_rt_e[i]="$new" ;; a) ti_rt_a[i]="$new" ;; esac
+  }
+  _quintet_tui_runtime() {
+    local rf=0 i out_file pv_status line name
+    while :; do
+      printf '\033[?25l\033[H\033[J' >&3
+      printf '%sQUINTET  /  RUNTIME ROUTING%s\n' "$ti_bold" "$ti_reset" >&3
+      printf 'Run a role on another harness, model, effort, or account through quintet-rt.\n\n' >&3
+      for i in 0 1 2 3 4; do
+        name="${ti_rt_roles[i]}"
+        local hv="${ti_rt_h[i]:-(default)}"
+        ti_focus_rt_line "$i" "$(printf '%-12s harness=%-9s model=%s effort=%s account=%s' "$name" "$hv" "${ti_rt_m[i]:--}" "${ti_rt_e[i]:--}" "${ti_rt_a[i]:--}")"
+      done
+      ti_focus_rt_line 5 "[$([[ $ti_rt_with -eq 1 ]] && echo x || echo ' ')] Write runtime files and runtime.json even if every role is native"
+      ti_focus_rt_line 6 'Back'
+      printf '\nEnter/Space: cycle harness or toggle  ·  m model  ·  e effort  ·  a account  ·  Esc back\n' >&3
+      printf '\n%sROUTING PREVIEW%s\n' "$ti_bold" "$ti_reset" >&3
+      if (( !ti_pi && !ti_claude && !ti_agy )); then
+        printf '  Select at least one harness first.\n' >&3
+      else
+        _quintet_tui_args
+        out_file="$(mktemp)"
+        pv_status=0
+        "$source_dir/install.sh" "${ti_args[@]}" --routing-preview > "$out_file" 2>&1 || pv_status=$?
+        if ((pv_status)); then
+          printf '  ERROR: %s\n' "$(tail -n 1 "$out_file")" >&3
+        else
+          while IFS= read -r line; do printf '  %s\n' "${line:0:110}" >&3; done < "$out_file"
+        fi
+        rm -f -- "$out_file"
+      fi
+      _quintet_tui_readkey || return 1
+      case "$ti_key" in
+        up|k) rf=$(((rf+6)%7)) ;;
+        down|j) rf=$(((rf+1)%7)) ;;
+        escape) return 0 ;;
+        m|e|a) if ((rf < 5)); then _quintet_tui_rt_edit "$ti_key" "$rf" || return 1; fi ;;
+        enter|' ')
+          if ((rf < 5)); then ti_rt_h[rf]="$(_quintet_tui_rt_next "${ti_rt_h[rf]}")"
+          elif ((rf == 5)); then ti_rt_with=$((1-ti_rt_with))
+          else return 0; fi ;;
+      esac
+    done
+  }
+  ti_focus_rt_line() {
+    local idx="$1" txt="$2"
+    if [[ "$rf" -eq "$idx" ]]; then printf ' %s> %s%s\n' "$ti_reverse" "$txt" "$ti_reset" >&3
+    else printf '   %s\n' "$txt" >&3; fi
   }
   _quintet_tui_review() {
     if (( !ti_pi && !ti_claude && !ti_agy )); then
@@ -128,6 +220,10 @@ quintet_tui() {
     if grep -q '^CARRY ' "$ti_preview_file"; then
       carry='Carry user rules into the new plugin before archiving.'
     fi
+    local routing=''
+    routing="$(grep -E '^(ROUTING|RUNTIME) ' "$ti_preview_file" | cut -c1-110 || true)"
+    if [[ -n "$routing" ]]; then preview_limit=$((preview_limit-$(printf '%s\n' "$routing" | wc -l | tr -d ' ')-1)); fi
+    ((preview_limit >= 2)) || preview_limit=2
     [[ -z "$migration" ]] || preview_limit=$((preview_limit-1))
     [[ -z "$carry" ]] || preview_limit=$((preview_limit-1))
     if ((relocations)); then preview_limit=$((preview_limit-1)); fi
@@ -139,6 +235,7 @@ quintet_tui() {
       printf ' Workflow  %s\n Web       %s\n Planned   %s file writes\n' "$ti_workflow" "$([[ $ti_web -eq 1 ]] && echo enabled || echo disabled)" "$n" >&3
       [[ -z "$migration" ]] || printf ' %s\n' "$migration" >&3
       [[ -z "$carry" ]] || printf ' %s\n' "$carry" >&3
+      if [[ -n "$routing" ]]; then printf '\n %sRouting%s\n' "$ti_bold" "$ti_reset" >&3; printf '  %s\n' "$routing" >&3; fi
       if ((relocations)); then
         printf ' Old rule backups to relocate: %s (outside rule discovery).\n' "$relocations" >&3
       fi
@@ -171,6 +268,7 @@ quintet_tui() {
       up|k) ti_focus=$(((ti_focus+10)%11)) ;;
       down|j) ti_focus=$(((ti_focus+1)%11)) ;;
       escape) return 0 ;;
+      r) _quintet_tui_runtime || return 2 ;;
       enter|' ')
         case "$ti_focus" in
           0) ti_pi=$((1-ti_pi)) ;;
