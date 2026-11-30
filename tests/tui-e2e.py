@@ -48,10 +48,10 @@ class Session:
                 raise AssertionError(f'Unexpected EOF waiting for {marker!r}')
             self.read_buffer = (self.read_buffer + fragment)[-64000:]
 
-    def finish(self):
+    def finish(self, expected: int = 0):
         _, status = os.waitpid(self.pid, 0)
         os.close(self.fd)
-        assert os.waitstatus_to_exitcode(status) == 0, status
+        assert os.waitstatus_to_exitcode(status) == expected, status
 
 
 def test_cancel(root: Path):
@@ -281,6 +281,18 @@ def test_runtime_routing(root: Path):
     assert 'quintet-rt plan <role>' in (project / 'AGENTS.md').read_text()
 
 
+def test_runtime_only_flags_refused(root: Path):
+    """--tui cannot honor runtime-only operations: refuse them before the interface opens, writing nothing."""
+    project = root / 'rt-refused'
+    project.mkdir()
+    for flag in ('--uninstall-runtime', '--routing-preview'):
+        session = Session(root, '--tui', '--scope', 'project', '--target', str(project), flag)
+        session.expect(b'cannot be combined with --tui')
+        session.finish(expected=2)
+        assert b'QUINTET  /  INSTALL' not in session.read_buffer, session.read_buffer
+        assert not any(project.iterdir())
+
+
 def test_runtime_all_native_default(root: Path):
     """Opening and leaving the runtime submenu without changes writes nothing and adds no routing text."""
     project = root / 'rt-native'
@@ -381,6 +393,7 @@ exit 1
         test_rule_relocation_review(root)
         test_runtime_routing(root)
         test_runtime_all_native_default(root)
+        test_runtime_only_flags_refused(root)
         installs = (root / 'pi-installs').read_text().splitlines()
         assert installs == [
             'install npm:@tintinweb/pi-subagents@0.26.3 --no-approve',

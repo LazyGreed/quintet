@@ -134,6 +134,15 @@ while (($#)); do
     *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
 done
+# The interface cannot carry runtime-only operations; refuse rather than silently drop them.
+if [[ "$tui_mode" == on ]]; then
+  for _tui_conflict in "$rt_uninstall:--uninstall-runtime" "$rt_preview_only:--routing-preview"; do
+    if [[ "${_tui_conflict%%:*}" == 1 ]]; then
+      echo "${_tui_conflict#*:} cannot be combined with --tui; use --no-tui." >&2
+      exit 2
+    fi
+  done
+fi
 # No-argument terminal invocation opens the TUI. Automation must pass flags.
 if [[ "$tui_mode" == on ]] || [[ "$tui_mode" == auto && "$explicit_args" == 0 ]]; then
   if [[ -t 0 && -t 1 ]]; then
@@ -244,6 +253,7 @@ abort_install() {
   if ((rollback_armed)); then
     rollback_this_run
   fi
+  if ((${#rt_transient[@]})); then rm -f -- "${rt_transient[@]}"; fi
   exit "$status"
 }
 
@@ -424,8 +434,9 @@ def act_cfg_state(a):
         return
     m = read_manifest(manifest)
     c = m and m["config"]
-    if c and c[1] == cfg and os.path.isfile(cfg) and not os.path.islink(cfg) and sha(cfg) == c[0]:
-        print("ours " + (c[2] or "-"))
+    if c and c[1] == cfg and os.path.isfile(cfg) and not os.path.islink(cfg):
+        # "edited": our file, changed since we wrote it; the recorded backup is still the original.
+        print(("ours " if sha(cfg) == c[0] else "edited ") + (c[2] or "-"))
     else:
         print("foreign -")
 
@@ -615,13 +626,17 @@ rt_qroot=''; rt_qstop=''; rt_cfg=''; rt_cfgstop=''; rt_used=''; rt_blocked=0
 # for both scopes: a project directory is writable by a write-role worker, which must
 # not be able to change code the coordinator later runs. A project install writes only
 # PROJECT/.quintet/runtime.json.
+# Only runtime operations call this: a native-only install never reads HOME or the XDG
+# variables for the runtime, so a missing or relative HOME cannot break it. Paths are
+# rejected when they hold control characters (a newline could otherwise inject lines into
+# the instruction text or the records). Returns 2 on any problem; callers exit.
 rt_paths() {
   local data cfgh home="${HOME-}"
   data="${XDG_DATA_HOME-}"
   if [[ "$data" != /* ]]; then
     if [[ "$home" != /* ]]; then
       echo 'Cannot locate the user data directory: set HOME or XDG_DATA_HOME to an absolute path.' >&2
-      exit 2
+      return 2
     fi
     data="$home/.local/share"
   fi
@@ -631,13 +646,17 @@ rt_paths() {
     if [[ "$cfgh" != /* ]]; then
       if [[ "$home" != /* ]]; then
         echo 'Cannot locate the user config directory: set HOME or XDG_CONFIG_HOME to an absolute path.' >&2
-        exit 2
+        return 2
       fi
       cfgh="$home/.config"
     fi
     rt_cfg="$cfgh/quintet/runtime.json"; rt_cfgstop="$cfgh"
   else
     rt_cfg="$target/.quintet/runtime.json"; rt_cfgstop="$target"
+  fi
+  if [[ "$rt_qroot$rt_cfg" =~ [[:cntrl:]] ]]; then
+    echo 'Invalid runtime path: control characters are not allowed in HOME, XDG_DATA_HOME, XDG_CONFIG_HOME, or the project path.' >&2
+    return 2
   fi
 }
 # One record per install scope (global, or one per project); the shared code is removed
@@ -649,8 +668,9 @@ rt_scope_record() {
 }
 # The launcher as the coordinator is told to run it; ~ keeps the section short.
 rt_launcher_display() {
-  local p="$rt_qroot/runtime/quintet-rt"
-  if [[ -n "$HOME" && "$HOME" != / && "$p" == "$HOME"/* ]]; then printf '~/%s' "${p#"$HOME"/}"; else printf '%s' "$p"; fi
+  local p="$rt_qroot/runtime/quintet-rt" home="${HOME-}"
+  [[ -n "$rt_qroot" ]] || return 0
+  if [[ -n "$home" && "$home" != / && "$p" == "$home"/* ]]; then printf '~/%s' "${p#"$home"/}"; else printf '%s' "$p"; fi
 }
 # The instruction file the coordinator harness reads; only it gets the runtime section.
 rt_coordinator_file() {
@@ -674,20 +694,37 @@ rt_nolink() {
   done
 }
 # Like put, for files the runtime reads: atomic replace, explicit mode, backup of any
-# differing file, no symlinks.
+# differing file, no symlinks. A fourth argument "transient" is for files Quintet itself
+# wrote earlier: the previous copy is kept only until the install finishes (for rollback),
+# so no unrecorded backup is left beside it.
+rt_transient=()
 rt_put_atomic() {
-  local src="$1" dst="$2" mode="$3" tmp stamp backup
+  local src="$1" dst="$2" mode="$3" keep="${4:-backup}" tmp stamp backup need
   put_last_backup=''
   if [[ -L "$dst" ]]; then printf 'Refusing symlinked path: %s\n' "$dst" >&2; return 1; fi
+  # An owner-unreadable file of ours cannot be compared or backed up; make it readable first.
+  if ((!dry)) && [[ -f "$dst" && ! -r "$dst" ]]; then chmod u+r -- "$dst" || return 1; fi
   if [[ -f "$dst" ]] && cmp -s "$src" "$dst"; then
-    ((dry)) || chmod "$mode" -- "$dst"
+    # Same content: do not rewrite it, and do not override a stricter mode the user chose.
+    # Only restore an owner bit the runtime cannot work without (read, and execute for programs).
+    if ((!dry)); then
+      need=$((8#$mode & 8#500))
+      if [[ -z "$(find "$dst" -prune -perm "-$(printf '%o' "$need")")" ]]; then
+        chmod "u+$( ((need & 8#100)) && printf rx || printf r)" -- "$dst" || return 1
+      fi
+    fi
     return 0
   fi
   if [[ -e "$dst" && ! -f "$dst" ]]; then printf 'Not a regular file: %s\n' "$dst" >&2; return 1; fi
   report "WRITE $dst"
   ((dry)) && return 0
   mkparent "$dst" || return 1
-  if [[ -e "$dst" ]]; then
+  if [[ -e "$dst" && "$keep" == transient ]]; then
+    backup="$(mktemp)" || return 1
+    rt_transient+=("$backup")
+    cp -p -- "$dst" "$backup" || return 1
+    note_rollback replace "$dst" "$backup"
+  elif [[ -e "$dst" ]]; then
     stamp="$(date +%Y%m%d%H%M%S)" || return 1
     backup="$dst.quintet-backup-${stamp}-$$"
     cp -p -- "$dst" "$backup" || return 1
@@ -783,6 +820,7 @@ rt_resolve() {
     echo 'The runtime build produced no valid role count.' >&2; rm -f -- "$rt_json_file"; rt_json_file=''; exit 2
   fi
   if ((10#${BASH_REMATCH[2]} > 0)) || ((rt_with)); then rt_enabled=1; fi
+  if ((rt_enabled)); then rt_paths || { rm -f -- "$rt_json_file"; rt_json_file=''; exit 2; }; fi
   rt_report="$(printf '%s\n' "$rt_report" | grep -v '^RUNTIME_')"
   # The core refuses a config path inside a write role's cwd (configs are operator-owned),
   # so a project runtime.json cannot serve a write role whose cwd is the project or a parent.
@@ -798,7 +836,7 @@ rt_resolve() {
 }
 
 install_runtime() {
-  local f dst mode role st state prior_backup='-' backup='-' ours=0 write_cfg=1 manifest record tmp
+  local f dst mode role st state prior_backup='-' backup='-' ours=0 write_cfg=1 keep_record=0 manifest record tmp
   local -a rels=() dsts=()
   manifest="$rt_qroot/.quintet-runtime-manifest"
   record="$(rt_scope_record)" || return 1
@@ -823,27 +861,41 @@ install_runtime() {
   state="${st%% *}"; prior_backup="${st#* }"
   if [[ "$state" != absent && "$rt_cfg_given" == 0 ]]; then write_cfg=0; fi
   if ((write_cfg)); then
-    rt_put_atomic "$rt_json_file" "$rt_cfg" 644 || return 1
+    # Our own earlier output needs no backup; anything else is saved before it is replaced.
+    rt_put_atomic "$rt_json_file" "$rt_cfg" 644 "$( [[ "$state" == ours ]] && printf transient || printf backup)" || return 1
     case "$state" in
       absent) ours=1; backup='-' ;;
       ours) ours=1; backup="$prior_backup" ;;
+      # The user changed our file: the recorded original stays the restore point, and the
+      # saved copy of their edit is reported. With no recorded original, restore that copy.
+      edited)
+        ours=1
+        if [[ "$prior_backup" != - ]]; then backup="$prior_backup"
+        elif [[ -n "$put_last_backup" ]]; then backup="$put_last_backup"; fi ;;
       *) if [[ -n "$put_last_backup" ]]; then ours=1; backup="$put_last_backup"; fi ;;
     esac
-    [[ -z "$put_last_backup" || "$state" != foreign ]] || report "BACKUP existing runtime.json -> $put_last_backup"
+    if [[ -n "$put_last_backup" && ( "$state" == foreign || "$state" == edited ) ]]; then
+      report "BACKUP existing runtime.json -> $put_last_backup"
+    fi
   else
     report "KEEP $rt_cfg (existing runtime.json unchanged)"
-    if [[ "$state" == ours ]]; then ours=1; backup="$prior_backup"; fi
+    case "$state" in
+      ours) ours=1; backup="$prior_backup" ;;
+      # Leave the record as it is: re-recording would adopt the user's edit as our output.
+      edited) keep_record=1 ;;
+    esac
   fi
   ((dry)) && return 0
   tmp="$(mktemp)" || return 1
   if ! rt_py manifest "$tmp" - - "${dsts[@]}"; then
     rm -f -- "$tmp"; return 1
   fi
-  rt_put_atomic "$tmp" "$manifest" 644 || { rm -f -- "$tmp"; return 1; }
+  rt_put_atomic "$tmp" "$manifest" 644 transient || { rm -f -- "$tmp"; return 1; }
+  if ((keep_record)); then rm -f -- "$tmp"; return 0; fi
   if ! rt_py manifest "$tmp" "$( ((ours)) && printf '%s' "$rt_cfg" || printf -- '-')" "$backup"; then
     rm -f -- "$tmp"; return 1
   fi
-  rt_put_atomic "$tmp" "$record" 644 || { rm -f -- "$tmp"; return 1; }
+  rt_put_atomic "$tmp" "$record" 644 transient || { rm -f -- "$tmp"; return 1; }
   rm -f -- "$tmp"
 }
 
@@ -1782,8 +1834,7 @@ install_codex() {
   install_skills "$skills_root"
 }
 
-rt_paths
-if ((rt_uninstall)); then rt_uninstall_run; exit $?; fi
+if ((rt_uninstall)); then rt_paths || exit 2; rt_uninstall_run; exit $?; fi
 rt_resolve
 trap 'abort_install $?' ERR
 resolve_personality || abort_install $?
@@ -1803,6 +1854,7 @@ if has_harness antigravity || has_harness agy; then install_one antigravity || a
 # Summary lines are not part of the tree. Do not undo a finished install if one fails.
 rollback_armed=0
 if [[ -n "$pi_settings_backup" ]]; then rm -f -- "$pi_settings_backup"; fi
+if ((${#rt_transient[@]})); then rm -f -- "${rt_transient[@]}"; fi
 [[ -z "$rt_json_file" ]] || rm -f -- "$rt_json_file"
 if ((rt_enabled)); then
   if ((dry)); then report 'RUNTIME doctor skipped (dry run)'; else rt_run_doctor; fi

@@ -2158,6 +2158,151 @@ rt_inst --scope global --uninstall-runtime
 # Flags win over the environment.
 QUINTET_FELIX=codex rt_inst --harness claude --scope project --target "$rt_proj" --felix claude
 [[ "$rt_rc" -eq 0 && ! -e "$rt_proj/.quintet" ]]
+# ---- Review round 2: HOME independence, path validation, TUI conflicts, backups, modes --------------
+rt_stat() { python3 -I -B -c 'import os,sys
+for p in sys.argv[1:]:
+    s = os.stat(p); print(p, oct(s.st_mode & 0o777), s.st_ino, s.st_mtime_ns)' "$@"; }
+
+# S3R2-CASE native-no-home
+# A native-only install never reads HOME or the XDG directories: with HOME unset, empty, or relative the
+# project tree is byte-identical to the install made under a normal HOME, for every harness.
+for h in claude codex antigravity; do
+  rt_fresh
+  rt_inst --harness "$h" --scope project --target "$rt_proj"
+  [[ "$rt_rc" -eq 0 ]]
+  snapshot_tree "$rt_proj" "$tmp/nh-ref-$h"
+  for rt_nh in "-u HOME" "HOME=" "HOME=relative/home"; do
+    rt_fresh
+    # shellcheck disable=SC2086
+    env -u XDG_DATA_HOME -u XDG_CONFIG_HOME $rt_nh PI_CODING_AGENT_DIR="$tmp/nh-pi" "$root/install.sh" --no-tui --no-web \
+      --harness "$h" --scope project --target "$rt_proj" > "$tmp/rt-out" 2> "$tmp/rt-err" && rt_rc=0 || rt_rc=$?
+    if [[ "$rt_rc" -ne 0 ]]; then printf 'native-only %s install failed without a usable HOME (%s): %s\n' "$h" "$rt_nh" "$rt_rc" >&2; cat "$tmp/rt-err" >&2; exit 1; fi
+    snapshot_tree "$rt_proj" "$tmp/nh-now"
+    diff -u "$tmp/nh-ref-$h" "$tmp/nh-now"
+    [[ -z "$(find "$HOME" -type f | head -n1)" && ! -e "$rt_proj/.quintet" ]]
+  done
+done
+# Explicit all-native choices need no HOME either, but a real runtime request still does (status 2, nothing written).
+rt_fresh
+env -u HOME -u XDG_DATA_HOME -u XDG_CONFIG_HOME PI_CODING_AGENT_DIR="$tmp/nh-pi" "$root/install.sh" --no-tui --no-web \
+  --harness claude --scope project --target "$rt_proj" --coordinator claude --felix claude > "$tmp/rt-out" 2> "$tmp/rt-err" && rt_rc=0 || rt_rc=$?
+[[ "$rt_rc" -eq 0 ]]
+for rt_nh in "-u HOME" "HOME=relative/home"; do
+  rt_fresh
+  # shellcheck disable=SC2086
+  env -u XDG_DATA_HOME -u XDG_CONFIG_HOME $rt_nh PI_CODING_AGENT_DIR="$tmp/nh-pi" "$root/install.sh" --no-tui --no-web \
+    --harness claude --scope project --target "$rt_proj" --with-runtime > "$tmp/rt-out" 2> "$tmp/rt-err" && rt_rc=0 || rt_rc=$?
+  [[ "$rt_rc" -eq 2 ]]
+  grep -Fq 'Cannot locate the user' "$tmp/rt-err"
+  [[ ! -e "$rt_proj/.quintet" && ! -e "$rt_proj/CLAUDE.md" ]]
+done
+
+# S3R2-CASE control-chars
+# Control characters in HOME or XDG paths never reach the report, the instruction text, or the filesystem.
+rt_nl=$'\n'
+rt_cc() {  # ENV... -- installer args; expects status 2 and a control-character message
+  local envs=()
+  while [[ "$1" != -- ]]; do envs+=("$1"); shift; done
+  shift
+  env "${envs[@]}" PI_CODING_AGENT_DIR="$tmp/nh-pi" "$root/install.sh" --no-tui --no-web "$@" > "$tmp/rt-out" 2> "$tmp/rt-err" && rt_rc=0 || rt_rc=$?
+  if [[ "$rt_rc" -ne 2 ]]; then printf 'expected status 2 for control characters (%s | %s), got %s\n' "${envs[*]}" "$*" "$rt_rc" >&2; cat "$tmp/rt-err" >&2; exit 1; fi
+  grep -Fq 'control characters' "$tmp/rt-err"
+  if grep -rqF INJECTED "$tmp/rt-out" "$rt_proj" 2>/dev/null; then echo "control character reached output or project" >&2; exit 1; fi
+  [[ -z "$(find "$rt_proj" -type f | head -n1)" && -z "$(find "$tmp" -maxdepth 1 \( -name 'bad-data*' -o -name 'bad-home*' -o -name 'bad-cfg*' \) | head -n1)" ]]
+}
+rt_fresh; rt_cc "XDG_DATA_HOME=$tmp/bad-data${rt_nl}INJECTED" -- --harness claude --scope project --target "$rt_proj" --felix codex
+rt_fresh; rt_cc "XDG_DATA_HOME=$tmp/bad-data"$'\t'"tab" -- --harness claude --scope project --target "$rt_proj" --felix codex --routing-preview
+rt_fresh; rt_cc "XDG_DATA_HOME=$tmp/bad-data${rt_nl}INJECTED" -- --scope project --target "$rt_proj" --uninstall-runtime
+rt_fresh; rt_cc -u XDG_DATA_HOME "HOME=$tmp/bad-home${rt_nl}INJECTED" -- --harness claude --scope project --target "$rt_proj" --felix codex
+rt_fresh; rt_cc "XDG_CONFIG_HOME=$tmp/bad-cfg${rt_nl}INJECTED" -- --harness claude --scope global --felix codex
+rt_fresh; rt_cc "XDG_CONFIG_HOME=$tmp/bad-cfg${rt_nl}INJECTED" -- --scope global --uninstall-runtime
+
+# S3R2-CASE tui-conflicts
+# The interactive installer cannot honor runtime-only operations; refuse the combination up front.
+rt_fresh
+for rt_flag in --uninstall-runtime --routing-preview; do
+  rt_inst --tui --scope project --target "$rt_proj" "$rt_flag"
+  [[ "$rt_rc" -eq 2 ]]
+  grep -Fq 'cannot be combined with --tui' "$tmp/rt-err"
+  grep -Fq -- "$rt_flag" "$tmp/rt-err"
+done
+[[ -z "$(find "$rt_proj" "$HOME" -type f | head -n1)" ]]
+
+# S3R2-CASE backups
+# An "ours" runtime.json replaced on reinstall needs no backup; a user-edited one keeps the recorded original.
+rt_quintet_backups() { find "$@" -name '*quintet-backup-*' | sort; }
+rt_fresh
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -eq 0 ]]
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex --vera codex
+[[ "$rt_rc" -eq 0 ]]
+grep -Fq '"vera"' "$rt_proj/.quintet/runtime.json"
+if [[ -n "$(rt_quintet_backups "$rt_proj" "$XDG_DATA_HOME")" ]]; then rt_quintet_backups "$rt_proj" "$XDG_DATA_HOME" >&2; echo "unrecorded backup left behind" >&2; exit 1; fi
+rt_inst --scope project --target "$rt_proj" --uninstall-runtime
+[[ "$rt_rc" -eq 0 && ! -e "$rt_proj/.quintet" && ! -e "$XDG_DATA_HOME/quintet" ]]
+# With a pre-existing user config: one backup, the original; reinstall adds none; uninstall restores it and removes it.
+rt_fresh
+mkdir -p "$rt_proj/.quintet"
+printf '{"version": 1, "main": {"harness": "claude"}, "agents": {"nora": {"harness": "codex"}}}\n' > "$rt_proj/.quintet/runtime.json"
+cp "$rt_proj/.quintet/runtime.json" "$tmp/rt-orig-config"
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -eq 0 ]]
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex --vera codex
+[[ "$rt_rc" -eq 0 ]]
+[[ "$(rt_quintet_backups "$rt_proj" | wc -l)" -eq 1 && -z "$(rt_quintet_backups "$XDG_DATA_HOME")" ]]
+cmp "$(rt_quintet_backups "$rt_proj")" "$tmp/rt-orig-config"
+rt_inst --scope project --target "$rt_proj" --uninstall-runtime
+[[ "$rt_rc" -eq 0 ]]
+cmp "$rt_proj/.quintet/runtime.json" "$tmp/rt-orig-config"
+[[ -z "$(rt_quintet_backups "$rt_proj")" && ! -e "$XDG_DATA_HOME/quintet" ]]
+# The user edits the installed config, then reinstalls with new routing: the edit is saved in a reported backup and the
+# original stays recorded, so uninstall restores the original and nothing recorded is orphaned.
+rt_fresh
+mkdir -p "$rt_proj/.quintet"
+cp "$tmp/rt-orig-config" "$rt_proj/.quintet/runtime.json"
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -eq 0 ]]
+rt_first_backup="$(rt_quintet_backups "$rt_proj")"
+[[ -f "$rt_first_backup" ]]
+printf 'edited by user\n' >> "$rt_proj/.quintet/runtime.json"
+cp "$rt_proj/.quintet/runtime.json" "$tmp/rt-user-edit"
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex --vera codex
+[[ "$rt_rc" -eq 0 ]]
+grep -Fq 'BACKUP existing runtime.json' "$tmp/rt-out"
+[[ -f "$rt_first_backup" ]]
+rt_edit_backup="$(rt_quintet_backups "$rt_proj" | grep -vxF "$rt_first_backup")"
+cmp "$rt_edit_backup" "$tmp/rt-user-edit"
+rt_inst --scope project --target "$rt_proj" --uninstall-runtime
+[[ "$rt_rc" -eq 0 ]]
+cmp "$rt_proj/.quintet/runtime.json" "$tmp/rt-orig-config"
+[[ ! -e "$rt_first_backup" ]]
+cmp "$rt_edit_backup" "$tmp/rt-user-edit"
+[[ ! -e "$XDG_DATA_HOME/quintet" ]]
+
+# S3R2-CASE modes
+# Identical content and an acceptable mode: not rewritten, not chmod'ed (a stricter user mode stays).
+rt_fresh
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -eq 0 ]]
+rt_files=("$XDG_DATA_HOME/quintet/runtime/quintet_rt/cli.py" "$XDG_DATA_HOME/quintet/runtime/quintet-rt" \
+  "$XDG_DATA_HOME/quintet/agents/felix.md" "$rt_proj/.quintet/runtime.json" "$XDG_DATA_HOME/quintet/.quintet-runtime-manifest")
+chmod 600 "${rt_files[0]}" "${rt_files[2]}" "${rt_files[3]}" "${rt_files[4]}"
+chmod 700 "${rt_files[1]}"
+rt_stat "${rt_files[@]}" > "$tmp/rt-stat-before"
+sleep 1
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -eq 0 ]]
+rt_stat "${rt_files[@]}" > "$tmp/rt-stat-after"
+diff -u "$tmp/rt-stat-before" "$tmp/rt-stat-after"
+# A file that lost a bit the runtime needs is repaired.
+chmod 644 "${rt_files[1]}"
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -eq 0 && -x "${rt_files[1]}" ]]
+chmod 000 "${rt_files[0]}"
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -eq 0 && -r "${rt_files[0]}" ]]
+# S3R2-END
+
 export PATH="$rt_base_path"
 unset QUINTET_RT_TESTING QUINTET_RT_FAKE_ADAPTER
 
