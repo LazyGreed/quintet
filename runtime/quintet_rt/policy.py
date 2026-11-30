@@ -29,11 +29,15 @@ GIT_POLICY = ("Every role can read the repository (git log/diff/status work, eve
               "HOME). Felix needs a LINKED worktree (cwd/.git is a file); the main checkout is refused. Felix may write "
               "the stream worktree, the shared objects/ and its own worktrees/<id>/ dir. refs/ and logs/ are a "
               "PRIVATE per-session copy: git commit works, but only the ref of the branch that was checked out at "
-              "dispatch (refs/heads/<branch>) is written back to the real repository when the session ends. Any change "
-              "to another ref or reflog is discarded and reported as a policy_violation error (session status failed). "
-              "hooks/, config, info/, packed-refs, config.worktree and the worktree's .git pointer, commondir and "
-              "gitdir files are read-only. Global git config is not visible (HOME is a scratch dir), so commits need "
-              "identity via env or -c. Network: " + NETWORK_POLICY)
+              "dispatch (refs/heads/<branch>) is written back to the real repository when the session ends, and any "
+              "existing commit is accepted for it (history of that branch can be rewritten). A change to any other ref "
+              "is discarded and reported as a policy_violation error (session status failed), and so is a re-aimed or "
+              "non-regular HEAD (restored). The logs/ copy (reflogs) is not audited: it is discarded and never written "
+              "back, so reflog edits have no effect and are not reported; the real reflog only gets the supervisor's "
+              "own entry for the branch write-back. objects/ stays shared read-write: corrupting or planting objects "
+              "is not detected. hooks/, config, info/, packed-refs, config.worktree and the worktree's .git pointer, "
+              "commondir and gitdir files are read-only. Global git config is not visible (HOME is a scratch dir), so "
+              "commits need identity via env or -c. Network: " + NETWORK_POLICY)
 
 
 class Blocked(Exception):
@@ -138,16 +142,47 @@ def require_linked_worktree(cwd):
     dirs = git_dirs(cwd)
     if not dirs or dirs[0] == dirs[1]:
         raise Blocked("write roles need a linked git worktree: %s is not one" % cwd)
+    kind = read_head(dirs[0])[0]
+    if kind != "f":
+        raise Blocked("write roles need a regular HEAD file in the worktree git dir %s (found %s); a link or "
+                      "directory there is how a previous worker could aim the supervisor's writes elsewhere"
+                      % (dirs[0], {"l": "a symlink", "x": "a non-regular file", "-": "nothing"}[kind]))
     return dirs[0], dirs[1], head_branch(dirs[0])
 
 
-def head_branch(gitdir):
-    """Branch name HEAD points at (refs/heads/<name>), or None when detached/unreadable."""
+def read_head(gitdir):
+    """The gitdir's HEAD as ("f", bytes), or (kind, None) when it is missing ("-"), a symlink ("l") or anything that
+    is not a regular file ("x"). Never follows a link: everything inside a worker-writable gitdir is attacker-chosen
+    (a link there would turn a supervisor read or write into a read or write of an arbitrary host file)."""
+    path = os.path.join(gitdir, "HEAD")
     try:
-        with open(os.path.join(gitdir, "HEAD"), encoding="utf-8", errors="replace") as f:
-            head = f.read().strip()
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return "-", None
     except OSError:
-        return None
+        return "x", None
+    if stat.S_ISLNK(st.st_mode):
+        return "l", None
+    if not stat.S_ISREG(st.st_mode):
+        return "x", None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return "x", None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "x", None
+        return "f", os.read(fd, _REF_MAX)
+    except OSError:
+        return "x", None
+    finally:
+        os.close(fd)
+
+
+def head_branch(gitdir):
+    """Branch name HEAD points at (refs/heads/<name>), or None when detached/unreadable/not a regular file."""
+    kind, data = read_head(gitdir)
+    head = data.decode("utf-8", "replace").strip() if kind == "f" else ""
     return head[len("ref: refs/heads/"):] if head.startswith("ref: refs/heads/") else None
 
 
@@ -165,7 +200,19 @@ def git_binds(access, cwd, gitdir, common, private=None):
     `git update-ref`, compare-and-swap); any other change is discarded and reported as a policy_violation. Without
     `private` the refs and logs stay read-only (commits fail, nothing can move). hooks/, config, info/, packed-refs,
     config.worktree and the pointer files that could re-aim git at attacker-chosen config/hooks are forced
-    read-only afterwards (later mounts win)."""
+    read-only afterwards (later mounts win).
+
+    Known limits, deliberately not enforced (documented in GIT_POLICY):
+    * Own-branch write-back accepts ANY existing commit. The supervisor only checks that the new value is a commit
+      that exists in the object store and updates refs/heads/<own> compare-and-swap from the value seen at
+      dispatch. It does not require a fast-forward, so a worker can rewrite the history of its own branch (reset,
+      amend, rebase) and drop commits from it; the old tip stays recoverable from the reflog and the object store.
+    * The shared objects/ stays read-write (git commit has to write there, and objects are content-addressed
+      and shared by every worktree). A worker can therefore plant, delete or corrupt objects, add
+      objects/info/alternates, or fill the disk, and nothing here detects it. Only the refs are audited.
+
+    Everything inside the gitdir bound rw is worker-controlled, links and special files included; supervisor-side
+    code must go through read_head / PrivateGit (no-follow) and never open a path there with a plain open()."""
     write, linked = access == "write", gitdir != common
     if write and not linked:
         raise Blocked("write roles need a linked git worktree; %s is not one" % cwd)
@@ -201,6 +248,23 @@ _HEX_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _REF_MAX = 4096
 
 
+def _read_ref(path):
+    """("f", bytes) for a regular ref file, read without following a link (a worker could swap the file for a link
+    between the lstat and the read); ("x", None) otherwise."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return ("x", None)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ("x", None)
+        return ("f", os.read(fd, _REF_MAX))
+    except OSError:
+        return ("x", None)
+    finally:
+        os.close(fd)
+
+
 def _snapshot_refs(root):
     """{relative path: ("f", bytes) | ("l", target) | ("x", None)} for every non-lock entry under a refs tree."""
     out = {}
@@ -217,8 +281,7 @@ def _snapshot_refs(root):
                 if st.st_size > _REF_MAX:
                     out[rel] = ("x", None)
                 else:
-                    with open(full, "rb") as f:
-                        out[rel] = ("f", f.read(_REF_MAX))
+                    out[rel] = _read_ref(full)
             elif not stat.S_ISDIR(st.st_mode):
                 out[rel] = ("x", None)
     return out
@@ -243,14 +306,48 @@ class PrivateGit:
                 self.binds[n] = dst
         self.before = _snapshot_refs(self.binds["refs"]) if "refs" in self.binds else {}
         self.head_before = self._head()
+        if self.head_before[0] != "f":
+            raise Blocked("HEAD of %s is not a regular file" % self.gitdir)
         self.old = self._host_ref(self.branch) if self.branch else None
 
     def _head(self):
+        return read_head(self.gitdir)
+
+    def _remove(self, path):
+        """Remove whatever the worker left at path WITHOUT following it: a link is unlinked itself, a directory
+        is removed as a tree (rmtree never follows links inside it)."""
         try:
-            with open(os.path.join(self.gitdir, "HEAD"), "rb") as f:
-                return f.read(_REF_MAX)
-        except OSError:
-            return None
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(st.st_mode):
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+
+    def _restore_head(self, data):
+        """Put the dispatch-time HEAD back. Never writes through HEAD: the content goes to a fresh HEAD.qrt.tmp
+        (O_EXCL|O_NOFOLLOW, after removing whatever the worker left under that name) and is renamed over HEAD, which
+        replaces a planted link, directory or file itself rather than its target."""
+        head, tmp = os.path.join(self.gitdir, "HEAD"), os.path.join(self.gitdir, "HEAD.qrt.tmp")
+        self._remove(tmp)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            try:
+                st = os.lstat(head)
+                if stat.S_ISDIR(st.st_mode):
+                    shutil.rmtree(head)  # rename cannot replace a directory with a file
+            except FileNotFoundError:
+                pass
+            os.replace(tmp, head)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def _git(self, *args):
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -273,15 +370,22 @@ class PrivateGit:
                 continue
             what = "deleted" if rel not in now else "created" if rel not in self.before else "modified"
             violations.append("ref refs/%s was %s (only the worktree's own branch may change; change discarded)" % (rel, what))
-        if self._head() != self.head_before:
-            before = self.head_before or b""
-            if before.startswith(b"ref:") or (self._head() or b"").startswith(b"ref:"):
+        kind, data = self._head()
+        if (kind, data) != self.head_before:
+            before = self.head_before[1]
+            if kind != "f":
+                msg = "HEAD was replaced by %s (restored)" % {"l": "a symlink", "x": "a non-regular file",
+                                                              "-": "nothing (deleted)"}[kind]
+            elif before.startswith(b"ref:") or data.startswith(b"ref:"):
+                msg = "HEAD was re-aimed away from its dispatch-time target (restored)"
+            else:
+                msg = None  # detached HEAD moved by commits: the normal case, nothing to restore
+            if msg:
+                violations.append(msg)
                 try:
-                    with open(os.path.join(self.gitdir, "HEAD"), "wb") as f:
-                        f.write(before)
+                    self._restore_head(before)
                 except OSError as e:
                     notes.append("could not restore HEAD: %s" % e)
-                violations.append("HEAD was re-aimed away from its dispatch-time target (restored)")
         if own and self.before.get(own) != now.get(own):
             cur = now.get(own)
             new = cur[1].decode("ascii", "replace").strip() if cur and cur[0] == "f" else None

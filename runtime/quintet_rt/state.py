@@ -56,6 +56,17 @@ def new_id():
     return "%s-%s" % (time.strftime("%Y%m%dT%H%M%S", time.gmtime()), secrets.token_hex(3))
 
 
+@contextlib.contextmanager
+def file_guard(path):
+    """Blocking exclusive flock on path (created if needed): released on exit or when the process dies."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 class Store:
     def __init__(self, root):
         self.root = root
@@ -107,15 +118,9 @@ class Store:
         finally:
             os.close(fd)
 
-    @contextlib.contextmanager
     def guard(self, name):
-        """Blocking store-wide flock, to make check-then-create sequences (overlap checks) atomic across dispatchers."""
-        fd = os.open(os.path.join(self.root, "leases", name + ".guard"), os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            os.close(fd)
+        """Blocking store-wide flock, to make check-then-create sequences atomic across dispatchers of this store."""
+        return file_guard(os.path.join(self.root, "leases", name + ".guard"))
 
     def update(self, sid, **kw):
         with self.locked(sid):

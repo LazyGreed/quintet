@@ -4,6 +4,7 @@ No daemon: `dispatch` starts one detached supervisor per session; it exits when 
 """
 import calendar
 import contextlib
+import json
 import os
 import shutil
 import signal
@@ -53,24 +54,97 @@ def validate_spec(adapter, spec, sid):
     return list(argv), env
 
 
+ACTIVE_GRACE = 30  # seconds a session without a supervisor (or a claim without a session record) still counts as active
+
+
+def _claims_dir(common):
+    return os.path.join(common, "quintet-rt")
+
+
+def claim_owned(common, sid, store_root, owned):
+    """Record that session sid (in the store at store_root) owns the path patterns on this repository. The claim lives
+    in the repository's git common dir (keyed by it, so every state dir / --project of one repository sees the same
+    claims; the sandbox mounts the common dir read-only, so a worker cannot edit them). Call under claim_guard."""
+    d = os.path.join(_claims_dir(common), "claims")
+    p = os.path.join(d, sid + ".json")
+    tmp = p + ".tmp.%d" % os.getpid()
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        with open(tmp, "w") as f:
+            json.dump({"sid": sid, "store": store_root, "owned": list(owned), "t": time.time()}, f)
+        os.replace(tmp, p)
+    except OSError as e:
+        raise Blocked("cannot record the ownership claim in %s: %s" % (d, e))
+    return p
+
+
+def release_claim(common, sid):
+    try:
+        os.unlink(os.path.join(_claims_dir(common), "claims", sid + ".json"))
+    except OSError:
+        pass
+
+
+def claim_guard(common):
+    """Repository-wide guard for the overlap check + claim + session creation. Keyed by the git common dir (a
+    realpath), so dispatchers using different state dirs for one repository serialize."""
+    try:
+        os.makedirs(_claims_dir(common), mode=0o700, exist_ok=True)
+    except OSError as e:
+        raise Blocked("cannot record ownership claims in %s: %s" % (_claims_dir(common), e))
+    return state.file_guard(os.path.join(_claims_dir(common), "dispatch.guard"))
+
+
+def _read_json(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
 def _owned_conflict(store, sid, owned, common):
-    """Blocked when an --owned pattern overlaps one of another ACTIVE write session on the same repository."""
-    for other in store.ids():
-        if other == sid:
+    """Blocked when an --owned pattern overlaps one of another ACTIVE write session on the same repository, in any
+    state dir. Fails closed: a claim whose session record is missing, unreadable or still without a supervisor counts
+    as active for ACTIVE_GRACE seconds. Claims of finished, dead or expired sessions are pruned. Call under claim_guard."""
+    cdir = os.path.join(_claims_dir(common), "claims")
+    try:
+        names = sorted(os.listdir(cdir))
+    except OSError:
+        return
+    now = time.time()
+    for n in names:
+        path = os.path.join(cdir, n)
+        if not n.endswith(".json") or n == sid + ".json":
             continue
-        try:
-            m = store.read(other)
-        except ValueError:
+        c = _read_json(path)
+        if c is None:  # unreadable claim: it cannot be attributed, so hold for its age and then drop it
+            try:
+                young = now - os.lstat(path).st_mtime < ACTIVE_GRACE
+            except OSError:
+                continue
+            if young:
+                raise Blocked("an unreadable ownership claim %s is younger than %ds; retry shortly" % (path, ACTIVE_GRACE))
+            release_claim(common, n[:-5])
             continue
-        if m["status"] in events.TERMINAL or m.get("access") != "write":
-            continue
-        if not (store.alive(m) or (not m.get("supervisor") and time.time() - _age(m["created_at"]) < 30)):
-            continue
-        oc = (m.get("git") or {}).get("common")
-        if oc and common and oc != common:
+        other, root = str(c.get("sid")), str(c.get("store"))
+        m = _read_json(os.path.join(root, "sessions", other, "session.json")) if state.ID_RE.match(other) else None
+        if m is None:
+            active = now - float(c.get("t") or 0) < ACTIVE_GRACE
+        elif m.get("status") in events.TERMINAL or m.get("access") != "write":
+            active = False
+        else:
+            try:
+                fresh = not m.get("supervisor") and now - _age(m["created_at"]) < ACTIVE_GRACE
+            except (KeyError, ValueError, TypeError):
+                fresh = True  # an unparseable creation time cannot prove the session is old
+            active = store.alive(m) or fresh
+        if not active:
+            release_claim(common, n[:-5])
             continue
         for a in owned:
-            for b in m.get("owned_paths") or ():
+            for b in c.get("owned") or ():
                 if policy.owned_overlap(a, b):
                     raise Blocked("--owned %r overlaps %r owned by active session %s; owned paths of concurrent "
                                   "write sessions must be disjoint" % (a, b, other))
@@ -80,6 +154,11 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
                   resume_of=None, resume_id=None):
     """Gate (fail closed), take leases, record the session and spawn its detached supervisor."""
     access = config.ACCESS[role]
+    owned = list(owned or ())
+    if access == "write" and (not owned or not all(policy._comps(o) for o in owned)):
+        raise Blocked("write roles need --owned with only non-empty path patterns (use `**` to claim the whole "
+                      "worktree): a session that declares no ownership cannot be checked for overlap with other "
+                      "active write sessions")
     adapter = adapters.get(binding["harness"])
     if resume_id and not adapter.capabilities().get("resume"):
         raise Blocked("harness %s adapter cannot resume sessions" % binding["harness"])
@@ -111,18 +190,24 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
     try:
         # The overlap check and the session record are one critical section: two concurrent dispatches cannot both
         # pass the check before either is visible to the other.
-        with (store.guard("dispatch") if access == "write" else contextlib.nullcontext()):
+        with (claim_guard(git["common"]) if access == "write" else contextlib.nullcontext()):
             if access == "write":
                 fds.append(store.lease("cwd-" + state.digest(os.path.realpath(cwd)), sid))
                 if stream:
                     fds.append(store.lease("stream-%s-%s" % (role, state.digest(stream)), sid))
                 _owned_conflict(store, sid, owned, git["common"])
-            meta = {"id": sid, "role": role, "access": access, "stream": stream, "harness": binding["harness"],
-                    "model": binding["model"], "effort": binding["effort"], "account": acct, "cwd": cwd,
-                    "owned_paths": list(owned), "timeout": timeout, "resume_of": resume_of, "resume_id": resume_id,
-                    "native_session_id": resume_id, "supervisor": None, "child_pid": None, "status": "starting",
-                    "git": git, "created_at": events.now(), "started_at": None, "finished_at": None}
-            store.create(sid, meta, prompt)
+                claim_owned(git["common"], sid, store.root, owned)
+            try:
+                meta = {"id": sid, "role": role, "access": access, "stream": stream, "harness": binding["harness"],
+                        "model": binding["model"], "effort": binding["effort"], "account": acct, "cwd": cwd,
+                        "owned_paths": list(owned), "timeout": timeout, "resume_of": resume_of, "resume_id": resume_id,
+                        "native_session_id": resume_id, "supervisor": None, "child_pid": None, "status": "starting",
+                        "git": git, "created_at": events.now(), "started_at": None, "finished_at": None}
+                store.create(sid, meta, prompt)
+            except BaseException:
+                if git:
+                    release_claim(git["common"], sid)
+                raise
         log = open(store.path(sid, "supervisor.log"), "ab")
         try:
             proc = subprocess.Popen([sys.executable, "-I", "-B", "-c", BOOT, RT_DIR, store.root, sid],

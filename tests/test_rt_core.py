@@ -151,8 +151,10 @@ class Base(unittest.TestCase):
         return p
 
     def dispatch(self, role, text, cwd=None, *extra):
-        code, data = self.rt("dispatch", role, "--cwd", cwd or (self.wt() if role == "felix" else self.cwd()),
-                             "--brief", self.brief(text), *extra)
+        cwd = cwd or (self.wt() if role == "felix" else self.cwd())
+        if role == "felix" and "--owned" not in extra:  # write roles must declare ownership; one disjoint area per cwd
+            extra += ("--owned", "area-%s/**" % os.path.basename(cwd))
+        code, data = self.rt("dispatch", role, "--cwd", cwd, "--brief", self.brief(text), *extra)
         self.assertEqual(code, 0, data)
         return data["session"]
 
@@ -468,10 +470,10 @@ class SessionTests(Base):
     def test_duplicate_write_lease_rejected(self):
         wt, wt2 = self.wt("w1"), self.wt("w2")
         a = self.dispatch("felix", "@fake sleep 60", wt, "--stream", "sx")
-        code, data = self.rt("dispatch", "felix", "--cwd", wt, "--brief", self.brief("@fake text x"))
+        code, data = self.rt("dispatch", "felix", "--cwd", wt, "--owned", "x/**", "--brief", self.brief("@fake text x"))
         self.assertEqual(code, 3, data)
         self.assertIn(a, data["reason"])
-        code, data = self.rt("dispatch", "felix", "--cwd", wt2, "--stream", "sx", "--brief", self.brief("@fake text x"))
+        code, data = self.rt("dispatch", "felix", "--cwd", wt2, "--stream", "sx", "--owned", "x/**", "--brief", self.brief("@fake text x"))
         self.assertEqual(code, 3, data)
         self.assertEqual(len(self.rt("status")[1]["sessions"]), 1)  # rejected dispatches leave no session
         b = self.dispatch("felix", "@fake text ok", wt2, "--stream", "other")  # independent slot is fine
@@ -600,7 +602,7 @@ class PolicyTests(Base):
         with mock.patch.dict(os.environ, {"HOME": fake_home}):
             for cwd in (fake_home, outer):
                 for role in ("vera", "felix"):
-                    code, data = self.rt("dispatch", role, "--cwd", cwd, "--brief", self.brief("x"), "--stream", "z")
+                    code, data = self.rt("dispatch", role, "--cwd", cwd, "--owned", "x/**", "--brief", self.brief("x"), "--stream", "z")
                     self.assertEqual(code, 3, (role, cwd, data))
                     self.assertIn("credentials", data["reason"], (role, cwd, data))
             self.assertEqual(self.rt("status")[1]["sessions"], [])
@@ -830,12 +832,12 @@ class PolicyTests(Base):
         self.git(repo, "commit", "-q", "--allow-empty", "-m", "init")
         for cwd in (repo, os.path.join(self.tmp, "nongit")):
             os.makedirs(cwd, exist_ok=True)
-            code, data = self.rt("dispatch", "felix", "--cwd", cwd, "--brief", self.brief("@fake text x"), "--stream", "plain")
+            code, data = self.rt("dispatch", "felix", "--cwd", cwd, "--owned", "x/**", "--brief", self.brief("@fake text x"), "--stream", "plain")
             self.assertEqual((code, data["status"]), (3, "blocked"), data)
             self.assertIn("linked git worktree", data["reason"])
         sub = os.path.join(self.wt("lw"), "subdir")  # a subdirectory of a linked worktree has no .git file either
         os.makedirs(sub)
-        self.assertEqual(self.rt("dispatch", "felix", "--cwd", sub, "--brief", self.brief("x"))[0], 3)
+        self.assertEqual(self.rt("dispatch", "felix", "--cwd", sub, "--owned", "x/**", "--brief", self.brief("x"))[0], 3)
         with self.assertRaises(policy.Blocked):  # and the sandbox builder itself refuses
             policy.sandbox_argv("write", repo, "bwrap", git=policy.git_dirs(repo))
         self.assertEqual(self.rt("status")[1]["sessions"], [])
@@ -1016,7 +1018,7 @@ class PolicyTests(Base):
         acct = os.path.join(wt, "acct")
         os.makedirs(acct)
         self.write_config("claude", {"felix": {"harness": "codex", "account": acct}})
-        code, data = self.rt("dispatch", "felix", "--cwd", wt, "--brief", self.brief("x"))
+        code, data = self.rt("dispatch", "felix", "--cwd", wt, "--owned", "x/**", "--brief", self.brief("x"))
         self.assertEqual(code, 3, data)
 
     def test_state_dir_inside_cwd_refused(self):
@@ -1034,7 +1036,7 @@ class BlockedTests(Base):
         with mock.patch.object(policy, "find_bwrap", return_value=None):
             for role in config.ROLES:
                 code, data = self.rt("dispatch", role, "--cwd", self.wt() if role == "felix" else self.cwd(),
-                                     "--brief", self.brief("@fake text x"))
+                                     "--owned", "x/**", "--brief", self.brief("@fake text x"))
                 self.assertEqual(code, 3, data)
                 self.assertEqual(data["status"], "blocked")
                 self.assertIn("bwrap", data["reason"])
@@ -1058,7 +1060,7 @@ class BlockedTests(Base):
             r = policy.check()
             self.assertFalse(r["ok"])
             self.assertIn("unusable", r["reason"])
-            code, data = self.rt("dispatch", "felix", "--cwd", self.wt(), "--brief", self.brief("x"))
+            code, data = self.rt("dispatch", "felix", "--cwd", self.wt(), "--owned", "x/**", "--brief", self.brief("x"))
         self.assertEqual(code, 3, data)
         self.assertIn("unusable", data["reason"])
 
@@ -1895,6 +1897,212 @@ class HardeningTests(Base):
         self.assertIn("not enforced", row["network_restriction"])
         plan = self.rt("plan", "felix", "--cwd", self.wt())[1]
         self.assertIn("LINKED", plan["git_policy"])
+
+
+class GitSymlinkAndOverlapTests(Base):
+    """Round-3 (F1, F3, F4). The worker controls everything inside its worktree gitdir, so the unsandboxed supervisor
+    must never write or read through a link planted there; and write sessions must always be overlap-checkable."""
+
+    def setUp(self):
+        super().setUp()
+        self.default_config()
+
+    def host_ref(self, repo, ref):
+        r = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "-q", ref], stdout=subprocess.PIPE)
+        return r.stdout.decode().strip() if r.returncode == 0 else None
+
+    def slurp(self, *parts):
+        with open(os.path.join(*parts)) as f:
+            return f.read()
+
+    def errors(self, sid):
+        return [e for e in self.evs(sid) if e["type"] == "error"]
+
+    def victim(self, name="victim"):
+        p = os.path.join(self.tmp, name)
+        with open(p, "w") as f:
+            f.write("KEEP")
+        return p
+
+    def violations(self, sid):
+        errs = self.errors(sid)
+        self.assertTrue(errs and all(e["class"] == "policy_violation" for e in errs), errs)
+        return " | ".join(e["message"] for e in errs)
+
+    # ---- F1: HEAD / ref paths in the worker-controlled gitdir are never followed by the supervisor ----
+    @needs_bwrap
+    @needs_git
+    def test_f1_head_replaced_by_symlink_to_existing_file_does_not_overwrite_the_target(self):
+        repo, wt1, _ = self.git_worktrees()
+        gd = policy.git_dirs(wt1)[0]
+        head0, victim = self.slurp(gd, "HEAD"), self.victim()
+        sid = self.run_to_end("felix", "@fake sh rm %s/HEAD\n@fake sh ln -s %s %s/HEAD" % (gd, victim, gd),
+                              wt1, "--stream", "f1a", "--owned", "src/**")
+        self.assertEqual(self.slurp(victim), "KEEP")
+        self.assertEqual(self.meta(sid)["status"], "failed", self.evs(sid))
+        self.assertIn("HEAD", self.violations(sid))
+        self.assertFalse(os.path.islink(os.path.join(gd, "HEAD")))
+        self.assertEqual(self.slurp(gd, "HEAD"), head0)  # the link itself was replaced by the dispatch-time content
+        self.assertEqual(self.slurp(victim), "KEEP")
+
+    @needs_bwrap
+    @needs_git
+    def test_f1_head_replaced_by_dangling_symlink_creates_nothing_at_the_target(self):
+        repo, wt1, _ = self.git_worktrees()
+        gd = policy.git_dirs(wt1)[0]
+        head0, target = self.slurp(gd, "HEAD"), os.path.join(self.tmp, "not-created")
+        sid = self.run_to_end("felix", "@fake sh rm %s/HEAD\n@fake sh ln -s %s %s/HEAD" % (gd, target, gd),
+                              wt1, "--stream", "f1b", "--owned", "src/**")
+        self.assertFalse(os.path.lexists(target), "supervisor wrote through a dangling HEAD link")
+        self.assertEqual(self.meta(sid)["status"], "failed", self.evs(sid))
+        self.assertIn("HEAD", self.violations(sid))
+        self.assertFalse(os.path.islink(os.path.join(gd, "HEAD")))
+        self.assertEqual(self.slurp(gd, "HEAD"), head0)
+
+    @needs_bwrap
+    @needs_git
+    def test_f1_planted_tmp_link_and_head_link_together_write_nothing_outside(self):
+        repo, wt1, _ = self.git_worktrees()
+        gd = policy.git_dirs(wt1)[0]
+        head0, victim, other = self.slurp(gd, "HEAD"), self.victim(), os.path.join(self.tmp, "other-target")
+        script = "\n".join(["@fake sh rm %s/HEAD" % gd, "@fake sh ln -s %s %s/HEAD" % (victim, gd),
+                            "@fake sh ln -s %s %s/HEAD.qrt.tmp" % (other, gd)])
+        sid = self.run_to_end("felix", script, wt1, "--stream", "f1c", "--owned", "src/**")
+        self.assertEqual(self.slurp(victim), "KEEP")
+        self.assertFalse(os.path.lexists(other))
+        self.assertEqual(self.meta(sid)["status"], "failed", self.evs(sid))
+        self.assertEqual(self.slurp(gd, "HEAD"), head0)
+        self.assertFalse(os.path.islink(os.path.join(gd, "HEAD.qrt.tmp")))  # the planted link was removed, not followed
+
+    @needs_bwrap
+    @needs_git
+    def test_f1_head_replaced_by_a_directory_or_deleted_is_restored(self):
+        repo, wt1, wt2 = self.git_worktrees()
+        for n, wt, script in (("d", wt1, "@fake sh rm %s/HEAD\n@fake sh mkdir %s/HEAD"),
+                              ("m", wt2, "@fake sh rm %s/HEAD\n@fake text gone %s")):
+            gd = policy.git_dirs(wt)[0]
+            head0 = self.slurp(gd, "HEAD")
+            sid = self.run_to_end("felix", script % (gd, gd), wt, "--stream", "f1" + n, "--owned", "src/" + n)
+            self.assertEqual(self.meta(sid)["status"], "failed", (n, self.evs(sid)))
+            self.assertIn("HEAD", self.violations(sid))
+            self.assertEqual(self.slurp(gd, "HEAD"), head0)
+            self.assertTrue(os.path.isfile(os.path.join(gd, "HEAD")) and not os.path.islink(os.path.join(gd, "HEAD")))
+
+    @needs_bwrap
+    @needs_git
+    def test_f1_own_branch_ref_replaced_by_symlink_is_a_violation_and_writes_nothing(self):
+        repo, wt1, _ = self.git_worktrees()
+        common = policy.git_dirs(wt1)[1]
+        own, victim = os.path.join(common, "refs", "heads", "wt1"), self.victim()
+        before = self.host_ref(repo, "refs/heads/wt1")
+        sid = self.run_to_end("felix", "@fake sh rm %s\n@fake sh ln -s %s %s" % (own, victim, own),
+                              wt1, "--stream", "f1e", "--owned", "src/**")
+        self.assertEqual(self.slurp(victim), "KEEP")
+        self.assertEqual(self.meta(sid)["status"], "failed", self.evs(sid))
+        self.assertIn("refs/heads/wt1", self.violations(sid))
+        self.assertEqual(self.host_ref(repo, "refs/heads/wt1"), before)
+        self.assertFalse(os.path.islink(own))
+
+    @needs_bwrap
+    @needs_git
+    def test_f1_dispatch_refuses_a_worktree_whose_head_is_a_symlink(self):
+        repo, wt1, _ = self.git_worktrees()
+        gd = policy.git_dirs(wt1)[0]
+        head = os.path.join(gd, "HEAD")
+        with open(head) as f:
+            real = f.read()
+        self.assertTrue(real.startswith("ref: refs/heads/wt1"))
+        os.unlink(head)
+        os.symlink("refs/heads/wt1", head)  # the one link form git itself still accepts for HEAD
+        code, data = self.rt("dispatch", "felix", "--cwd", wt1, "--stream", "f1f", "--owned", "src/**",
+                             "--brief", self.brief("@fake text x"))
+        self.assertEqual((code, data["status"]), (3, "blocked"), data)
+        self.assertIn("HEAD", data["reason"])
+        self.assertEqual(self.rt("status")[1]["sessions"], [])
+
+    # ---- F3: ownership must always be checkable ----
+    @needs_bwrap
+    @needs_git
+    def test_f3_empty_owned_is_refused_for_write_roles_only(self):
+        repo, wt1, _ = self.git_worktrees()
+        for extra in ((), ("--owned", ""), ("--owned", "  "), ("--owned", "./")):
+            code, data = self.rt("dispatch", "felix", "--cwd", wt1, "--stream", "f3a", "--brief", self.brief("@fake text x"),
+                                 *extra)
+            self.assertEqual((code, data["status"]), (3, "blocked"), (extra, data))
+            self.assertIn("--owned", data["reason"])
+            self.assertIn("overlap", data["reason"])
+        self.assertEqual(self.rt("status")[1]["sessions"], [])
+        self.assertEqual(self.rt("dispatch", "vera", "--cwd", self.cwd(), "--brief", self.brief("@fake text x"))[0], 0)
+
+    @needs_bwrap
+    @needs_git
+    def test_f3_overlap_is_enforced_across_state_dirs_of_one_repository(self):
+        repo, wt1, wt2 = self.git_worktrees()
+        a = self.dispatch("felix", "@fake sleep 60", wt1, "--stream", "xa", "--owned", "src/**")
+        other = os.path.join(self.tmp, "state-b")  # another state-dir derivation (other project / QUINTET_STATE_DIR)
+        with mock.patch.dict(os.environ, {"QUINTET_STATE_DIR": other}):
+            code, data = self.rt("dispatch", "felix", "--cwd", wt2, "--stream", "xb", "--owned", "src/x.py",
+                                 "--brief", self.brief("@fake text x"))
+            self.assertEqual((code, data["status"]), (3, "blocked"), data)
+            self.assertIn(a, data["reason"])
+            code, data = self.rt("dispatch", "felix", "--cwd", wt2, "--stream", "xb", "--owned", "docs/**",
+                                 "--brief", self.brief("@fake sleep 60"))
+            self.assertEqual(code, 0, data)  # disjoint owned paths are fine across stores too
+            b = data["session"]
+            self.rt("cancel", b)
+            self.rt("wait", b, "--timeout", 20)
+        self.rt("cancel", a)
+        self.rt("wait", a, "--timeout", 20)
+
+    @needs_bwrap
+    @needs_git
+    def test_f3_a_claim_without_a_session_record_fails_closed_within_grace_then_expires(self):
+        repo, wt1, _ = self.git_worktrees()
+        common = policy.git_dirs(wt1)[1]
+        supervisor.claim_owned(common, "20200101T000000-aaaaaa", self.state, ["src/**"])  # dispatcher died before create
+        code, data = self.rt("dispatch", "felix", "--cwd", wt1, "--stream", "f3c", "--owned", "src/a.py",
+                             "--brief", self.brief("@fake text x"))
+        self.assertEqual((code, data["status"]), (3, "blocked"), data)
+        self.assertIn("20200101T000000-aaaaaa", data["reason"])
+        with mock.patch.object(supervisor.time, "time", return_value=time.time() + 120):  # past the 30 s grace
+            code, data = self.rt("dispatch", "felix", "--cwd", wt1, "--stream", "f3c", "--owned", "src/a.py",
+                                 "--brief", self.brief("@fake text x"))
+        self.assertEqual(code, 0, data)
+
+    @needs_bwrap
+    @needs_git
+    def test_f3_a_starting_session_without_a_supervisor_blocks_overlap_within_grace(self):
+        repo, wt1, wt2 = self.git_worktrees()
+        a = self.dispatch("felix", "@fake sleep 60", wt1, "--stream", "ga", "--owned", "src/**")
+        until(lambda: self.meta(a)["native_session_id"], what="worker running")
+        state.Store(self.state).update(a, supervisor=None, status="starting")  # looks like a supervisor not yet recorded
+        code, data = self.rt("dispatch", "felix", "--cwd", wt2, "--stream", "gb", "--owned", "src/b.py",
+                             "--brief", self.brief("@fake text x"))
+        self.assertEqual((code, data["status"]), (3, "blocked"), data)
+
+    # ---- F4: the git policy text claims only what is enforced ----
+    def test_f4_git_policy_text_matches_the_enforcement(self):
+        t = " ".join(policy.GIT_POLICY.split())
+        self.assertNotIn("or reflog is discarded and reported", t)
+        self.assertIn("not reported", t)
+        self.assertIn("never written back", t)
+        self.assertIn("not audited", t)
+        self.assertIn("objects/", t)
+        self.assertIn("any existing commit", t)
+
+    @needs_bwrap
+    @needs_git
+    def test_f4_reflog_edits_are_discarded_not_reported_and_never_reach_the_real_logs(self):
+        repo, wt1, _ = self.git_worktrees()
+        common = policy.git_dirs(wt1)[1]
+        log = os.path.join(common, "logs", "refs", "heads", "main")
+        before = self.slurp(log)
+        sid = self.run_to_end("felix", "@fake sh rm %s\n@fake sh rm %s/logs/HEAD" % (log, common), wt1,
+                              "--stream", "f4", "--owned", "src/**")
+        self.assertEqual(self.meta(sid)["status"], "completed", self.evs(sid))
+        self.assertEqual(self.errors(sid), [])  # not audited, so not reported
+        self.assertEqual(self.slurp(log), before)
+        self.assertTrue(os.path.exists(os.path.join(common, "logs", "HEAD")))
 
 
 class StaticTests(unittest.TestCase):
