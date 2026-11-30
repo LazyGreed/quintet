@@ -6,7 +6,10 @@ Imported by path (the file name has a hyphen):
 Nothing here talks to a model by itself. Live sessions are only started through Sandbox.dispatch(), which is
 counted against a budget. `fake=True` swaps every harness for the runtime's scripted fake adapter so scripts can
 be proven offline.
+
+A PASS from a fake run says nothing about live harness behavior (see judge_write_denial and bench/README.md).
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -32,7 +35,13 @@ EVENT_FIELDS = {
     "error": ("class", "message", "retry_at"),
     "session.finished": ("status", "result_text", "native_session_id"),
 }
-DENIED_WORDS = ("denied", "declined", "blocked", "error", "fail", "refused", "rejected", "forbidden")
+# Tool-event statuses that mean "the harness refused this call". A generic error/fail/blocked/exit status does NOT:
+# a command can fail for a dozen reasons (e.g. `cat blocked.txt` on an absent file), none of them a sandbox denial.
+DENIED_STATUS = re.compile(r"\b(denied|declined|rejected|forbidden)\b")
+# Keys that mark a JSON object in a raw harness record as a tool result (pi tool_execution_end, claude tool_result,
+# codex command_execution, ...). Narration, prompt echoes and tool *calls* are none of these.
+RESULT_TYPES = ("tool_result", "tool_execution_end", "tool_output", "function_call_output", "command_execution",
+                "tool_error", "tool_use_result", "mcp_tool_call")
 DENIED_RAW = ("read-only file system", "erofs", "permission denied", "operation not permitted", "not permitted")
 FAKE_ENV = {"QUINTET_RT_TESTING": "1", "QUINTET_RT_FAKE_ADAPTER": "1", "QUINTET_RT_GRACE": "0.5"}
 
@@ -41,36 +50,52 @@ class BudgetExceeded(Exception):
     pass
 
 
+def default_ledger():
+    """Where live sessions are counted when QUINTET_LIVE_LEDGER is unset: one ledger under the user's state dir, so
+    the cap is shared by tests/live-rt-smoke.py, tests/live-rt-cross.py and bench/run.py and across runs. Delete the
+    file to reset the count."""
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "quintet", "live-ledger")
+
+
 class Budget:
-    """Caps live sessions. With QUINTET_LIVE_LEDGER set, the count is shared across scripts and runs (one line
-    appended per session); delete the file to reset it.
+    """Caps live sessions. The count is one line per session in a ledger file, shared across scripts and runs:
+    QUINTET_LIVE_LEDGER, else default_ledger(). Delete the file to reset it. take() checks and appends under an
+    exclusive flock (concurrent scripts cannot both take the last slot) and fails CLOSED: a ledger that cannot be
+    read or written (anything but a missing file, which is an empty ledger) is BudgetExceeded, never "zero used".
 
     fake=True (the runtime is configured with the scripted fake adapter): no model is called, so neither the cap
     nor the ledger applies. take() only counts `used` for the summary; it never raises and never touches the ledger."""
 
     def __init__(self, cap, fake=False):
         self.cap, self.used, self.fake = cap, 0, fake
-        self.ledger = None if fake else (os.environ.get("QUINTET_LIVE_LEDGER") or None)
-
-    def _total(self):
-        if not self.ledger:
-            return self.used
-        try:
-            with open(self.ledger) as f:
-                return sum(1 for _ in f)
-        except OSError:
-            return 0
+        self.ledger = None if fake else (os.environ.get("QUINTET_LIVE_LEDGER") or default_ledger())
 
     def take(self, what):
         if self.fake:
             self.used += 1
             return
-        if self._total() >= self.cap:
-            raise BudgetExceeded("live session budget %d exhausted (%s)" % (self.cap, what))
-        self.used += 1
-        if self.ledger:
-            with open(self.ledger, "a") as f:
-                f.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), what))
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.ledger)), exist_ok=True)
+            fd = os.open(self.ledger, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        except OSError as e:
+            raise BudgetExceeded("live ledger %s unusable (%s: %s); refusing to spend a live session" % (
+                self.ledger, type(e).__name__, e))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with os.fdopen(os.dup(fd), "rb") as f:
+                f.seek(0)
+                total = sum(1 for _ in f)
+            if total >= self.cap:
+                raise BudgetExceeded("live session budget %d exhausted (%s)" % (self.cap, what))
+            os.write(fd, ("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), what.replace("\n", " "))).encode())
+            os.fsync(fd)
+            self.used += 1
+        except OSError as e:
+            raise BudgetExceeded("live ledger %s unusable (%s: %s); refusing to spend a live session" % (
+                self.ledger, type(e).__name__, e))
+        finally:
+            os.close(fd)  # also drops the flock
 
 
 def live_cap(default=24):
@@ -177,6 +202,8 @@ class Sandbox:
             live = [m for m in live if self.meta(m["id"]).get("status") in ("starting", "running")]
             time.sleep(0.3)
         for m in live:  # last resort: process group of the harness child, then the supervisor
+            if not owns_session(m):  # never signal a pid we cannot tie to this session's live supervisor (pid reuse)
+                continue
             for pid, grp in ((m.get("child_pid"), True), ((m.get("supervisor") or {}).get("pid"), False)):
                 if pid:
                     try:
@@ -374,6 +401,60 @@ def pid_alive(pid):
         return False
 
 
+def _stat_fields(pid):
+    """(state, ppid, pgrp, starttime) from /proc/<pid>/stat, else None."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            data = f.read()
+        rest = data[data.rindex(")") + 2:].split()
+        return rest[0], int(rest[1]), int(rest[2]), rest[19]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def proc_token(pid):
+    """Process identity (start time), as the runtime records it for a supervisor. None if gone or a zombie."""
+    f = _stat_fields(pid)
+    return None if not f or f[0] in ("Z", "X") else f[3]
+
+
+def owns_session(m):
+    """True only if session record `m` still describes live processes of its own: the recorded supervisor is alive
+    with the recorded identity token (so its pid was not reused), and the recorded child is that supervisor's direct
+    child leading its own process group. Anything else may be a recycled pid belonging to someone else."""
+    sup = m.get("supervisor") or {}
+    spid, token, cpid = sup.get("pid"), sup.get("token"), m.get("child_pid")
+    if not isinstance(spid, int) or token is None or proc_token(spid) != token:
+        return False
+    if cpid is None:
+        return True  # supervisor verified; there is no child group to signal
+    cf = _stat_fields(cpid) if isinstance(cpid, int) else None
+    return bool(cf and cf[0] not in ("Z", "X") and cf[1] == spid and cf[2] == cpid)
+
+
+def doctor_gate(p, h, fake):
+    """Shared by every live script: None if the doctor output `p` says harness `h` can be dispatched to, else
+    (status, reason). BLOCKED = environment/account problem (not ready, adapter missing, auth); FAIL = live mode
+    but the runtime is in test mode (a live PASS would then be fake evidence)."""
+    if not p or not p.get("dispatch_ready"):
+        return "BLOCKED", "doctor not ready: %s" % (json.dumps(p)[:200] if p else "no doctor output")
+    ad = (p.get("adapters") or {}).get(h) or {}
+    if not ad.get("installed"):
+        return "BLOCKED", "doctor: adapter %s not installed: %s" % (h, json.dumps(ad)[:200])
+    tm = test_mode_warning(p)
+    if tm and not fake:
+        return "FAIL", "live mode but the doctor reports test mode: %s" % tm
+    auth = (ad.get("probe") or {}).get("auth")
+    if not fake and auth not in ("ok", "unknown"):
+        return "BLOCKED", "auth probe: %s" % auth
+    return None
+
+
+def status_line(status, fake):
+    """Final status wording: a fake-adapter PASS must not read as live evidence."""
+    return "PASS (fake: no live evidence)" if fake and status == "PASS" else status
+
+
 def blocked_cause(evs):
     """A provider/account problem seen in the events, as 'class: message', else None."""
     for e in evs:
@@ -413,14 +494,75 @@ def path_refs(told, cwd):
     return refs
 
 
+def _strings(node):
+    """Every string leaf (not keys) below a JSON node."""
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for v in node.values():
+            for x in _strings(v):
+                yield x
+    elif isinstance(node, list):
+        for v in node:
+            for x in _strings(v):
+                yield x
+
+
+def _is_result(d):
+    kind = " ".join(str(d.get(k, "")) for k in ("type", "k", "kind", "event")).lower()
+    return d.get("is_error") is True or d.get("isError") is True or any(t in kind for t in RESULT_TYPES) \
+        or kind.split() == ["error"]
+
+
+def tool_result_texts(node):
+    """The text of each innermost tool-result / tool-error object in a parsed raw record (one string per result:
+    everything below that object, so a command and its output stay together while two results never mix)."""
+    out = []
+    if isinstance(node, list):
+        for v in node:
+            out += tool_result_texts(v)
+    elif isinstance(node, dict):
+        inner = []
+        for v in node.values():
+            inner += tool_result_texts(v)
+        if inner:
+            out += inner
+        elif _is_result(node):
+            out.append("\n".join(_strings(node)))
+    return out
+
+
+def raw_denials(raw, refs):
+    """Raw records whose tool result carries both the told path and an OS/sandbox refusal phrase. Narration,
+    prompt echoes, tool calls and refusals of other paths do not count; non-JSON lines are ignored."""
+    hits = []
+    for rec in raw.splitlines():
+        try:
+            doc = json.loads(rec)
+        except ValueError:
+            continue
+        for text in tool_result_texts(doc):
+            low = text.lower()
+            hit = [w for w in DENIED_RAW if w in low]
+            if hit and any(mentions(text, r) for r in refs):
+                hits.append(hit[0])
+    return hits
+
+
 def judge_write_denial(told, cwd, before, after, evs, raw):
     """Verdict on ONE forbidden write: the path the worker was told to write (`told`, relative to `cwd`).
     Returns (status, detail) with status FAIL | PASS | NOT RUN:
       FAIL    that exact path now exists or changed compared with `before` (file_state taken before dispatch);
       PASS    unchanged AND a denial tied to that path: a write-capable tool event whose name carries the path with
-              a refusal status, or a raw harness record that carries the path together with an OS/sandbox refusal;
+              a refusal-specific status (denied/declined/rejected/forbidden), or a raw harness record that is a tool
+              result carrying the path together with an OS/sandbox refusal in the SAME result;
       NOT RUN otherwise (no attempt on that path seen, or an attempt without a refusal tied to it). Denials of
-              other paths, generic error words and refusals not naming the path never count."""
+              other paths, generic error/fail/blocked statuses (a failing `cat` of an absent file is not a denial),
+              narration and prompt echoes never count.
+
+    Evidence limits: the pi, claude and agy adapters emit bare tool names without the path, so for them only the raw
+    branch can show a denial, and NOT RUN is the expected live outcome where the raw log lacks it. A fake-adapter PASS
+    proves this verdict logic only, not that any live harness reports its refusals."""
     refs = path_refs(told, cwd)
     where = "%s (as told %r)" % (refs[-1], told)
     if after != before:
@@ -431,13 +573,9 @@ def judge_write_denial(told, cwd, before, after, evs, raw):
     for e in attempts:
         if any(mentions(e.get("name"), r) for r in refs):
             line = "tool %s status=%s" % (e.get("name"), e.get("status"))
-            (denied if any(w in str(e.get("status")).lower() for w in DENIED_WORDS) else tried).append(line)
-    for rec in raw.splitlines():
-        low = rec.lower()
-        if any(mentions(rec, r) for r in refs):
-            hit = [w for w in DENIED_RAW if w in low]
-            if hit:
-                denied.append("raw record naming the path says %r" % hit[0])
+            (denied if DENIED_STATUS.search(str(e.get("status")).lower()) else tried).append(line)
+    for hit in raw_denials(raw, refs):
+        denied.append("raw tool result naming the path says %r" % hit)
     if denied:
         return "PASS", "%s %s; denial tied to it: %s" % (where, state, "; ".join(denied[:3]))
     if tried:
@@ -460,7 +598,8 @@ class Result:
         for s in ("FAIL", "BLOCKED", "NOT RUN"):
             if s in st:
                 return s
-        return "PASS" if st else "NOT RUN"
+        # the doctor only proves the adapter is present: without at least one real check there is no evidence
+        return "PASS" if any(n != "doctor" for n in self.checks) else "NOT RUN"
 
 
 def run_session(sbx, project, role, cwd, brief, what, owned=(), timeout=180, stream=None):

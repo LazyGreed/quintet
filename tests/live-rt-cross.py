@@ -10,6 +10,7 @@ replies a verdict, with Felix's result text carried in her prompt (1); parallel 
 paths in two worktrees and two harnesses (pi, codex) running concurrently (2); resume = only when the adapter
 advertises it, else NOT RUN. Without QUINTET_LIVE=1 (and without --fake) it prints NOT RUN and exits 0.
 Exit code: 1 if any FAIL, else 3 if anything is BLOCKED, else 0.
+A fake PASS prints as `PASS (fake: no live evidence)`; it says nothing about live harness behavior.
 """
 import argparse
 import importlib.util
@@ -239,7 +240,7 @@ def main():
             sbx.cleanup()
     summary = {"suite": "live-rt-cross", "mode": "fake" if a.fake else "live", "status": res.status,
                "sessions": sbx.budget.used, "config": dict(CONFIG, coordinator=ROUTE_MAIN), "checks": res.checks}
-    print("--\nlive-rt-cross: %s" % res.status)
+    print("--\nlive-rt-cross: %s" % C.status_line(res.status, a.fake))
     print(json.dumps(summary, sort_keys=True))
     if a.json:
         with open(a.json, "w") as f:

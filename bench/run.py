@@ -23,7 +23,10 @@ model-latency variance from runtime overhead; the table reports mean/min/max and
 The direct arm runs with the runtime's env allowlist and a temp HOME / harness config dir holding only the copied
 credential file, but it is NOT sandboxed (the runtime arm is). The first pair is a cold start unless --warmup K.
 Results go to bench/results/ (git-ignored). Without QUINTET_LIVE=1 and without --fake it prints NOT RUN, exit 0.
-Exit code: 1 on FAIL, 3 on BLOCKED (auth/rate limit/quota/unavailable), else 0.
+Exit code: 1 on FAIL, 3 on BLOCKED (auth/rate limit/quota/unavailable, a doctor that is not ready, dispatch exit 3),
+else 0. The live run is gated on the doctor exactly like tests/live-rt-smoke.py. A fake PASS prints as
+`PASS (fake: no live evidence)`. The direct arm enforces --timeout even when the harness is silent (it runs in its own
+session and the whole process group is killed at the deadline).
 """
 import argparse
 import importlib.util
@@ -35,6 +38,8 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import queue
+import signal
 import threading
 import time
 import uuid
@@ -129,6 +134,8 @@ def run_runtime(sbx, project, cwd, brief, fake, timeout):
     c0 = rusage_children()
     rc, p = sbx.dispatch(project, "vera", cwd, brief, timeout=timeout, what="bench runtime")
     cli_cpu = rusage_children() - c0
+    if rc == 3:  # the runtime's own BLOCKED exit (adapter missing, sandbox unavailable, auth gate ...)
+        return {"mode": "runtime", "status": "BLOCKED", "detail": "dispatch exit 3: %s" % json.dumps(p)[:300]}
     if rc != 0 or "session" not in p:
         return {"mode": "runtime", "status": "FAIL", "detail": "dispatch exit %s: %s" % (rc, json.dumps(p)[:300])}
     sid = p["session"]
@@ -207,21 +214,61 @@ def run_direct(sbx, cwd, prompt, fake, timeout):
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def _kill_group(proc):
+    """SIGKILL the direct child's whole process group (it was started as its own session leader)."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _pump(proc, msgs, q):
+    """Feed stdin and forward stdout lines to `q` (None marks EOF); runs in threads so the caller can time out."""
+    def feed():
+        try:
+            for m in msgs:
+                proc.stdin.write(m)
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            pass
+
+    def read():
+        try:
+            for line in proc.stdout:
+                q.put(line)
+        except (OSError, ValueError):
+            pass
+        q.put(None)
+    for fn in (feed, read):
+        t = threading.Thread(target=fn)
+        t.daemon = True
+        t.start()
+
+
 def _run_direct(sbx, cwd, argv, env, msgs, fake, timeout):
     sbx.budget.take("bench direct")
     c0 = rusage_children()
     t0 = time.monotonic()
     proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, universal_newlines=True, bufsize=1)
+                            stderr=subprocess.DEVNULL, universal_newlines=True, bufsize=1, start_new_session=True)
     sampler = Sampler(proc.pid)
     sampler.start()
-    lines, usage, interventions, err, done = 0, [], 0, None, False
+    lines, usage, interventions, err, done, timed_out = 0, [], 0, None, False, False
     deadline = t0 + timeout
+    q = queue.Queue()
     try:
-        for m in msgs:
-            proc.stdin.write(m)
-        proc.stdin.flush()
-        for line in proc.stdout:
+        _pump(proc, msgs, q)
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                timed_out = True
+                break
+            try:
+                line = q.get(timeout=min(left, 0.5))
+            except queue.Empty:
+                continue
+            if line is None:
+                break
             lines += 1
             try:
                 m = json.loads(line)
@@ -241,8 +288,8 @@ def _run_direct(sbx, cwd, argv, env, msgs, fake, timeout):
             if t == "agent_settled" or t == "result":
                 done = True
                 break
-            if time.monotonic() > deadline:
-                break
+        if timed_out:
+            _kill_group(proc)
         try:
             proc.stdin.close()
         except (OSError, ValueError):
@@ -250,9 +297,10 @@ def _run_direct(sbx, cwd, argv, env, msgs, fake, timeout):
         try:
             proc.wait(15)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            _kill_group(proc)
             proc.wait()
     finally:
+        _kill_group(proc)  # also reaps stragglers (children of the harness) that outlived it
         if proc.poll() is None:
             proc.kill()
             proc.wait()
@@ -264,9 +312,11 @@ def _run_direct(sbx, cwd, argv, env, msgs, fake, timeout):
         from quintet_rt.adapters import pi as pa
         cls = pa.classify(err)
         cause = "%s: %s" % (cls, err[:160]) if cls in C.ERR_BLOCKED else None
-    ok = done and not err
+    ok = done and not err and not timed_out
+    detail = ("deadline exceeded: no terminal event within %.0fs (process group killed)" % timeout) if timed_out else \
+        "no terminal event" if not err else "provider error: %s" % err[:160]
     return {"mode": "direct", "status": "BLOCKED" if cause else ("PASS" if ok else "FAIL"),
-            "detail": cause or ("" if ok else "no terminal event" if not err else "provider error: %s" % err[:160]),
+            "detail": cause or ("" if ok else detail),
             "latency_s": latency, "tree_cpu_s": s["self_cpu_s"] + s["tree_cpu_s"], "tree_cpu_exact_s": exact_cpu,
             "tree_rss_mb": s["self_rss_mb"] + s["tree_rss_mb"], "events": lines,
             "tokens": sum(usage) if usage else None, "interventions": interventions + (0 if ok else 1)}
@@ -355,9 +405,9 @@ def main():
         project = sbx.project("proj-bench", "claude", {"vera": a.harness})
         repo = sbx.repo("repo-bench", {"README.md": "bench\n"})
         rc, dj, _ = sbx.rt(project, "doctor", "--json")
-        tm = C.test_mode_warning(dj)
-        if tm and not a.fake:
-            runs.append({"mode": "runtime", "status": "FAIL", "detail": "live mode but the doctor reports test mode: " + tm})
+        gate = C.doctor_gate(dj, a.harness, a.fake)  # same gate as tests/live-rt-smoke.py, before any session is spent
+        if gate:
+            runs.append({"mode": "runtime", "status": gate[0], "detail": gate[1]})
         brief = FAKE_BRIEF if a.fake else LIVE_BRIEF
         prompt = None
         stop = bool(runs)
@@ -410,7 +460,7 @@ def main():
         json.dump(doc, f, indent=1, sort_keys=True)
     with open(base + ".md", "w") as f:
         f.write(markdown(meta, summ, runs))
-    print("--\nbench: %s; wrote %s.{json,md}" % (status, base))
+    print("--\nbench: %s; wrote %s.{json,md}" % (C.status_line(status, a.fake), base))
     print(markdown(meta, summ, runs))
     return 1 if status == "FAIL" else (3 if status == "BLOCKED" else 0)
 
