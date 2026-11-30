@@ -376,6 +376,10 @@ def act_build(a):
         die("Cannot load the runtime config module from %s/runtime: %s" % (src, e))
     roles = ("main", "felix", "vera", "iris", "nora")
     vals = {r: dict(zip("hmea", v[i * 4:i * 4 + 4])) for i, r in enumerate(roles)}
+    for r in roles:
+        for k, x in vals[r].items():
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in x):
+                die("Invalid runtime value for %s: control characters are not allowed" % r)
     def binding(r, default):
         b = {"harness": norm(vals[r]["h"]) or default}
         for key, k in (("model", "m"), ("effort", "e"), ("account", "a")):
@@ -450,12 +454,35 @@ def act_scope_id(a):
     else:
         print("p-" + hashlib.sha256(os.path.realpath(a[1]).encode()).hexdigest()[:16])
 
+def escapes(path, root):
+    # True when a directory component between root and path is a symlink that resolves
+    # outside root (a lexical check would still call the path inside the root).
+    real_root = os.path.realpath(root)
+    rel = os.path.relpath(os.path.abspath(path), os.path.abspath(root))
+    cur = os.path.abspath(root)
+    for part in rel.split(os.sep)[:-1]:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur) and not inside(os.path.realpath(cur), real_root):
+            return cur
+    return None
+
 def act_uninstall(a):
     dry, qroot, cfg, record, manifest = a[0] == "1", a[1], a[2], a[3], a[4]
     m = read_manifest(record)
     if m is None:
         print("NOTHING no runtime install recorded for this scope at %s; nothing to remove" % record)
         return
+    # Refuse before removing anything when the install tree was redirected outside its root.
+    fm = read_manifest(manifest)
+    probes = [p for _, p in (fm["files"] if fm else []) if inside(p, qroot)]
+    probes += [os.path.join(qroot, d, "x") for d in ("runtime", "agents", os.path.join("runtime", "quintet_rt"),
+               os.path.join("runtime", "quintet_rt", "adapters"))]
+    for p in probes:
+        bad = escapes(p, qroot)
+        if bad:
+            sys.stderr.write("Refusing to uninstall: %s is a symlink to %s, outside the runtime root %s\n"
+                             % (bad, os.path.realpath(bad), qroot))
+            sys.exit(1)
     tag = " (dry run)" if dry else ""
     def drop(p):
         if not dry:
@@ -503,7 +530,6 @@ def act_uninstall(a):
     if others:
         print("KEEP %s (runtime still used by %d other install scope(s))" % (qroot, len(others)))
         return
-    fm = read_manifest(manifest)
     for want, p in (fm["files"] if fm else []):
         if not inside(p, qroot):
             print("KEEP %s (outside the runtime root)" % p)
@@ -590,11 +616,25 @@ rt_qroot=''; rt_qstop=''; rt_cfg=''; rt_cfgstop=''; rt_used=''; rt_blocked=0
 # not be able to change code the coordinator later runs. A project install writes only
 # PROJECT/.quintet/runtime.json.
 rt_paths() {
-  local data cfgh
-  data="${XDG_DATA_HOME-}"; [[ "$data" == /* ]] || data="$HOME/.local/share"
+  local data cfgh home="${HOME-}"
+  data="${XDG_DATA_HOME-}"
+  if [[ "$data" != /* ]]; then
+    if [[ "$home" != /* ]]; then
+      echo 'Cannot locate the user data directory: set HOME or XDG_DATA_HOME to an absolute path.' >&2
+      exit 2
+    fi
+    data="$home/.local/share"
+  fi
   rt_qroot="$data/quintet"; rt_qstop="$data"
   if [[ "$scope" == global ]]; then
-    cfgh="${XDG_CONFIG_HOME-}"; [[ "$cfgh" == /* ]] || cfgh="$HOME/.config"
+    cfgh="${XDG_CONFIG_HOME-}"
+    if [[ "$cfgh" != /* ]]; then
+      if [[ "$home" != /* ]]; then
+        echo 'Cannot locate the user config directory: set HOME or XDG_CONFIG_HOME to an absolute path.' >&2
+        exit 2
+      fi
+      cfgh="$home/.config"
+    fi
     rt_cfg="$cfgh/quintet/runtime.json"; rt_cfgstop="$cfgh"
   else
     rt_cfg="$target/.quintet/runtime.json"; rt_cfgstop="$target"
@@ -663,9 +703,39 @@ rt_put_atomic() {
   fi
 }
 
+# Free-form runtime values come from flags, the environment, or the TUI. Reject control
+# characters (newline, CR, tab, DEL, ...) and unbounded lengths here, before any value is
+# written to a report, manifest, or config. NUL cannot reach bash variables at all.
+rt_validate_values() {
+  local r k var v name kind max
+  for r in "${rt_roles[@]}"; do
+    for k in h m e a; do
+      var="rt_${k}_$r"; v="${!var}"
+      [[ -n "$v" ]] || continue
+      name="$r"; [[ "$r" != main ]] || name=coordinator
+      case "$k" in
+        h) kind=harness; max=32 ;;
+        m) kind=model; max=128 ;;
+        e) kind=effort; max=32 ;;
+        a) kind=account; max=4096 ;;
+      esac
+      if [[ "$v" =~ [[:cntrl:]] ]]; then
+        printf 'Invalid %s for %s: control characters are not allowed.\n' "$kind" "$name" >&2; exit 2
+      fi
+      if ((${#v} > max)); then
+        printf 'Invalid %s for %s: longer than %d characters.\n' "$kind" "$name" "$max" >&2; exit 2
+      fi
+      if [[ "$k" == a && "$v" != /* ]]; then
+        printf 'Invalid account for %s: expected an absolute directory path.\n' "$name" >&2; exit 2
+      fi
+    done
+  done
+}
+
 # Validate options, build the routing, and decide whether the runtime is installed.
 rt_resolve() {
   local r k var h coord uniq='' count=0 in_list=0 opts=0 args=() rc=0
+  rt_validate_values
   rt_cfg_given=0
   for r in "${rt_roles[@]}"; do
     for k in h m e a; do
@@ -708,7 +778,11 @@ rt_resolve() {
   if ((rc)); then rm -f -- "$rt_json_file"; rt_json_file=''; exit "$rc"; fi
   rt_coord="$coord"
   rt_used="$(printf '%s\n' "$rt_report" | sed -n 's/^RUNTIME_HARNESSES //p')"
-  if (($(printf '%s\n' "$rt_report" | sed -n 's/^RUNTIME_ROLES //p') > 0)) || ((rt_with)); then rt_enabled=1; fi
+  # The count line is anchored and numeric; any other shape means the build output is untrusted.
+  if [[ ! "$rt_report" =~ (^|$'\n')RUNTIME_ROLES\ ([0-9]+)($'\n'|$) ]]; then
+    echo 'The runtime build produced no valid role count.' >&2; rm -f -- "$rt_json_file"; rt_json_file=''; exit 2
+  fi
+  if ((10#${BASH_REMATCH[2]} > 0)) || ((rt_with)); then rt_enabled=1; fi
   rt_report="$(printf '%s\n' "$rt_report" | grep -v '^RUNTIME_')"
   # The core refuses a config path inside a write role's cwd (configs are operator-owned),
   # so a project runtime.json cannot serve a write role whose cwd is the project or a parent.

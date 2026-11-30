@@ -2066,6 +2066,95 @@ QUINTET_FELIX=bogus rt_inst --harness claude --scope project --target "$rt_proj"
 [[ "$rt_rc" -eq 2 ]]
 QUINTET_FELIX_EFFORT=ultra rt_inst --harness claude --scope project --target "$rt_proj"
 [[ "$rt_rc" -eq 2 ]]
+# Free-form values reject control characters and unbounded lengths before anything is written.
+rt_fresh
+snapshot_tree "$rt_proj" "$tmp/rt-ctl-before"
+rt_ctl_cases=(
+  "model newline|model|$(printf 'gpt\nx')"
+  "model injected count|model|$(printf 'x\nRUNTIME_ROLES 0')"
+  "model CR|model|$(printf 'gpt\rx')"
+  "model tab|model|$(printf 'gpt\tx')"
+  "model DEL|model|$(printf 'gpt\177x')"
+  "effort newline|effort|$(printf 'high\nx')"
+  "effort tab|effort|$(printf 'high\tx')"
+  "account newline|account|$(printf '/tmp/a\nb')"
+  "account CR|account|$(printf '/tmp/a\rb')"
+  "account tab|account|$(printf '/tmp/a\tb')"
+  "model too long|model|$(printf 'm%.0s' $(seq 1 129))"
+  "account too long|account|/$(printf 'a%.0s' $(seq 1 4100))"
+  "account relative|account|rel/dir"
+)
+for rt_c in "${rt_ctl_cases[@]}"; do
+  rt_label="${rt_c%%|*}"; rt_rest="${rt_c#*|}"; rt_kind="${rt_rest%%|*}"; rt_val="${rt_rest#*|}"
+  rt_inst --harness claude --scope project --target "$rt_proj" --felix codex "--$rt_kind" "felix=$rt_val"
+  if [[ "$rt_rc" -ne 2 ]]; then printf 'expected status 2 for flag %s, got %s\n' "$rt_label" "$rt_rc" >&2; exit 1; fi
+  rt_var="QUINTET_FELIX_$(printf '%s' "$rt_kind" | tr '[:lower:]' '[:upper:]')"
+  env "$rt_var=$rt_val" QUINTET_FELIX=codex "$root/install.sh" --no-tui --no-web --harness claude --scope project --target "$rt_proj" \
+    > "$tmp/rt-out" 2> "$tmp/rt-err" && rt_rc=0 || rt_rc=$?
+  if [[ "$rt_rc" -ne 2 ]]; then printf 'expected status 2 for env %s, got %s\n' "$rt_label" "$rt_rc" >&2; exit 1; fi
+  snapshot_tree "$rt_proj" "$tmp/rt-ctl-after"
+  diff -u "$tmp/rt-ctl-before" "$tmp/rt-ctl-after"
+  [[ -z "$(find "$HOME" \( -name 'runtime.json' -o -name 'quintet-rt' \) | head -n1)" ]]
+done
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex --model "felix=$(printf 'x\ty')"
+grep -Fq 'control characters are not allowed' "$tmp/rt-err"
+# A value in the allowed shape still installs and the count is derived from the build output.
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex --model 'felix=gpt-5.1-high' --account "felix=$tmp"
+[[ "$rt_rc" -eq 0 ]]
+grep -Fq 'ROUTING felix harness=codex model=gpt-5.1-high account='"$tmp"' route=runtime' "$tmp/rt-out"
+
+# Without HOME or an absolute XDG path the runtime paths cannot be derived: fail with status 2
+# and write nothing (a root-relative path such as /.local/share must never be used).
+rt_fresh
+for rt_envs in "-u HOME -u XDG_DATA_HOME -u XDG_CONFIG_HOME" "HOME= XDG_DATA_HOME= XDG_CONFIG_HOME=" \
+    "HOME=relative XDG_DATA_HOME=rel XDG_CONFIG_HOME=rel"; do
+  for rt_args_x in "--scope global --uninstall-runtime" "--scope project --target $rt_proj --uninstall-runtime" \
+      "--harness claude --scope project --target $rt_proj --felix codex" "--harness claude --scope project --target $rt_proj --felix codex --routing-preview"; do
+    # shellcheck disable=SC2086
+    env $rt_envs PI_CODING_AGENT_DIR="$HOME/.pi/agent" "$root/install.sh" --no-tui --no-web $rt_args_x > "$tmp/rt-out" 2> "$tmp/rt-err" && rt_rc=0 || rt_rc=$?
+    if [[ "$rt_rc" -ne 2 ]]; then printf 'expected status 2 without HOME (%s | %s), got %s\n' "$rt_envs" "$rt_args_x" "$rt_rc" >&2; cat "$tmp/rt-err" >&2; exit 1; fi
+    grep -Fq 'Cannot locate the user' "$tmp/rt-err"
+  done
+done
+[[ ! -e "$rt_proj/.quintet" && -z "$(find "$HOME" -type f | head -n1)" ]]
+# An absolute XDG_DATA_HOME is enough for a project scope without HOME.
+env -u HOME XDG_DATA_HOME="$XDG_DATA_HOME" PI_CODING_AGENT_DIR="$HOME/.pi/agent" "$root/install.sh" --no-tui --no-web --scope project --target "$rt_proj" --uninstall-runtime > "$tmp/rt-out" 2> "$tmp/rt-err" && rt_rc=0 || rt_rc=$?
+[[ "$rt_rc" -eq 0 ]] && grep -Fq 'nothing to remove' "$tmp/rt-out"
+
+# --uninstall-runtime refuses when a directory inside the install root is a symlink that leaves it.
+rt_fresh
+rt_inst --harness claude --scope global --felix codex
+[[ "$rt_rc" -eq 0 ]]
+rt_sym_data="$(rt_data)"
+rt_outside="$tmp/rt-outside-$rt_case"
+mkdir -p "$rt_outside"
+cp -a "$rt_sym_data/runtime/." "$rt_outside/"
+mv "$rt_sym_data/runtime" "$rt_sym_data/runtime.real"
+ln -s "$rt_outside" "$rt_sym_data/runtime"
+snapshot_tree "$rt_outside" "$tmp/rt-sym-out-before"
+snapshot_tree "$XDG_DATA_HOME" "$tmp/rt-sym-data-before"
+rt_inst --scope global --uninstall-runtime
+[[ "$rt_rc" -eq 1 ]]
+grep -Fq 'Refusing to uninstall' "$tmp/rt-err"
+snapshot_tree "$rt_outside" "$tmp/rt-sym-out-after"
+snapshot_tree "$XDG_DATA_HOME" "$tmp/rt-sym-data-after"
+diff -u "$tmp/rt-sym-out-before" "$tmp/rt-sym-out-after"
+diff -u "$tmp/rt-sym-data-before" "$tmp/rt-sym-data-after"
+[[ -f "$rt_outside/quintet-rt" && -f "$XDG_CONFIG_HOME/quintet/runtime.json" && -f "$rt_sym_data/.quintet-runtime-scope.global" ]]
+# A nested directory redirected outside the root is refused too, also on a dry run.
+rm "$rt_sym_data/runtime"; mv "$rt_sym_data/runtime.real" "$rt_sym_data/runtime"
+mkdir "$tmp/rt-outside2-$rt_case"
+mv "$rt_sym_data/runtime/quintet_rt" "$tmp/rt-outside2-$rt_case/quintet_rt"
+ln -s "$tmp/rt-outside2-$rt_case/quintet_rt" "$rt_sym_data/runtime/quintet_rt"
+rt_inst --scope global --uninstall-runtime --dry-run
+[[ "$rt_rc" -eq 1 ]]
+grep -Fq 'Refusing to uninstall' "$tmp/rt-err"
+[[ -f "$tmp/rt-outside2-$rt_case/quintet_rt/config.py" ]]
+# A symlink that stays inside the root is not an escape: restore the layout and uninstall cleanly.
+rm "$rt_sym_data/runtime/quintet_rt"; mv "$tmp/rt-outside2-$rt_case/quintet_rt" "$rt_sym_data/runtime/quintet_rt"
+rt_inst --scope global --uninstall-runtime
+[[ "$rt_rc" -eq 0 && ! -e "$XDG_DATA_HOME/quintet" ]]
+
 # Flags win over the environment.
 QUINTET_FELIX=codex rt_inst --harness claude --scope project --target "$rt_proj" --felix claude
 [[ "$rt_rc" -eq 0 && ! -e "$rt_proj/.quintet" ]]
