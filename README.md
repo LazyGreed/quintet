@@ -139,6 +139,35 @@ explicit approval in both workflows.
   supports protocol-based ReLU audits, read-only checkpoint inspection, and
   explicitly requested diagnosis or reversible edits on safe copies.
 
+## Heterogeneous runtime
+
+Optional. By default every role is a native subagent of the coordinator's own
+harness, and nothing below applies. The runtime, `quintet-rt`, lets a role run on
+a different harness (`pi`, `claude`, `codex`, `agy`), model, effort or account
+than the coordinator, for example Claude Code coordinating with Felix on Pi. It
+needs Linux and `bwrap`; workers run in a sandbox that fails closed. Native-only
+installs are unchanged. Runtime code goes under
+`${XDG_DATA_HOME:-~/.local/share}/quintet` for both scopes; a project install
+writes only `PROJECT/.quintet/runtime.json` inside the project.
+
+```sh
+./install.sh --harness claude --scope global --coordinator claude --felix pi --vera codex --no-tui
+~/.local/share/quintet/runtime/quintet-rt doctor
+~/.local/share/quintet/runtime/quintet-rt dispatch --help
+~/.local/share/quintet/runtime/quintet-rt status
+./install.sh --uninstall-runtime --scope global
+```
+
+`doctor` makes no model calls. Roles you do not name stay native. Felix needs
+a linked git worktree and a non-empty `--owned`; git refs other than his own
+branch are not written back. The runtime has known gaps, including no live
+evidence yet for the hardened code; read the limitations first. Operator guide: [runtime/README.md](runtime/README.md). Design and limits:
+[architecture](docs/runtime-architecture.md),
+[security](docs/runtime-security.md),
+[compatibility and installer](docs/runtime-compatibility.md),
+[testing and benchmarks](docs/runtime-testing-and-benchmarks.md),
+[known limitations](docs/runtime-limitations.md).
+
 ## Checks
 
 ```sh
@@ -146,10 +175,15 @@ bash tests/install-e2e.sh
 python3 tests/tui-e2e.py
 bash tests/workstream-e2e.sh
 python3 tests/live-graph.py --self-test
+python3 -m unittest discover -s tests -p 'test_rt_*.py'
 ```
 
 These checks exercise the installers with Pi mocked, the terminal UI, the
-Git ownership and read-only gates, and offline graph fixtures. The opt-in
+Git ownership and read-only gates, offline graph fixtures, and the runtime unit
+tests (fake adapters; no model is called). Runtime live scripts and the
+benchmark are opt-in and spend a shared live-session budget; their fake mode
+is not live evidence
+([testing and benchmarks](docs/runtime-testing-and-benchmarks.md)). The opt-in
 live scripts use `tests/live-parallel-smoke.sh` with Antigravity CLI or Claude
 Code, and `tests/live-graph.py --live` with Claude Code. The live Q0/Q1
 comparison is pending. [Evaluation protocol](docs/workflow.md#v2-evaluation)
@@ -161,4 +195,5 @@ comparison is pending. [Evaluation protocol](docs/workflow.md#v2-evaluation)
 - [Model and effort guide](docs/model-guide.md)
 - [Shared coordinator contract](AGENTS.md) and [worker profiles](agents/)
 - [Skills](skills/)
+- [Heterogeneous runtime guide](runtime/README.md) and [architecture](docs/runtime-architecture.md); [decisions](docs/adr/)
 - [Research lineage and acknowledgements](docs/references.md)

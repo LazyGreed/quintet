@@ -1,0 +1,31 @@
+# 0001. Standard-library Python, no daemon
+
+Status: accepted
+
+## Context
+
+The runtime starts workers on other harnesses and must keep working after the
+coordinator's own session ends or is restarted. The installer targets machines
+that already have `python3` and a shell, and Quintet has no build step.
+
+## Decision
+
+`quintet-rt` is plain Python using only the standard library. It has no
+long-running service. Each dispatched session gets one detached supervisor
+process (`python -I -B -c ...`, started with `start_new_session`). Every
+`quintet-rt` command is a short-lived process that reads and writes files in the
+state directory. The tests assert that runtime modules import only the standard
+library or `quintet_rt`, and parse them with Python 3.8 grammar.
+
+## Consequences
+
+- No port, socket, or service manager to install, secure, or restart.
+- All state is files, so a crashed session is diagnosed by reading
+  `session.json` and `events.jsonl`. A vanished supervisor is detected by a
+  pid plus process start-time token and recorded as `crashed` by `reconcile`.
+- `wait` and `events --follow` poll files (about every 0.1 s). That costs local
+  CPU but no model tokens.
+- Cross-session exclusion uses `flock` leases that the supervisor inherits, so a
+  dead supervisor frees them. This needs a local filesystem with `flock`.
+- Python 3.8 syntax is checked statically. The code has not been run on a 3.8
+  interpreter (see [testing](../runtime-testing-and-benchmarks.md)).
