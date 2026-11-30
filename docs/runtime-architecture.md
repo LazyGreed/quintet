@@ -3,8 +3,10 @@
 This describes `quintet-rt` (`runtime/`), the optional runtime that lets a
 Quintet worker role run on a different harness than the coordinator. Operator
 commands are in [runtime/README.md](../runtime/README.md). Decisions are in
-[docs/adr](adr/). Statements below come from reading the code; where behavior
-was observed or is unverified it is marked.
+[docs/adr](adr/). Statements below come from reading the code (the
+hardened `dev/rt-core` and adapter refs); where behavior was observed or is
+unverified it is marked. Open issues are in
+[runtime-limitations.md](runtime-limitations.md).
 
 ## Components
 
@@ -41,11 +43,42 @@ root, `/dev`, `/proc`, and tmpfs over `/tmp`, `/run`, `$HOME`, the passwd home,
 `/root`, `/run/user/*` and the state directory. The cwd is re-bound (read-write
 for Felix only), the scratch home appears at `/tmp/qhome`, and the harness's
 install tree is re-exposed read-only. Git metadata gets role-specific binds:
-all roles can read it; Felix can write `objects/`, `refs/`, `logs/` and his own
-`worktrees/<id>/`, while `hooks/`, `config`, `info/`, `packed-refs`,
-`config.worktree` and the worktree pointer files stay read-only. Other branches'
-refs remain writable because `objects/` and `refs/` are shared; the verification
-gates, not the sandbox, check that.
+all roles get the common git dir read-only; Felix additionally gets `objects/`
+and his own `worktrees/<id>/` read-write, while `hooks/`, `config`, `info/`,
+`packed-refs`, `config.worktree` and the worktree pointer files (`commondir`,
+`gitdir`, the cwd's `.git`) stay read-only.
+
+Felix needs a linked worktree (`git worktree add`): the cwd must hold a `.git`
+file, not a directory, and the worktree's `HEAD` must be a regular file. The main
+checkout, a subdirectory and a non-repository are BLOCKED.
+
+**Git refs.** `refs/` and `logs/` are not shared with Felix. Each session gets a
+private copy (lock files skipped) bound over the real directories, so `git
+commit` works inside the sandbox but nothing reaches the repository through
+them. After the worker has been killed, the supervisor (`policy.PrivateGit`)
+compares the private refs with the copy it started from:
+
+- Only `refs/heads/<branch>` of the branch checked out at dispatch is written
+  back, by `git update-ref` with the dispatch-time value as the old value
+  (compare-and-swap). The new value must be a 40 or 64 hex-digit id of a commit
+  in the object store. If the branch moved on the host meanwhile, the write is
+  skipped and an `unknown` error says so; the commits stay in the object store.
+- Any other created, modified or deleted ref is discarded and reported as a
+  `policy_violation` error. The session then ends `failed` even if the harness
+  reported success.
+- `HEAD` is read with `lstat` and `O_NOFOLLOW`. If the worker replaced it with
+  a link or directory, or re-aimed a symbolic `HEAD`, the supervisor writes the
+  dispatch-time content to `HEAD.qrt.tmp` and `os.replace`s it over `HEAD`, and
+  reports a `policy_violation`. A detached `HEAD` that moved because of commits
+  is normal and is not reported.
+- The reflog copy is discarded and never audited. The real reflog gets only the
+  supervisor's `update-ref` entry.
+
+Not enforced: the own-branch write-back accepts any existing commit, so a worker
+can reset, amend or rebase its own branch (the old tip stays in the reflog and
+object store); and the shared `objects/` stays read-write, so planted, deleted
+or corrupted objects and `objects/info/alternates` are not detected
+([limitations](runtime-limitations.md)).
 
 The sandbox is verified before use: a read-only role must fail to write a probe
 file and a write role must succeed. A failed probe, missing `bwrap` or a
@@ -54,7 +87,9 @@ non-Linux platform raises BLOCKED (exit 3). See
 
 The worker's environment is an allowlist (`PATH`, `LANG`, `LC_ALL`, `TERM`,
 proxy variables, the adapter's API-key variable) plus `HOME=/tmp/qhome`, the
-harness config-dir variable, and `QUINTET_WORKER=1`.
+harness config-dir variable, and the two recursion-guard markers
+`QUINTET_WORKER=1` and `QUINTET_SESSION_DIR` ([ADR 0007](adr/0007-recursion-guard.md)).
+The network namespace is shared with the host; nothing restricts network use.
 
 ### Supervisor and state directory
 
@@ -78,6 +113,26 @@ leases, one on the cwd and one on role plus `--stream`. A second dispatch that
 hits a held lease exits 3. Because the supervisor inherits the lease file
 descriptors, a dead supervisor releases them.
 
+**Ownership claims.** Write roles must pass a non-empty `--owned` (each entry a
+non-empty path pattern; `**` claims the whole worktree), or dispatch is
+BLOCKED. The claim is recorded per repository, not per state directory:
+
+```
+<git common dir>/quintet-rt/dispatch.guard       flock around check + claim + session creation
+<git common dir>/quintet-rt/claims/<sid>.json    {sid, store, owned, t}
+```
+
+Under the guard, `--owned` is compared with the claims of other active write
+sessions on the same repository by a conservative glob-aware overlap test
+(`policy.owned_overlap`); an overlap is BLOCKED. A claim counts as active while
+its session is non-terminal with a live supervisor. A claim whose session record
+is missing or unreadable, or whose session has no supervisor yet, counts as
+active for 30 s (`ACTIVE_GRACE`), so the check fails closed. Claims of finished
+or dead sessions are pruned at the next dispatch. The sandbox mounts the common
+dir read-only, so a worker cannot edit claims. `--owned` is a coordination
+check: the sandbox confines writes to the worktree, not to the owned patterns,
+and the prompt only tells the worker to stay inside them.
+
 ### Events
 
 `events.jsonl` holds one JSON object per line. The writer adds a monotonic
@@ -93,7 +148,9 @@ descriptors, a dead supervisor releases them.
 | `session.finished` | `status`, `result_text`, `native_session_id` |
 
 `error.class` is one of `auth`, `rate_limit`, `quota`, `unavailable`,
-`unsupported`, `sandbox`, `timeout`, `crash`, `policy`, `other`.
+`unsupported`, `sandbox`, `timeout`, `crash`, `policy_violation`, `unknown`.
+The legacy names `policy` and `other` are still accepted on input and stored as
+`policy_violation` and `unknown` (`events.LEGACY_CLASSES`).
 `session.finished.status` is one of `completed`, `failed`, `cancelled`,
 `timeout`, `crashed`. The validator rejects other values and any
 `native_session_id` that does not match `[A-Za-z0-9][A-Za-z0-9._:-]{0,127}`.
@@ -137,33 +194,43 @@ writing.
 | usage events | yes | yes | yes | yes |
 | structured errors | yes | yes | yes | yes |
 | harness tool restriction | enforced (`--tools` allowlist, `Agent` denied) | enforced (`--tools` list, extensions, MCP, skills off) | enforced (sandbox mode, approvals denied, features disabled) | advisory (`--mode plan`, settings rules) |
-| `min_version` reported | 2.1.259 | none | 0.172.0 | none |
+| `MIN_VERSION` | 2.1.259 | none | 0.172.0 | 1.5.20 |
 | credential files seeded | `.credentials.json` | `auth.json` | `auth.json` | none (`GEMINI_API_KEY` only) |
 
-`min_version` is reported by `doctor` but nothing enforces it. Resume is `no`
-everywhere because each session gets a new scratch home, so a harness's own
-session store from an earlier session is gone.
+`MIN_VERSION` is checked by `doctor` only: each adapter's `probe()` reports
+`usable: false` with class `unsupported` for an older binary, and `doctor` then
+sets `dispatch_ready` false. `dispatch` does not call `probe()`; it validates the
+run spec and fails closed on adapter errors, so an old harness binary is not
+refused at dispatch by version alone. Resume is `no` for the real adapters
+(`RESUME_PERSISTED = False` in Codex and Antigravity) because each session gets a
+new scratch home, so a harness's own session store from an earlier session is
+gone. Only the scripted fake adapter advertises resume.
 "Enforced" in the tool row means the harness itself refuses; the filesystem
 boundary is the sandbox for all four ([ADR 0002](adr/0002-bwrap-sandbox-fail-closed.md)).
 
 ## Lifecycle
 
-1. `dispatch`: reject if `QUINTET_WORKER` is set; load config; refuse a native
-   route; refuse a write-role cwd that contains a config path; compose the
-   prompt (role profile from `agents/<role>.md`, a header with role, access,
-   stream and owned paths, then the brief); check the adapter exists, effort is
-   supported, `account` exists, no operator-owned path lies inside the cwd, the
-   sandbox probe passes, and the cwd contains no credential directory; take
-   leases; write `session.json` (`starting`) and `prompt.txt`; start the
+1. `dispatch`: reject if a recursion-guard marker is set; require a positive,
+   finite `--timeout`; load config; refuse a native route; refuse a write-role
+   cwd that contains a config path; compose the prompt (role profile from
+   `agents/<role>.md`, a header with role, access, stream and owned paths, then
+   the brief); for a write role require a non-empty `--owned` and a linked
+   worktree; check the adapter exists, effort is supported, `account` exists, no
+   operator-owned path lies inside the cwd, the sandbox probe passes, the cwd
+   contains no credential directory, and the adapter accepts the run spec; take
+   leases, check `--owned` overlap and record the claim under the dispatch
+   guard; write `session.json` (`starting`) and `prompt.txt`; start the
    supervisor; record its pid and start-time token. Returns the session id.
 2. Supervisor: status `running`; seed the scratch home; build the sandboxed
    argv; start the harness; run `adapter.drive` in a thread, journaling events
    to `events.jsonl` and provider lines to `raw.jsonl`; watch for cancel and
-   timeout.
-3. Finish: kill stragglers in the process group, write back changed credential
-   files ([ADR 0003](adr/0003-scratch-credential-home.md)), append
-   `session.finished`, set the terminal status. The terminal event is always
-   written, even after an adapter exception.
+   timeout. For Felix, create the private refs copy first.
+3. Finish: kill stragglers in the process group, audit the private refs and write
+   back the own branch (above), write back changed credential files
+   ([ADR 0003](adr/0003-scratch-credential-home.md)), append `session.finished`,
+   set the terminal status. A `policy_violation` turns `completed` into
+   `failed`. The terminal event is always written, even after an adapter
+   exception.
 
 ## Cancel, timeout, crash, reconcile
 
@@ -172,8 +239,8 @@ boundary is the sandbox for all four ([ADR 0002](adr/0002-bwrap-sandbox-fail-clo
   against the harness process group: SIGTERM after `GRACE`, SIGKILL after
   `2*GRACE`, and abandons the adapter thread after `3*GRACE`. `GRACE` defaults
   to 5 s (`QUINTET_RT_GRACE`). The status is `cancelled`.
-- **Timeout.** `--timeout` (default 3600 s, `0` for none) starts the same
-  sequence with status `timeout`.
+- **Timeout.** `--timeout` (default 3600 s; it must be positive and finite, so
+  `0` is rejected) starts the same sequence with status `timeout`.
 - **Crash.** If the supervisor dies, nothing writes a terminal state. Its pid
   and `/proc` start-time token no longer match. `status`, `wait`, `result` and
   `reconcile` check this and write `crashed` with an `error` of class `crash`.
@@ -181,7 +248,9 @@ boundary is the sandbox for all four ([ADR 0002](adr/0002-bwrap-sandbox-fail-clo
   used instead. A session whose supervisor has not been recorded within 30 s of
   creation is not judged yet.
 - **Reconcile.** `reconcile` applies that check to every session in the state
-  directory and lists the sessions it changed.
+  directory and lists the sessions it changed. `dispatch`, `resume`, `cancel`
+  and `reconcile` are refused inside a worker; `wait`, `status`, `events` and
+  `result` are not.
 
 ## Error classes
 
@@ -193,8 +262,8 @@ boundary is the sandbox for all four ([ADR 0002](adr/0002-bwrap-sandbox-fail-clo
 | `unsupported` | Unknown model, unsupported effort, or a request the harness rejects as invalid |
 | `sandbox` | The harness reported a sandbox error (the Codex adapter maps `sandboxError` to it) |
 | `timeout`, `crash` | Runtime-detected, see above |
-| `policy` | Runtime refusal at run time (for example a refused credential writeback, an unanswerable approval request) |
-| `other` | Anything else; adapters infer class from provider text, so a reworded message can land here |
+| `policy_violation` | The worker or supervisor broke a policy: a ref other than the own branch changed, `HEAD` was re-aimed, a credential writeback was refused, a `Blocked` refusal inside the supervisor, or an adapter reported that the harness waited for a permission the runtime cannot grant or did not apply the requested policy (Antigravity `WAITING`, the Codex `thread/start` check). The session ends `failed` if it would have been `completed` |
+| `unknown` | Anything else, including a skipped own-branch write-back and an adapter exception; adapters infer class from provider text, so a reworded message can land here |
 
 BLOCKED (exit 3) is separate from these: it is a refusal before a session
 exists, reported on stdout as `{"status":"blocked","reason":...}`.

@@ -22,7 +22,8 @@ When the session ends the supervisor copies a credential file back only if it
 changed, and only if it is a regular file with one link, at most 1 MiB, opened
 without following symlinks, valid JSON when named `*.json`, and the destination
 is not a symlink or special file. The write is a temp file plus atomic rename.
-Refusals become `error` events of class `policy`.
+Refusals become `error` events of class `policy_violation` (the earlier
+spelling `policy` is still accepted on input), and the session ends `failed`.
 
 ## Consequences
 

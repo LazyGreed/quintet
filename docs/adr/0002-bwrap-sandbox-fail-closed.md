@@ -15,7 +15,13 @@ not configurable. `quintet-rt` wraps every worker in `bwrap` with
 `--unshare-all --share-net`, a read-only root, and tmpfs masks over `$HOME`,
 `/root`, `/run`, `/run/user/*`, `/tmp` and the state directory. The working
 directory is bound read-write only for Felix. Git metadata gets role-specific
-binds.
+binds. For Felix, `refs/` and `logs/` of the repository are a private
+per-session copy. When the session ends only the branch that was checked out
+at dispatch is written back, by compare-and-swap with `git update-ref`; any
+other ref change is discarded and reported as `policy_violation` (the session
+ends `failed`). Felix needs a linked worktree. The shared `objects/` stays
+read-write and the own branch accepts any commit, so the ownership gates still
+review the commits.
 
 Before any dispatch, and in `doctor`, the runtime probes the sandbox: a
 read-only role must fail to write, and a write role must succeed (positive
@@ -33,3 +39,7 @@ lists) are added where the harness supports them, as defense in depth.
   provider. Exfiltration of readable data over the network is not prevented.
 - Per-harness tool restriction is `enforced` for Claude Code, Pi and Codex and
   `advisory` for Antigravity CLI. See [security](../runtime-security.md).
+- Ownership of paths is not part of the sandbox. `--owned` is checked once at
+  dispatch against the claims of other active write sessions (stored under
+  `<git common dir>/quintet-rt/`), and an empty `--owned` is refused for a
+  write role. Inside a session it is advisory.

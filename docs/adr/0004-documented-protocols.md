@@ -30,8 +30,12 @@ Provider output is also kept in `raw.jsonl`.
 - The runtime depends on each protocol. The adapters' own notes record the
   evidence: Codex was checked against the installed binary's schemas and a
   handshake with no model call; Claude Code and Pi fixtures are mostly synthetic
-  from documentation (one recorded Claude auth failure); the Antigravity shapes
-  come from vendor documentation only and are unverified against the binary.
+  from documentation (one recorded Claude auth failure); the Antigravity flags
+  were checked against `agy --help` (1.5.20), but its event shapes come from
+  vendor documentation only and are unverified against the binary.
   See [compatibility](../runtime-compatibility.md).
-- A protocol change in a harness release can break its adapter. `min_version` is
-  reported by `doctor` but not enforced.
+- A protocol change in a harness release can break its adapter. Each adapter
+  declares a `MIN_VERSION` (claude 2.1.259, codex 0.172.0, agy 1.5.20), checked
+  in `probe()`. `doctor` reports an older or unparseable version as not usable
+  and `dispatch_ready` false; `dispatch` does not probe and does not refuse an
+  older binary.
