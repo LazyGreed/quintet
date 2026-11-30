@@ -17,3 +17,32 @@ Source scope matters. These references motivate techniques, not claims that this
 - [alpha-beta-CROWN](https://github.com/Verified-Intelligence/alpha-beta-CROWN). Neural network verification implementation. Verify operator support and domain assumptions; proof scope is not arbitrary end-to-end certification.
 
 The architecture registry, access tiers, evidence grades, repair ladder, statistical gates, task overlays and alien experiment sketches are engineering extensions. Treat untested cross-architecture interventions as hypotheses; no new empirical claims about large models are made. The original skill's clinical example is a research illustration only.
+
+## Editing and sequential retention
+
+| Paper / primary source | Implementation or reproduction route | Use and scope |
+| --- | --- | --- |
+| Meng et al., [ROME: Locating and Editing Factual Associations in GPT](https://arxiv.org/abs/2202.05262) | [ROME](https://github.com/kmeng01/rome) | Rank-one factual edit; localization and target validation are separate from broad capability. |
+| Meng et al., [Mass-Editing Memory in a Transformer](https://arxiv.org/abs/2210.07229) (ICLR 2023) | [MEMIT](https://github.com/kmeng01/memit) | Batched factual edits on autoregressive Transformers, not arbitrary weight transfer. |
+| Gupta et al., [A Unified Framework for Model Editing](https://aclanthology.org/2024.findings-emnlp.903/) (Findings EMNLP 2024) | Compare ROME/MEMIT implementations; use equality-constrained EMMET from the paper. | Equality versus least-squares preservation/memorization; check rank/feasibility and target behavior. |
+| Fang et al., [AlphaEdit: Null-Space Constrained Knowledge Editing for Language Models](https://arxiv.org/abs/2410.02355) (ICLR 2025) | [AlphaEdit](https://github.com/jianghoucheng/AlphaEdit) | Project onto retained-feature null space; preservation on those features does not establish arbitrary-task retention. |
+| Gupta et al., [Model Editing at Scale leads to Gradual and Catastrophic Forgetting](https://doi.org/10.18653/v1/2024.findings-acl.902) (Findings ACL 2024) | Reproduce against the published ROME/MEMIT implementations. | Motivation for edit-prefix and prior-fact retention curves rather than one-edit efficacy. |
+| Wang et al., [The Labyrinth and the Thread: Rethinking Regularizations in Sequential Knowledge Editing for Large Language Models](https://arxiv.org/html/2605.26670v1) (2026 preprint) | Reimplement the stated objective with an independent stacked batch solver; no upstream code assumed. | Sequential/one-time consistency under the paper's objective; no general nonlinear or deployment equivalence. |
+| [EasyEdit](https://github.com/zjunlp/EasyEdit) | Upstream framework and benchmark entrypoints. | Compare editing methods and efficacy/generalization/locality; audit dataset and evaluator assumptions rather than accepting a framework score as independent verification. |
+
+## Composition, transfer, and quantization
+
+| Paper / primary source | Implementation | Use and scope |
+| --- | --- | --- |
+| Ilharco et al., [Editing Models with Task Arithmetic](https://arxiv.org/abs/2212.04089) (ICLR 2023) | [task_vectors](https://github.com/mlfoundations/task_vectors) | Common-base deltas and arithmetic; not alignment of unrelated weights. |
+| Wortsman et al., [Model soups](https://arxiv.org/abs/2203.05482) (ICML 2022) | [model-soups](https://github.com/mlfoundations/model-soups) | Uniform/greedy averages of fine-tuned weights as conventional controls. |
+| Yadav et al., [TIES-Merging: Resolving Interference When Merging Models](https://arxiv.org/abs/2306.01708) (NeurIPS 2023) | [ties-merging](https://github.com/prateeky2806/ties-merging); [mergekit](https://github.com/arcee-ai/mergekit) | Trim and resolve sign conflicts; measure per-task interference and validate merge implementation conventions. |
+| Ainsworth et al., [Git Re-Basin: Merging Models Modulo Permutation Symmetries](https://arxiv.org/abs/2209.04836) (ICLR 2023) | [git-re-basin](https://github.com/samuela/git-re-basin) | Permutation alignment where the graph admits the symmetry; validate functional parity, not universal cross-architecture merging. |
+| Bansal et al., [Revisiting Model Stitching to Compare Neural Representations](https://arxiv.org/abs/2106.07682) (NeurIPS 2021) | Reproduce frozen-network stitching with separately charged fit/anchors. | Functional compatibility under learned stitch, not proof that raw weight coordinates align. |
+| Hinton et al., [Distilling the Knowledge in a Neural Network](https://arxiv.org/abs/1503.02531) (2015) | Implement a matched soft-target baseline using the local framework. | Behavioral teacher/student baseline; charge teacher acquisition and compare with replay and direct editing. |
+| Hu et al., [LoRA](https://arxiv.org/abs/2106.09685) (ICLR 2022) | [PEFT](https://github.com/huggingface/peft) | Low-rank trainable updates as a conventional control; check adapter merge/reload and total activation/optimizer cost. |
+| Frantar et al., [GPTQ](https://arxiv.org/abs/2210.17323) (ICLR 2023) | [GPTQ](https://github.com/IST-DASLab/gptq) | Approximate second-order calibration-aware weight quantization; local reconstruction is not task-level certification. |
+| Lin et al., [AWQ](https://arxiv.org/abs/2306.00978) (MLSys 2024) | [llm-awq](https://github.com/mit-han-lab/llm-awq) | Activation-aware scaling; measure actual deployed error and runtime, not weight error alone. |
+| [lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness) | Upstream evaluation framework. | Unrelated capability preservation for supported LMs; pin task versions, prompts, tokenizers, backend and scoring. |
+
+These references are method and baseline sources, not validated results for this skill. The public protocols deliberately avoid reproducing unpublished research records. The additional exact fixed-feature identity and condition-specific test matrix in [evidence-driven-editing.md](evidence-driven-editing.md) are engineering derivations/proposals; verify them in the intended implementation. Review code licenses and model/data terms separately; links do not authorize installation, execution or redistribution.
