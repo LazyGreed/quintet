@@ -9,7 +9,8 @@ The runtime was built in separate checkouts: s1 `4149f06` (core), s2a `a84a049`
 (claude and pi adapters), s2b `e8ff4c6` (codex and agy adapters), s3 `0d78437`
 (installer and CI), s4 `0cd8d00` (live tests and bench). Each checkout holds only
 its own files. The unit and fake-mode results below come from a scratch tree
-that overlays s1, s2a, s2b and s4 (outside this repository, not committed). The
+that overlays s1, s2a, s2b and s4 (outside this repository, not committed); the
+unit-test count is the exception, see its row below. The
 installer was run from s3 on top of that tree's `runtime/` directory. Whether the
 five branches still pass after landing is for the integration check.
 
@@ -57,13 +58,13 @@ Taken from the test modules, not exhaustive:
 
 | Suite | Result | Date | Where |
 |---|---|---|---|
-| unit tests | `Ran 254 tests ... OK` (18 s); observed by the coordinator on an overlay of the five streams (not re-run by the reviewer) | 2026-11-30 | scratch overlay of s1, s2a, s2b, s4 |
-| `tests/live-rt-selftest.py` | `selftest: PASS`, exit 0 | 2026-11-30 | same overlay |
-| `tests/live-rt-smoke.py --fake` | exit 0; each harness prints `PASS (fake: no live evidence)` | 2026-11-30 | same overlay |
-| `tests/live-rt-cross.py --fake` | exit 0; `live-rt-cross: PASS (fake: no live evidence)` | 2026-11-30 | same overlay |
-| `bench/run.py --fake -n 2` | table printed, exit 0 | 2026-11-30 | same overlay |
-| `tests/live-rt-smoke.py` with no flags | prints `NOT RUN`, exit 0 | 2026-11-30 | same overlay |
-| `tests/live-rt-smoke.py --checks bogus`, `--harness x` | exit 2 | 2026-11-30 | same overlay |
+| unit tests | 254 tests, OK (`python3 -B -m unittest discover -s tests -p 'test_rt_*.py'`, 18.5 s); run by the coordinator, not run by the reviewer | 2026-11-30 | clean integration trial worktree combining s1 `4149f06`, s2a `a84a049`, s2b `e8ff4c6`, s3 `0d78437`, s4 `0cd8d00` (HEAD `23f0f6d`) |
+| `tests/live-rt-selftest.py` | `selftest: PASS`, exit 0 | 2026-11-30 | scratch overlay of s1, s2a, s2b, s4 (above) |
+| `tests/live-rt-smoke.py --fake` | exit 0; each harness prints `PASS (fake: no live evidence)` | 2026-11-30 | scratch overlay of s1, s2a, s2b, s4 (above) |
+| `tests/live-rt-cross.py --fake` | exit 0; `live-rt-cross: PASS (fake: no live evidence)` | 2026-11-30 | scratch overlay of s1, s2a, s2b, s4 (above) |
+| `bench/run.py --fake -n 2` | table printed, exit 0 | 2026-11-30 | scratch overlay of s1, s2a, s2b, s4 (above) |
+| `tests/live-rt-smoke.py` with no flags | prints `NOT RUN`, exit 0 | 2026-11-30 | scratch overlay of s1, s2a, s2b, s4 (above) |
+| `tests/live-rt-smoke.py --checks bogus`, `--harness x` | exit 2 | 2026-11-30 | scratch overlay of s1, s2a, s2b, s4 (above) |
 | `tests/install-e2e.sh` | `install E2E PASS: ... and heterogeneous runtime`, exit 0 | 2026-11-30 | scratch clone of s3 `0d78437` with the overlay's `runtime/` copied in, scratch `HOME` |
 | `tests/tui-e2e.py` | `TUI E2E PASS: ... and runtime routing`, exit 0 | 2026-11-30 | same clone. Without `runtime/` in the clone it timed out waiting for the all-native routing line: s3 alone is not self-contained |
 

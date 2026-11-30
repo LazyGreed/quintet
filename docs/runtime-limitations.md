@@ -54,9 +54,10 @@ development host; see [runtime-security.md](runtime-security.md).
    alternative that was not evaluated. (code, unverified)
 6. **Live runs on the hardened refs are NOT RUN.** The 24-session live ledger
    cap was spent on earlier refs. The hardened core, adapters, installer and
-   test scripts passed the 254 runtime unit tests (observed by the coordinator on an overlay of
-   the five streams, not re-run by the reviewer), the selftest and fake-mode
-   runs, which are not live evidence. See
+   test scripts passed the 254 runtime unit tests (254 tests, OK, 18.5 s, run by the coordinator
+   on the clean integration trial worktree combining s1 `4149f06`, s2a `a84a049`,
+   s2b `e8ff4c6`, s3 `0d78437`, s4 `0cd8d00` (HEAD `23f0f6d`); not run by the
+   reviewer), the selftest and fake-mode runs, which are not live evidence. See
    [runtime-testing-and-benchmarks.md](runtime-testing-and-benchmarks.md).
    (observed: tests; live: NOT RUN)
 

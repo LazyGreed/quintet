@@ -4,9 +4,10 @@ Scope: `quintet-rt` (`runtime/`), the optional runtime that runs a worker role o
 a harness other than the coordinator's. Native-only installs do not use it.
 Statements come from reading the hardened code in `runtime/quintet_rt/`
 (`policy.py`, `supervisor.py`, `config.py`, `cli.py`, `adapters/`) and from the
-runtime unit tests (254 tests, fake adapter and offline fixtures; no live
-harness; the count was observed by the coordinator on an overlay of the five
-streams and not re-run by the reviewer). Where something was observed by running it, or is unverified, that is
+runtime unit tests (254 tests, OK, 18.5 s, fake adapter and offline fixtures; no live
+harness; run by the coordinator on the clean integration trial worktree combining
+s1 `4149f06`, s2a `a84a049`, s2b `e8ff4c6`, s3 `0d78437`, s4 `0cd8d00`
+(HEAD `23f0f6d`); not run by the reviewer). Where something was observed by running it, or is unverified, that is
 said. Architecture is in
 [runtime-architecture.md](runtime-architecture.md), open issues in
 [runtime-limitations.md](runtime-limitations.md).
