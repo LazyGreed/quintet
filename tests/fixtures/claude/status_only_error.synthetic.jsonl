@@ -1,0 +1,3 @@
+{"type":"system","subtype":"init","session_id":"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb","cwd":"/work","tools":["Glob","Grep","Read"],"mcp_servers":[],"model":"claude-test","permissionMode":"dontAsk","apiKeySource":"none","claude_code_version":"2.1.332"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"upstream gone"}]},"parent_tool_use_id":null,"session_id":"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb"}
+{"type":"result","subtype":"success","is_error":true,"session_id":"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb","result":"upstream gone","num_turns":1,"total_cost_usd":0.0123,"usage":{"input_tokens":120,"output_tokens":45,"cache_read_input_tokens":300,"cache_creation_input_tokens":7},"api_error_status":503}

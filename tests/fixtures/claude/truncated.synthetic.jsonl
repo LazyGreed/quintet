@@ -1,0 +1,3 @@
+{"type":"system","subtype":"init","session_id":"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb","cwd":"/work","tools":["Glob","Grep","Read"],"mcp_servers":[],"model":"claude-test","permissionMode":"dontAsk","apiKeySource":"none","claude_code_version":"2.1.332"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"working..."}]},"parent_tool_use_id":null,"session_id":"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb"}
+{"type":"assistant","message":{"content":[{"type":"te
