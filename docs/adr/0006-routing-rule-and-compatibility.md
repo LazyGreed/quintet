@@ -1,6 +1,8 @@
 # 0006. A role uses the runtime only when it differs from the coordinator
 
-Status: accepted
+## Status
+
+Accepted, 2026-11-29.
 
 ## Context
 
@@ -36,3 +38,11 @@ combinations. Every one validates and routes.
   when routing is active. The Antigravity rules budget (24,000 bytes) has a
   10-byte margin in the observed case; see
   [compatibility](../runtime-compatibility.md).
+
+## Alternatives considered
+
+- **Route every role through the runtime.** Not chosen. Most users run Quintet on a single harness with native subagents, and the runtime must not change that path.
+
+## Related
+
+[Runtime guide](../../runtime/README.md), [Runtime compatibility](../runtime-compatibility.md)

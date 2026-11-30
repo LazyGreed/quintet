@@ -1,6 +1,8 @@
 # 0002. Role permissions come from a bubblewrap sandbox that fails closed
 
-Status: accepted
+## Status
+
+Accepted, 2026-11-29.
 
 ## Context
 
@@ -43,3 +45,13 @@ lists) are added where the harness supports them, as defense in depth.
   dispatch against the claims of other active write sessions (stored under
   `<git common dir>/quintet-rt/`), and an empty `--owned` is refused for a
   write role. Inside a session it is advisory.
+
+## Alternatives considered
+
+- **Rely on harness tool limits and role instructions alone.** Not chosen. Harnesses differ in how they express tool limits, and some limits are only prompts or advisory settings. A boundary that depends on a model following instructions is not a boundary. These limits are kept as defense in depth.
+- **A configurable access level per role.** Not chosen. Access is fixed per role.
+- **An unsandboxed fallback or an override flag.** Not chosen. Without a working sandbox the result is `BLOCKED`.
+
+## Related
+
+[Runtime security](../runtime-security.md), [Runtime architecture](../runtime-architecture.md)

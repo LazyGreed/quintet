@@ -1,6 +1,8 @@
 # 0005. Antigravity CLI inside the sandbox authenticates with an API key only
 
-Status: accepted
+## Status
+
+Accepted, 2026-11-29.
 
 ## Context
 
@@ -27,3 +29,12 @@ evaluated.
   account the user logs in with interactively.
 - Live Antigravity checks were not completed. See
   [testing](../runtime-testing-and-benchmarks.md).
+
+## Alternatives considered
+
+- **Make the OS keyring reachable inside the sandbox.** Not chosen. It would mean exposing the host session bus or the user's credential store to the worker.
+- **Use `agy acp` (a server mode) as the transport.** A possible future transport. It is not implemented or evaluated.
+
+## Related
+
+[Runtime compatibility](../runtime-compatibility.md), [Runtime testing and benchmarks](../runtime-testing-and-benchmarks.md)

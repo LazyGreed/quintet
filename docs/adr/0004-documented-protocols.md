@@ -1,6 +1,8 @@
 # 0004. Drive harnesses through documented protocols, not terminal scraping
 
-Status: accepted
+## Status
+
+Accepted, 2026-11-29.
 
 ## Context
 
@@ -39,3 +41,12 @@ Provider output is also kept in `raw.jsonl`.
   in `probe()`. `doctor` reports an older or unparseable version as not usable
   and `dispatch_ready` false; `dispatch` does not probe and does not refuse an
   older binary.
+
+## Alternatives considered
+
+- **Parse the terminal UI.** Not chosen. It breaks on cosmetic changes and cannot separate a refusal from a crash.
+- **Send prompts through argv or pty keystrokes.** Not chosen. The prompt goes over the documented protocol (stdin).
+
+## Related
+
+[Runtime architecture](../runtime-architecture.md), [Runtime compatibility](../runtime-compatibility.md)

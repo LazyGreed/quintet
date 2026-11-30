@@ -1,6 +1,8 @@
 # 0003. Per-session scratch credential home with guarded writeback
 
-Status: accepted
+## Status
+
+Accepted, 2026-11-29.
 
 ## Context
 
@@ -39,3 +41,12 @@ own-branch write-back or `HEAD` restore (which is reported as class `unknown`).
   `quintet-rt resume` returns BLOCKED.
 - `account` is a path the operator trusts. Project config can set it; see
   [limitations](../runtime-limitations.md).
+
+## Alternatives considered
+
+- **Expose the real `$HOME` to the worker.** Not chosen. It would also expose SSH keys, other harnesses' logins and shell history.
+- **Discard credential changes at the end of a session.** Not chosen. Some harnesses refresh OAuth tokens during a session, and a refresh that is thrown away forces a new login.
+
+## Related
+
+[Runtime security](../runtime-security.md), [Runtime limitations](../runtime-limitations.md)

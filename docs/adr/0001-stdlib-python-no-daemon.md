@@ -1,6 +1,8 @@
 # 0001. Standard-library Python, no daemon
 
-Status: accepted
+## Status
+
+Accepted, 2026-11-29.
 
 ## Context
 
@@ -29,3 +31,13 @@ library or `quintet_rt`, and parse them with Python 3.8 grammar.
   dead supervisor frees them. This needs a local filesystem with `flock`.
 - Python 3.8 syntax is checked statically. The code has not been run on a 3.8
   interpreter (see [testing](../runtime-testing-and-benchmarks.md)).
+
+## Alternatives considered
+
+- **A long-running service.** Not chosen. It would need a port, socket or service manager to install, secure and restart.
+- **A foreground process tied to the coordinator's session.** Not chosen. The runtime must keep working after the coordinator's own session ends or is restarted.
+- **Third-party Python packages or a build step.** Not chosen. The installer targets machines that already have `python3` and a shell, and Quintet has no build step.
+
+## Related
+
+[Runtime architecture](../runtime-architecture.md), [Runtime testing and benchmarks](../runtime-testing-and-benchmarks.md)

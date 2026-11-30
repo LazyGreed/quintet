@@ -1,6 +1,8 @@
 # 0007. Recursion guard: QUINTET_WORKER and QUINTET_SESSION_DIR
 
-Status: accepted
+## Status
+
+Accepted, 2026-11-29.
 
 ## Context
 
@@ -23,3 +25,12 @@ worker not to delegate or run `quintet-rt`. `doctor` reports `in_worker`.
   state directory was not tested.
 - Only runtime-launched workers carry the variable. Native subagents started by
   the host do not, so the guard does not cover them.
+
+## Alternatives considered
+
+- **No guard.** Not chosen. A worker that can run `quintet-rt dispatch` can spawn more workers on other accounts and models, outside the coordinator's plan and budget.
+- **A sandbox rule instead of a CLI check.** The guard is a check in the `quintet-rt` CLI, not a sandbox rule (see Consequences).
+
+## Related
+
+[Runtime security](../runtime-security.md), [Runtime guide](../../runtime/README.md)
