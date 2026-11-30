@@ -65,7 +65,9 @@ compares the private refs with the copy it started from:
   skipped and an `unknown` error says so; the commits stay in the object store.
 - Any other created, modified or deleted ref is discarded and reported as a
   `policy_violation` error. The session then ends `failed` even if the harness
-  reported success.
+  reported success. The same holds when the own-branch write-back is skipped
+  or fails, or the `HEAD` restore fails: those are reported as `unknown` errors
+  but also end a would-be `completed` session `failed`.
 - `HEAD` is read with `lstat` and `O_NOFOLLOW`. If the worker replaced it with
   a link or directory, or re-aimed a symbolic `HEAD`, the supervisor writes the
   dispatch-time content to `HEAD.qrt.tmp` and `os.replace`s it over `HEAD`, and
@@ -228,9 +230,12 @@ boundary is the sandbox for all four ([ADR 0002](adr/0002-bwrap-sandbox-fail-clo
 3. Finish: kill stragglers in the process group, audit the private refs and write
    back the own branch (above), write back changed credential files
    ([ADR 0003](adr/0003-scratch-credential-home.md)), append `session.finished`,
-   set the terminal status. A `policy_violation` turns `completed` into
-   `failed`. The terminal event is always written, even after an adapter
-   exception.
+   set the terminal status. A git-ref violation turns `completed` into
+   `failed`. So does a failed or skipped own-branch write-back or `HEAD`
+   restore: these are emitted as class `unknown` but still mark the session
+   violated. A refused credential writeback is only recorded as a
+   `policy_violation` error event and leaves the status unchanged. The terminal
+   event is always written, even after an adapter exception.
 
 ## Cancel, timeout, crash, reconcile
 
@@ -262,8 +267,8 @@ boundary is the sandbox for all four ([ADR 0002](adr/0002-bwrap-sandbox-fail-clo
 | `unsupported` | Unknown model, unsupported effort, or a request the harness rejects as invalid |
 | `sandbox` | The harness reported a sandbox error (the Codex adapter maps `sandboxError` to it) |
 | `timeout`, `crash` | Runtime-detected, see above |
-| `policy_violation` | The worker or supervisor broke a policy: a ref other than the own branch changed, `HEAD` was re-aimed, a credential writeback was refused, a `Blocked` refusal inside the supervisor, or an adapter reported that the harness waited for a permission the runtime cannot grant or did not apply the requested policy (Antigravity `WAITING`, the Codex `thread/start` check). A git-ref violation (own-branch rule) ends a session `failed` if it would have been `completed`; a refused credential writeback is only recorded and leaves the status unchanged |
-| `unknown` | Anything else, including a skipped own-branch write-back and an adapter exception; adapters infer class from provider text, so a reworded message can land here |
+| `policy_violation` | The worker or supervisor broke a policy: a ref other than the own branch changed, `HEAD` was re-aimed, a credential writeback was refused, a `Blocked` refusal inside the supervisor, or an adapter reported that the harness waited for a permission the runtime cannot grant or did not apply the requested policy (Antigravity `WAITING`, the Codex `thread/start` check). A git-ref violation (own-branch rule) ends a session `failed` if it would have been `completed`; a refused credential writeback is only recorded and leaves the status unchanged. Not every `policy_violation` error changes the status |
+| `unknown` | Anything else, including a skipped or failed own-branch write-back or `HEAD` restore (these still end a would-be `completed` session `failed`) and an adapter exception; adapters infer class from provider text, so a reworded message can land here |
 
 BLOCKED (exit 3) is separate from these: it is a refusal before a session
 exists, reported on stdout as `{"status":"blocked","reason":...}`.

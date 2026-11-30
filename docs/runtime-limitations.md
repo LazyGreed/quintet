@@ -35,7 +35,8 @@ development host; see [runtime-security.md](runtime-security.md).
    Git-ref isolation gives the worker a private copy of `refs/` and `logs/`
    and writes back only its own branch, by compare-and-swap with
    `git update-ref`. Any other ref change is discarded and the session ends
-   `failed` with `policy_violation`. It does not limit what is committed to
+   `failed` with `policy_violation` (a failed or skipped own-branch write-back or
+   `HEAD` restore also ends it `failed`). It does not limit what is committed to
    the own branch, and the object store is shared so a worker can add objects.
    The reflog copy is discarded and not audited. The ownership gates check
    the commits afterward. Felix needs a linked worktree. (code)
@@ -73,11 +74,14 @@ development host; see [runtime-security.md](runtime-security.md).
    `MIN_VERSION`) makes `doctor` report not ready. When the harness binary is
    not on `PATH`, the adapters return `binary: null` and no `usable` field, so
    the role is still counted ready; the gap shows only in the `binary` field.
+   This holds for codex and agy too: their `probe()` returns `binary: None` and
+   `auth: "missing"` with no `usable` field, and `cli.py` treats only
+   `usable is False` as not ready (the `auth` value does not affect readiness).
    By code read, `dispatch` with an absent binary is refused with `Blocked`
    (exit 3): `validate_spec` (`supervisor.py`) builds the adapter argv and
    refuses an executable that is not found, and the codex and agy `argv_env`
    raise `Blocked` when the binary is not on `PATH`. `doctor` still reports
-   `dispatch_ready` true for claude and pi. Code-read, not run. (code)
+   `dispatch_ready` true for claude, pi, codex and agy. Code-read, not run. (code)
 9. **`MIN_VERSION` is enforced by `doctor` only.** The minimums (claude
    2.1.259, codex 0.172.0, agy 1.5.20) are checked in each adapter's `probe()`.
    `dispatch` does not probe, so an older binary starts and fails or misbehaves

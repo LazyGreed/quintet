@@ -24,8 +24,9 @@ without following symlinks, valid JSON when named `*.json`, and the destination
 is not a symlink or special file. The write is a temp file plus atomic rename.
 Refusals become `error` events of class `policy_violation` (the earlier
 spelling `policy` is still accepted on input). A refusal does not by itself fail
-the session: a session that would have been `completed` stays `completed`. Only a
-git-ref violation ends a session `failed`.
+the session: a session that would have been `completed` stays `completed`. Only the
+git-ref audit ends a session `failed`: a git-ref violation, or a failed or skipped
+own-branch write-back or `HEAD` restore (which is reported as class `unknown`).
 
 ## Consequences
 
