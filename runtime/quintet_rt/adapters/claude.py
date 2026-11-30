@@ -18,6 +18,7 @@ call: logged-out config dir). Everything else under tests/fixtures/claude is han
 SDK message types.
 """
 import json
+import math
 import os
 import re
 import shutil
@@ -39,6 +40,17 @@ EXIT_WAIT = 10.0  # seconds to let claude exit after the result and stdin EOF
 VERSION_RE = re.compile(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.]+)?)")
 SESSION_NS = uuid.UUID("5e1d4c1c-6b0e-4a54-9a0c-0f8f3b7a2c11")
 
+MAX_COUNT = 2 ** 63 - 1  # largest token counter accepted from a provider record (SQLite/JSON safe)
+
+
+def _vocab(preferred, legacy):
+    """Error class name from the core vocabulary: `preferred` when the core knows it, else its legacy name."""
+    return preferred if preferred in events.ERROR_CLASSES else legacy
+
+
+UNKNOWN = _vocab("unknown", "other")
+POLICY_VIOLATION = _vocab("policy_violation", "policy")
+
 # SDKAssistantMessageError values (docs) -> normalized error classes.
 ERROR_FIELD_CLASS = {
     "authentication_failed": "auth", "oauth_org_not_allowed": "auth", "cloud_credential_error": "auth",
@@ -46,7 +58,12 @@ ERROR_FIELD_CLASS = {
     "rate_limit": "rate_limit",
     "overloaded": "unavailable", "server_error": "unavailable",
     "model_not_found": "unsupported",
-    "invalid_request": "other", "max_output_tokens": "other", "unknown": "other",
+    "invalid_request": UNKNOWN, "max_output_tokens": UNKNOWN, "unknown": UNKNOWN,
+}
+# SDKResultMessage error subtypes (structured, so they outrank message text).
+SUBTYPE_CLASS = {
+    "error_max_turns": UNKNOWN, "error_during_execution": UNKNOWN, "error_max_structured_output_retries": UNKNOWN,
+    "error_max_budget_usd": "quota",
 }
 TEXT_PATTERNS = (
     ("auth", re.compile(r"not logged in|/login|invalid api key|authentication|unauthori[sz]ed|oauth", re.I)),
@@ -56,8 +73,9 @@ TEXT_PATTERNS = (
 )
 
 
-def classify(error_field=None, status=None, text=None):
-    """Error class from (assistant `error` field, HTTP status, message text), most specific source first."""
+def classify(error_field=None, status=None, text=None, subtype=None):
+    """Error class from structured fields first (assistant `error` field, HTTP status, result subtype); message
+    text is only a last resort and anything unrecognised is `unknown`. The result is always a core class."""
     if error_field in ERROR_FIELD_CLASS:
         return ERROR_FIELD_CLASS[error_field]
     if isinstance(status, int) and not isinstance(status, bool):
@@ -69,18 +87,74 @@ def classify(error_field=None, status=None, text=None):
             return "rate_limit"
         if status >= 500:
             return "unavailable"
+    if subtype in SUBTYPE_CLASS:
+        return SUBTYPE_CLASS[subtype]
     for cls, rx in TEXT_PATTERNS:
         if text and rx.search(text):
             return cls
-    return "other"
+    return UNKNOWN
+
+
+def _vtuple(v):
+    m = re.match(r"(\d+)\.(\d+)\.(\d+)", v or "")
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def version_gate(version):
+    """Probe fields for MIN_VERSION: {"usable": True} or {"usable": False, "class": "unsupported", "reason": ...}.
+    Numeric major.minor.patch comparison (2.1.1000 > 2.1.259); a prerelease suffix is ignored. A version that
+    cannot be determined fails closed, because the hardening flags only exist from MIN_VERSION on."""
+    cur, need = _vtuple(version), _vtuple(MIN_VERSION)
+    if cur is None:
+        return {"usable": False, "class": "unsupported",
+                "reason": "claude version could not be determined (need >= %s)" % MIN_VERSION}
+    if cur < need:
+        return {"usable": False, "class": "unsupported",
+                "reason": "claude %s is older than the required minimum %s" % (version, MIN_VERSION)}
+    return {"usable": True}
+
+
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
 def _iso(epoch):
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+    """UTC timestamp, or None for anything gmtime cannot represent (inf, nan, huge, negative, non-number)."""
+    if not _is_num(epoch):
+        return None
+    try:
+        if not math.isfinite(epoch) or epoch < 0:
+            return None
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
-def _int(v):
-    return v if isinstance(v, int) and not isinstance(v, bool) else 0
+def _iso_after(delay_ms):
+    if not _is_num(delay_ms):
+        return None
+    try:
+        return _iso(time.time() + delay_ms / 1000.0)
+    except (OverflowError, ValueError):
+        return None
+
+
+def _count(usage, key, bad):
+    """Non-negative int token counter from a provider record. Absent -> 0; invalid (bool, str, nan/inf, negative,
+    beyond int64) -> 0 and the key is appended to `bad` so the caller can report it."""
+    v = usage.get(key)
+    if v is None:
+        return 0
+    if _is_num(v):
+        try:
+            if isinstance(v, float) and not math.isfinite(v):
+                raise OverflowError
+            if 0 <= v <= MAX_COUNT:
+                return int(v)
+        except (OverflowError, ValueError):
+            pass
+    bad.append(key)
+    return 0
 
 
 def user_message(text):
@@ -123,7 +197,7 @@ class Adapter(base.Adapter):
         path = shutil.which(BINARY)
         out = {"binary": path, "version": None, "auth": "unknown"}
         if not path:
-            return out
+            return out  # no binary: the core reports it as not installed; there is nothing to call usable
         try:
             r = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, timeout=15, universal_newlines=True,
@@ -137,6 +211,7 @@ class Adapter(base.Adapter):
             out["auth"] = "ok" if os.path.getsize(os.path.join(cfg, ".credentials.json")) > 0 else "missing"
         except OSError:
             out["auth"] = "missing"
+        out.update(version_gate(out["version"]))
         return out
 
     # ---- argv / env ---------------------------------------------------------------------------------------
@@ -204,12 +279,15 @@ class Adapter(base.Adapter):
             emit.raw(line)
             try:
                 msg = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):  # RecursionError: absurdly nested JSON
                 continue
             if not isinstance(msg, dict):
                 continue
             try:
                 self.handle(proc, msg, emit, st)
+            except (ArithmeticError, RecursionError):  # numeric garbage that slipped past the field parsers
+                emit({"type": "error", "class": UNKNOWN, "message": "malformed numeric value in a provider record",
+                      "retry_at": None})
             except (KeyError, TypeError, ValueError, AttributeError):
                 continue  # a malformed provider record must not kill the session
             if st["result"] is not None:
@@ -237,9 +315,8 @@ class Adapter(base.Adapter):
         elif t == "rate_limit_event":
             info = msg.get("rate_limit_info") or {}
             if info.get("status") == "rejected":
-                reset = info.get("resetsAt")
                 emit({"type": "error", "class": "rate_limit", "message": "rate limit reached",
-                      "retry_at": _iso(reset) if isinstance(reset, (int, float)) and not isinstance(reset, bool) else None})
+                      "retry_at": _iso(info.get("resetsAt"))})
         elif t == "control_request":
             self.deny_permission(proc, msg, emit)
         elif t == "result":
@@ -247,11 +324,10 @@ class Adapter(base.Adapter):
         # everything else (control_response, stream_event, unknown) is raw-only
 
     def retry_notice(self, msg, emit):
-        delay = msg.get("retry_delay_ms")
-        retry_at = _iso(time.time() + delay / 1000.0) if isinstance(delay, (int, float)) and not isinstance(delay, bool) else None
         status = msg.get("error_status")
         emit({"type": "error", "class": classify(msg.get("error"), status if isinstance(status, int) else None, None),
-              "message": "api retry %s/%s" % (msg.get("attempt"), msg.get("max_retries")), "retry_at": retry_at})
+              "message": "api retry %s/%s" % (msg.get("attempt"), msg.get("max_retries")),
+              "retry_at": _iso_after(msg.get("retry_delay_ms"))})
 
     def assistant(self, msg, emit, st):
         body = msg.get("message") or {}
@@ -295,16 +371,26 @@ class Adapter(base.Adapter):
     def result(self, msg, emit, st):
         usage = msg.get("usage")
         if isinstance(usage, dict):
+            bad = []
+            n_in, n_out = _count(usage, "input_tokens", bad), _count(usage, "output_tokens", bad)
+            cache = min(_count(usage, "cache_read_input_tokens", bad) + _count(usage, "cache_creation_input_tokens", bad),
+                        MAX_COUNT)
             cost = msg.get("total_cost_usd")
-            emit({"type": "usage", "input": _int(usage.get("input_tokens")), "output": _int(usage.get("output_tokens")),
-                  "cache": _int(usage.get("cache_read_input_tokens")) + _int(usage.get("cache_creation_input_tokens")),
-                  "cost_usd": cost if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None})
+            if cost is not None and not (_is_num(cost) and math.isfinite(cost) and cost >= 0):
+                bad.append("total_cost_usd")
+                cost = None
+            emit({"type": "usage", "input": n_in, "output": n_out, "cache": cache,
+                  "cost_usd": cost})
+            if bad:
+                emit({"type": "error", "class": UNKNOWN, "retry_at": None,
+                      "message": "malformed usage field(s) ignored: %s" % ", ".join(bad)})
         text = msg.get("result") if isinstance(msg.get("result"), str) else None
         # subtype can be "success" while is_error is true (observed for a logged-out config): is_error decides.
         failed = bool(msg.get("is_error")) or msg.get("subtype") not in (None, "success")
         if failed and st["err"] is None:
             status = msg.get("api_error_status")
-            emit({"type": "error", "class": classify(None, status if isinstance(status, int) else None, text),
+            emit({"type": "error", "class": classify(None, status if isinstance(status, int) else None, text,
+                                                     msg.get("subtype")),
                   "message": (text or str(msg.get("subtype") or msg.get("terminal_reason") or "error"))[:2000],
                   "retry_at": None})
         st["result"] = {"status": "failed" if failed else "completed", "result_text": text,

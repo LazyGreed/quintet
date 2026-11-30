@@ -15,6 +15,7 @@ Extensions, MCP, skills, prompt templates, context files and project-local confi
 `extension_ui_request` dialog should never appear; if one does it is answered `cancelled` (fail closed).
 """
 import json
+import math
 import os
 import re
 import shutil
@@ -27,6 +28,8 @@ from . import base
 from .. import events
 
 BINARY = "pi"
+MIN_VERSION = None  # no lower bound is verified: flags were only checked against 1.7.0, so none is enforced
+MAX_COUNT = 2 ** 63 - 1  # largest token counter accepted from a provider record (SQLite/JSON safe)
 READ_TOOLS = ("read", "grep", "find", "ls")
 WRITE_TOOLS = READ_TOOLS + ("edit", "write", "bash")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -40,6 +43,16 @@ SESSION_NS = uuid.UUID("0b5a1f0e-93d6-4a8f-b2c1-7a6f4e0d9c52")
 PROMPT_ID, STATE_ID = "qrt-prompt", "qrt-state"
 DIALOG_METHODS = ("select", "confirm", "input", "editor")
 
+
+
+def _vocab(preferred, legacy):
+    """Error class name from the core vocabulary: `preferred` when the core knows it, else its legacy name."""
+    return preferred if preferred in events.ERROR_CLASSES else legacy
+
+
+UNKNOWN = _vocab("unknown", "other")
+POLICY_VIOLATION = _vocab("policy_violation", "policy")
+
 TEXT_PATTERNS = (
     ("auth", re.compile(r"no api key|api key|unauthori[sz]ed|authentication|\b40[13]\b|oauth|not logged in|/login", re.I)),
     ("quota", re.compile(r"usage limit|quota|billing|credit balance|insufficient|payment", re.I)),
@@ -49,22 +62,74 @@ TEXT_PATTERNS = (
 
 
 def classify(text):
+    """Pi reports provider failures only as free text (`errorMessage`), so text is the sole signal here; anything
+    unrecognised is `unknown`. The result is always a core class."""
     for cls, rx in TEXT_PATTERNS:
         if text and rx.search(text):
             return cls
-    return "other"
+    return UNKNOWN
 
 
-def _num(v):
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
-def _int(v):
-    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+def _vtuple(v):
+    m = re.match(r"(\d+)\.(\d+)\.(\d+)", v or "")
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def version_gate(version):
+    """Probe fields for MIN_VERSION (see claude.base_version_gate); with no minimum every version is usable."""
+    if MIN_VERSION is None:
+        return {"usable": True}
+    cur, need = _vtuple(version), _vtuple(MIN_VERSION)
+    if cur is None:
+        return {"usable": False, "class": "unsupported",
+                "reason": "pi version could not be determined (need >= %s)" % MIN_VERSION}
+    if cur < need:
+        return {"usable": False, "class": "unsupported",
+                "reason": "pi %s is older than the required minimum %s" % (version, MIN_VERSION)}
+    return {"usable": True}
 
 
 def _iso(epoch):
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+    """UTC timestamp, or None for anything gmtime cannot represent (inf, nan, huge, negative, non-number)."""
+    if not _is_num(epoch):
+        return None
+    try:
+        if not math.isfinite(epoch) or epoch < 0:
+            return None
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _iso_after(delay_ms):
+    if not _is_num(delay_ms):
+        return None
+    try:
+        return _iso(time.time() + delay_ms / 1000.0)
+    except (OverflowError, ValueError):
+        return None
+
+
+def _count(usage, key, bad):
+    """Non-negative int token counter. Absent -> 0; invalid (bool, str, nan/inf, negative, beyond int64) -> 0 and
+    the key is appended to `bad` so the caller can report it."""
+    v = usage.get(key)
+    if v is None:
+        return 0
+    if _is_num(v):
+        try:
+            if isinstance(v, float) and not math.isfinite(v):
+                raise OverflowError
+            if 0 <= v <= MAX_COUNT:
+                return int(v)
+        except (OverflowError, ValueError):
+            pass
+    bad.append(key)
+    return 0
 
 
 def assistant_text(message):
@@ -88,7 +153,7 @@ class Adapter(base.Adapter):
         # carry Pi's session files forward, so it is not advertised. steer: the RPC `steer` command is wired in
         # steer(); the core has no caller for it yet.
         return {"resume": False, "steer": True, "interrupt": True, "usage": True,
-                "structured_errors": True, "min_version": None}
+                "structured_errors": True, "min_version": MIN_VERSION}
 
     def credential_spec(self):
         # auth.json only. models.json (custom providers) and settings.json are NOT copied: models.json may hold
@@ -127,6 +192,7 @@ class Adapter(base.Adapter):
             out["auth"] = "ok" if os.path.getsize(os.path.join(cfg, "auth.json")) > 2 else "missing"
         except OSError:
             out["auth"] = "missing"
+        out.update(version_gate(out["version"]))
         return out
 
     # ---- argv / env ---------------------------------------------------------------------------------------
@@ -191,18 +257,21 @@ class Adapter(base.Adapter):
                 and self._send(proc, {"id": STATE_ID, "type": "get_state"})):
             return None
         st = {"native": None, "want": want, "started": False, "last": None, "text": None, "err_emitted": False,
-              "tools": {}, "usage": [0, 0, 0, 0.0], "saw_usage": False, "result": None}
+              "tools": {}, "usage": [0, 0, 0, 0.0], "saw_usage": False, "usage_err": False, "result": None}
         for line in proc.stdout:
             line = line.rstrip("\r\n")
             emit.raw(line)
             try:
                 msg = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):  # RecursionError: absurdly nested JSON
                 continue
             if not isinstance(msg, dict):
                 continue
             try:
                 self.handle(proc, msg, emit, st, cancel_event)
+            except (ArithmeticError, RecursionError):  # numeric garbage that slipped past the field parsers
+                emit({"type": "error", "class": UNKNOWN, "message": "malformed numeric value in a provider record",
+                      "retry_at": None})
             except (KeyError, TypeError, ValueError, AttributeError):
                 continue
             if st["result"] is not None:
@@ -253,7 +322,7 @@ class Adapter(base.Adapter):
             delay = msg.get("delayMs")
             emit({"type": "error", "class": classify(str(msg.get("errorMessage") or "")),
                   "message": "auto retry %s/%s: %s" % (msg.get("attempt"), msg.get("maxAttempts"), msg.get("errorMessage")),
-                  "retry_at": _iso(time.time() + delay / 1000.0) if isinstance(delay, (int, float)) and not isinstance(delay, bool) else None})
+                  "retry_at": _iso_after(delay)})
         elif t == "auto_retry_end":
             if msg.get("success") is False:
                 self.error_once(emit, st, str(msg.get("finalError") or "retries exhausted"))
@@ -292,11 +361,25 @@ class Adapter(base.Adapter):
         u = message.get("usage")
         if isinstance(u, dict):
             st["saw_usage"] = True
+            bad = []
             cost = u.get("cost")
-            st["usage"][0] += _int(u.get("input"))
-            st["usage"][1] += _int(u.get("output"))
-            st["usage"][2] += _int(u.get("cacheRead")) + _int(u.get("cacheWrite"))
-            st["usage"][3] += _num(cost.get("total")) if isinstance(cost, dict) else 0.0
+            total = cost.get("total") if isinstance(cost, dict) else None
+            if total is not None and not (_is_num(total) and math.isfinite(total) and total >= 0):
+                bad.append("cost.total")
+                total = None
+            st["usage"][0] = min(st["usage"][0] + _count(u, "input", bad), MAX_COUNT)
+            st["usage"][1] = min(st["usage"][1] + _count(u, "output", bad), MAX_COUNT)
+            st["usage"][2] = min(st["usage"][2] + _count(u, "cacheRead", bad) + _count(u, "cacheWrite", bad), MAX_COUNT)
+            if total is not None:
+                new = st["usage"][3] + total
+                if math.isfinite(new):
+                    st["usage"][3] = new
+                else:
+                    bad.append("cost.total")
+            if bad and not st["usage_err"]:
+                st["usage_err"] = True  # once per session, not per message
+                emit({"type": "error", "class": UNKNOWN, "retry_at": None,
+                      "message": "malformed usage field(s) ignored: %s" % ", ".join(bad)})
 
     def final_error(self, emit, st):
         last = st["last"] or {}

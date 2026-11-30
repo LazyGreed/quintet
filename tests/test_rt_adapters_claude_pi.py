@@ -19,6 +19,9 @@ from quintet_rt import adapters, events, policy  # noqa: E402
 from quintet_rt.adapters import base, claude, pi  # noqa: E402
 
 FIX = os.path.join(ROOT, "tests", "fixtures")
+# The core vocabulary is owned by the core; adapters emit the preferred names and fall back to the legacy ones.
+UNKNOWN = "unknown" if "unknown" in events.ERROR_CLASSES else "other"
+INT64 = 2 ** 63 - 1
 PROMPT = "PROMPT-CANARY-7f3a do the thing"
 WRITE_TOOL_NAMES = ("Edit", "Write", "Bash", "NotebookEdit", "edit", "write", "bash")
 HOST_SECRETS = {"ANTHROPIC_API_KEY": "sk-ant-secret", "OPENAI_API_KEY": "sk-openai-secret", "GITHUB_TOKEN": "ghp_secret",
@@ -350,9 +353,9 @@ class ClaudeEventTests(unittest.TestCase):
         self.assertEqual(c(None, 529), "unavailable")
         self.assertEqual(c(None, None, "Please run /login"), "auth")
         self.assertEqual(c(None, None, "weekly usage limit reached"), "quota")
-        self.assertEqual(c(None, None, "something odd"), "other")
-        self.assertEqual(c("never-seen-before"), "other")
-        self.assertIn(c(None, True), ("other",))  # bool is not a status code
+        self.assertEqual(c(None, None, "something odd"), UNKNOWN)
+        self.assertEqual(c("never-seen-before"), UNKNOWN)
+        self.assertEqual(c(None, True), UNKNOWN)  # bool is not a status code
 
     def test_malformed_lines_are_skipped_but_kept_raw(self):
         proc, em, res = run_fixture(self.a, "claude", "malformed.synthetic.jsonl")
@@ -516,6 +519,118 @@ class PiEventTests(unittest.TestCase):
         self.assertEqual(proc.stdin.writes, [])
 
 
+def lines(*records):
+    return [r if isinstance(r, str) else json.dumps(r) for r in records]
+
+
+def drive_lines(adapter, recs, sp=None):
+    proc, em = FakeProc([l + "\n" for l in lines(*recs)]), Emit()
+    res = adapter.drive(proc, sp or spec(), em, threading.Event())
+    return proc, em, res
+
+
+CL_INIT = {"type": "system", "subtype": "init", "session_id": "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb"}
+
+
+def cl_result(**kw):
+    d = {"type": "result", "subtype": "success", "is_error": False, "result": "ok",
+         "usage": {"input_tokens": 1, "output_tokens": 2}}
+    d.update(kw)
+    return json.dumps(d)
+
+
+class NumericRobustnessTests(unittest.TestCase):
+    """Provider numbers can be inf/nan/huge (JSON allows 1e999 and Python parses it to inf): never crash."""
+
+    def assert_finite_usage(self, u):
+        for f in ("input", "output", "cache"):
+            self.assertTrue(0 <= u[f] <= INT64, (f, u[f]))
+        if u["cost_usd"] is not None:
+            self.assertTrue(0 <= u["cost_usd"] < float("inf"))
+
+    def test_claude_huge_and_nonfinite_usage_is_normalized(self):
+        rec = cl_result(usage={"input_tokens": 10 ** 30, "output_tokens": 1e999, "cache_read_input_tokens": -5,
+                               "cache_creation_input_tokens": float("nan")}, total_cost_usd=1e999)
+        _, em, res = drive_lines(claude.Adapter(), [CL_INIT, rec.replace("Infinity", "1e999")])
+        (u,) = em.of("usage")
+        self.assert_finite_usage(u)
+        self.assertEqual((u["output"], u["cache"]), (0, 0))
+        (err,) = em.of("error")
+        self.assertEqual(err["class"], UNKNOWN)
+        self.assertIn("usage", err["message"])
+        self.assertEqual(res["status"], "completed")  # a bad counter does not fail the run
+
+    def test_claude_oversized_epoch_and_delay_give_no_retry_at(self):
+        recs = [CL_INIT,
+                '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1e999}}',
+                '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1e20}}',
+                '{"type":"system","subtype":"api_retry","error":"overloaded","attempt":1,"max_retries":2,"retry_delay_ms":1e999}',
+                '{"type":"system","subtype":"api_retry","error":"overloaded","attempt":1,"max_retries":2,"retry_delay_ms":1e300}',
+                cl_result()]
+        _, em, res = drive_lines(claude.Adapter(), recs)
+        errs = em.of("error")
+        self.assertEqual([e["class"] for e in errs], ["rate_limit", "rate_limit", "unavailable", "unavailable"])
+        self.assertEqual([e["retry_at"] for e in errs], [None] * 4)
+        self.assertEqual(res["status"], "completed")
+
+    def test_claude_absurdly_nested_record_does_not_crash(self):
+        _, em, res = drive_lines(claude.Adapter(), [CL_INIT, "[" * 200000, cl_result()])
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(len(em.raws), 3)
+
+    def test_claude_unexpected_arithmetic_error_in_handler_becomes_error_event(self):
+        a = claude.Adapter()
+        with mock.patch.object(claude.Adapter, "assistant", side_effect=OverflowError("boom")):
+            _, em, res = drive_lines(a, [CL_INIT, '{"type":"assistant","message":{"content":[]}}', cl_result()])
+        self.assertEqual([e["class"] for e in em.of("error")], [UNKNOWN])
+        self.assertEqual(res["status"], "completed")
+
+    def pi_msg(self, usage, **kw):
+        m = {"role": "assistant", "content": [{"type": "text", "text": "hi"}], "stopReason": "stop", "usage": usage}
+        m.update(kw)
+        return {"type": "message_end", "message": m}
+
+    def pi_run(self, *middle):
+        return [{"id": "qrt-state", "type": "response", "command": "get_state", "success": True,
+                 "data": {"sessionId": "pi-sess-123"}}, {"type": "agent_start"}] + list(middle) + [
+            {"type": "agent_end", "messages": [], "willRetry": False}, {"type": "agent_settled", "aborted": False}]
+
+    def test_pi_infinite_nan_and_huge_usage_is_normalized(self):
+        raw = ('{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"hi"}],'
+               '"stopReason":"stop","usage":{"input":1e999,"output":1e30,"cacheRead":NaN,"cacheWrite":-3,'
+               '"cost":{"total":1e999}}}}')
+        _, em, res = drive_lines(pi.Adapter(), self.pi_run(raw))
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["result_text"], "hi")
+        (u,) = em.of("usage")
+        self.assert_finite_usage(u)
+        self.assertEqual((u["input"], u["cache"]), (0, 0))
+        errs = em.of("error")
+        self.assertEqual([e["class"] for e in errs], [UNKNOWN])
+        self.assertIn("usage", errs[0]["message"])
+
+    def test_pi_accumulated_usage_cannot_overflow(self):
+        big = {"input": INT64, "output": 1, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 1e308}}
+        _, em, res = drive_lines(pi.Adapter(), self.pi_run(self.pi_msg(big), self.pi_msg(big)))
+        (u,) = em.of("usage")
+        self.assert_finite_usage(u)
+        self.assertEqual(res["status"], "completed")
+
+    def test_pi_oversized_retry_delay_gives_no_retry_at(self):
+        recs = self.pi_run('{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":1e999,"errorMessage":"529 overloaded"}',
+                           '{"type":"auto_retry_start","attempt":2,"maxAttempts":3,"delayMs":1e300,"errorMessage":"529 overloaded"}',
+                           self.pi_msg({"input": 1, "output": 1}))
+        _, em, res = drive_lines(pi.Adapter(), recs)
+        self.assertEqual([(e["class"], e["retry_at"]) for e in em.of("error")], [("unavailable", None)] * 2)
+        self.assertEqual(res["status"], "completed")
+
+    def test_pi_unexpected_arithmetic_error_in_handler_becomes_error_event(self):
+        with mock.patch.object(pi.Adapter, "message_end", side_effect=OverflowError("boom")):
+            _, em, res = drive_lines(pi.Adapter(), self.pi_run(self.pi_msg({"input": 1})))
+        self.assertEqual([e["class"] for e in em.of("error")], [UNKNOWN])
+        self.assertIsNotNone(res)  # settled still arrives; no crash
+
+
 CLAUDE_CHILD = r'''
 import json, sys
 json.loads(sys.stdin.readline())
@@ -606,14 +721,14 @@ class ProbeTests(unittest.TestCase):
     def test_claude_probe_parses_version_and_auth(self):
         out, bindir = self.probe(claude.Adapter(), "claude", 'echo "2.1.332 (Claude Code)"', "CLAUDE_CONFIG_DIR",
                                  ".credentials.json", True)
-        self.assertEqual(out, {"binary": os.path.join(bindir, "claude"), "version": "2.1.332", "auth": "ok"})
+        self.assertEqual(out, {"binary": os.path.join(bindir, "claude"), "version": "2.1.332", "auth": "ok", "usable": True})
         out, _ = self.probe(claude.Adapter(), "claude", 'echo "2.1.332 (Claude Code)"', "CLAUDE_CONFIG_DIR",
                             ".credentials.json", False)
         self.assertEqual(out["auth"], "missing")
 
     def test_pi_probe_parses_version_and_auth(self):
         out, bindir = self.probe(pi.Adapter(), "pi", 'echo "1.7.0"', "PI_CODING_AGENT_DIR", "auth.json", True)
-        self.assertEqual(out, {"binary": os.path.join(bindir, "pi"), "version": "1.7.0", "auth": "ok"})
+        self.assertEqual(out, {"binary": os.path.join(bindir, "pi"), "version": "1.7.0", "auth": "ok", "usable": True})
         out, _ = self.probe(pi.Adapter(), "pi", 'echo "1.7.0"', "PI_CODING_AGENT_DIR", "auth.json", False)
         self.assertEqual(out["auth"], "missing")
 
@@ -622,6 +737,35 @@ class ProbeTests(unittest.TestCase):
         self.assertIsNone(out["version"])
         out, _ = self.probe(pi.Adapter(), "pi", "exit 3", "PI_CODING_AGENT_DIR", "auth.json", True)
         self.assertIsNone(out["version"])
+
+    def test_claude_below_min_version_is_unusable_unsupported(self):
+        for ver in ("2.1.258", "2.0.999", "1.99.99"):
+            out, _ = self.probe(claude.Adapter(), "claude", 'echo "%s (Claude Code)"' % ver, "CLAUDE_CONFIG_DIR",
+                                ".credentials.json", True)
+            self.assertEqual(out["version"], ver)
+            self.assertIs(out["usable"], False, ver)
+            self.assertEqual(out["class"], "unsupported", ver)
+            self.assertIn(claude.MIN_VERSION, out["reason"])
+            self.assertEqual(out["auth"], "ok")  # still reported
+
+    def test_claude_min_and_newer_versions_are_usable_numeric_compare(self):
+        for ver in ("2.1.259", "2.1.332", "2.1.1000", "2.2.0", "10.0.0"):  # 2.1.1000 > 2.1.259 numerically, not lexically
+            out, _ = self.probe(claude.Adapter(), "claude", 'echo "%s"' % ver, "CLAUDE_CONFIG_DIR", ".credentials.json", True)
+            self.assertIs(out["usable"], True, ver)
+            self.assertNotIn("class", out)
+
+    def test_claude_undeterminable_version_fails_closed(self):
+        out, _ = self.probe(claude.Adapter(), "claude", 'echo "no digits here"', "CLAUDE_CONFIG_DIR", ".credentials.json", True)
+        self.assertIs(out["usable"], False)
+        self.assertEqual(out["class"], "unsupported")
+
+    def test_pi_has_no_enforced_minimum_so_unparsable_version_stays_usable(self):
+        self.assertIsNone(pi.Adapter().capabilities()["min_version"])
+        out, _ = self.probe(pi.Adapter(), "pi", 'echo "0.0.1"', "PI_CODING_AGENT_DIR", "auth.json", True)
+        self.assertIs(out["usable"], True)
+
+    def test_min_version_in_capabilities_matches_enforced_constant(self):
+        self.assertEqual(claude.Adapter().capabilities()["min_version"], claude.MIN_VERSION)
 
     def test_probe_never_sends_a_prompt(self):
         with tempfile.TemporaryDirectory() as d:
@@ -636,6 +780,60 @@ class ProbeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"PATH": d}):
             for a in (claude.Adapter(), pi.Adapter()):
                 self.assertEqual(a.probe(), {"binary": None, "version": None, "auth": "unknown"})
+
+
+class StructuredClassTests(unittest.TestCase):
+    """Every error event carries a class chosen by the adapter from structured fields; text is a last resort."""
+
+    def classes(self, adapter, harness):
+        out = []
+        for name in sorted(os.listdir(os.path.join(FIX, harness))):
+            if name.endswith(".jsonl"):
+                _, em, _ = run_fixture(adapter, harness, name)
+                out += [(name, e["class"]) for e in em.of("error")]
+        return out
+
+    def test_every_fixture_error_has_a_core_vocabulary_class(self):
+        for adapter, harness in ((claude.Adapter(), "claude"), (pi.Adapter(), "pi")):
+            got = self.classes(adapter, harness)
+            self.assertTrue(got)
+            for name, cls in got:
+                self.assertIn(cls, events.ERROR_CLASSES, name)
+
+    def test_unknown_is_named_unknown_not_other_when_core_knows_it(self):
+        if "unknown" not in events.ERROR_CLASSES:
+            self.skipTest("core vocabulary has no `unknown` yet; adapters fall back to `other`")
+        self.assertEqual(claude.classify(None, None, "nothing recognisable"), "unknown")
+        self.assertEqual(pi.classify("nothing recognisable"), "unknown")
+
+    def test_claude_http_status_beats_misleading_text(self):
+        rec = cl_result(is_error=True, result="please retry, network rate limit blah", api_error_status=401)
+        _, em, _ = drive_lines(claude.Adapter(), [CL_INIT, rec])
+        self.assertEqual([e["class"] for e in em.of("error")], ["auth"])
+
+    def test_claude_result_subtype_beats_misleading_text(self):
+        rec = cl_result(subtype="error_max_turns", is_error=True, result="Not logged in, rate limit, 529 overloaded")
+        _, em, res = drive_lines(claude.Adapter(), [CL_INIT, rec])
+        self.assertEqual([e["class"] for e in em.of("error")], [UNKNOWN])
+        self.assertEqual(res["status"], "failed")
+
+    def test_claude_assistant_error_field_beats_misleading_text(self):
+        asst = {"type": "assistant", "message": {"content": [{"type": "text", "text": "Please run /login 529"}]},
+                "error": "rate_limit"}
+        _, em, _ = drive_lines(claude.Adapter(), [CL_INIT, asst, cl_result(is_error=True, result="x")])
+        self.assertEqual([e["class"] for e in em.of("error")], ["rate_limit"])
+
+    def test_claude_retry_notice_without_structured_info_is_unknown_not_guessed(self):
+        rec = {"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 2, "retry_delay_ms": 10,
+               "error_message": "overloaded rate limit"}
+        _, em, _ = drive_lines(claude.Adapter(), [CL_INIT, rec, cl_result()])
+        self.assertEqual([e["class"] for e in em.of("error")], [UNKNOWN])
+
+    def test_classes_never_leave_the_core_vocabulary_even_for_hostile_input(self):
+        rec = cl_result(is_error=True, result="x", api_error_status=999999999999999999999)
+        _, em, _ = drive_lines(claude.Adapter(), [CL_INIT, '{"type":"assistant","message":{"content":[]},"error":"__proto__"}', rec])
+        for e in em.of("error"):
+            self.assertIn(e["class"], events.ERROR_CLASSES)
 
 
 class RegistrationTests(unittest.TestCase):
