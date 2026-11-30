@@ -19,7 +19,8 @@
       "type": "readOnly",
       "networkAccess": false
      },
-     "cwd": "/work"
+     "cwd": "/work",
+     "approvalsReviewer": "user"
     }
    },
    {

@@ -31,7 +31,8 @@
      "sandbox": {
       "type": "dangerFullAccess"
      },
-     "cwd": "/work"
+     "cwd": "/work",
+     "approvalsReviewer": "user"
     }
    },
    {

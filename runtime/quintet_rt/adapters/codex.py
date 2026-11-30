@@ -25,6 +25,21 @@ NOT verified (no authenticated model call was made, by design):
   * the one-hour usage/rate-limit windows: retry_at is derived from account/rateLimits/updated resetsAt when
     a window reports 100% used, otherwise None.
 
+Hardening (codex-cli 0.172.0, checked against the installed binary):
+  * sub-agent spawning is disabled with `-c agents.enabled=false` (the binary's own deprecation text: "`[agents].enabled
+    = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2`
+    is enabled"), and multi_agent / multi_agent_v2 are also `--disable`d. `--strict-config` rejects an unknown key, and
+    `codex app-server --strict-config -c agents.enabled=false --print-startup-config` starts cleanly (tested);
+  * check_thread() verifies the thread/start|resume reply: sandbox type, no network, no writable root beyond the
+    worktree and this session's scratch home (an empty or missing writableRoots is the live shape: the cwd is
+    implicitly writable), approvalPolicy == "never", approvalsReviewer == "user" (`auto_review` hands approvals to a
+    model subagent), and the reported cwd. Any mismatch fails closed with class policy_violation before the prompt
+    is sent. Implicit /tmp and $TMPDIR write access is reported by codex through excludeSlashTmp/excludeTmpdirEnvVar
+    and is not policed here (bwrap's private /tmp is the boundary);
+  * probe() enforces MIN_VERSION: an older or unparseable version reports usable=False, class "unsupported";
+  * every error event carries a class from CLASSES: auth, rate_limit, quota, unavailable, unsupported, sandbox,
+    policy_violation, unknown.
+
 Never used: bypass flags, --full-auto escalation, danger-full-access, approvalPolicy other than "never".
 Token accounting: usage events carry the per-call `last` breakdown (input = inputTokens, cache =
 cachedInputTokens, output = outputTokens); repeated identical cumulative totals are skipped.
@@ -46,10 +61,14 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 SANDBOX_BY_ACCESS = {"write": "workspace-write", "read": "read-only"}
 POLICY_TYPE = {"workspace-write": "workspaceWrite", "read-only": "readOnly"}
 APPROVAL_POLICY = "never"
+APPROVALS_REVIEWER = "user"
+MIN_VERSION = "0.172.0"
+CLASSES = ("auth", "rate_limit", "quota", "unavailable", "unsupported", "sandbox", "policy_violation", "unknown")
+_LEGACY = {"policy": "policy_violation", "other": "unknown"}
 # Recursive delegation, plugins, apps/connectors, hooks and computer/browser tools are switched off. `--strict-config`
 # makes an unknown config key fail startup instead of being ignored, and `--disable` rejects unknown features.
 DISABLED_FEATURES = ("multi_agent", "multi_agent_v2", "plugins", "apps", "hooks", "browser_use", "computer_use")
-CONFIG_OVERRIDES = ('web_search="disabled"', 'approval_policy="never"', "mcp_servers={}")
+CONFIG_OVERRIDES = ('web_search="disabled"', 'approval_policy="never"', "mcp_servers={}", "agents.enabled=false")
 
 HANDSHAKE_TIMEOUT = 60.0
 EXIT_WAIT = 5.0
@@ -94,7 +113,7 @@ def classify(info, message=""):
         if name == "sandboxError":
             return "sandbox"
         if name in _POLICY:
-            return "policy"
+            return "policy_violation"
         if name in _UNAVAILABLE:
             if status in (401, 403):
                 return "auth"
@@ -112,7 +131,32 @@ def classify_text(message):
         return "rate_limit"
     if re.search(r"quota|billing|insufficient", m):
         return "quota"
-    return "other"
+    return "unknown"
+
+
+def norm_class(cls):
+    """Every emitted error carries one of CLASSES; anything else (or a legacy name) is mapped, never passed on."""
+    cls = _LEGACY.get(cls, cls)
+    return cls if cls in CLASSES else "unknown"
+
+
+def version_tuple(text):
+    """(major, minor, patch, is_release) from text containing x.y.z[-prerelease], else None."""
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?", text or "")
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), not m.group(4)) if m else None
+
+
+def below_minimum(version):
+    """True when `version` is unparseable or older than MIN_VERSION (a prerelease sorts below its release)."""
+    have = version_tuple(version)
+    return have is None or have < version_tuple(MIN_VERSION)
+
+
+def _same(a, b):
+    if not (isinstance(a, str) and isinstance(b, str)):
+        return False
+    na, nb = os.path.normpath(a), os.path.normpath(b)
+    return na == nb or os.path.realpath(na) == os.path.realpath(nb)
 
 
 def _iso(epoch):
@@ -211,7 +255,7 @@ class _Session:
             self.handle(msg)
 
     def fail(self, cls, message):
-        self.emit({"type": "error", "class": cls, "message": message[:500], "retry_at": self.reset_at})
+        self.emit({"type": "error", "class": norm_class(cls), "message": message[:500], "retry_at": self.reset_at})
         self.err_emitted = True
         raise _Failed()
 
@@ -349,8 +393,8 @@ class _Session:
         if will_retry or not isinstance(err, dict) or self.err_emitted:
             return
         msg = str(err.get("message") or "codex reported an error")
-        self.emit({"type": "error", "class": classify(err.get("codexErrorInfo"), msg), "message": msg[:500],
-                   "retry_at": self.reset_at})
+        self.emit({"type": "error", "class": norm_class(classify(err.get("codexErrorInfo"), msg)),
+                   "message": msg[:500], "retry_at": self.reset_at})
         self.err_emitted = True
 
     # --- the session -----------------------------------------------------------------------------------------
@@ -376,7 +420,8 @@ class _Session:
             try:
                 self.request("initialize", {"clientInfo": {"name": "quintet-rt", "version": "1"}})
                 self.write({"method": "initialized"})
-                params = {"cwd": sp.cwd, "sandbox": sandbox, "approvalPolicy": APPROVAL_POLICY}
+                params = {"cwd": sp.cwd, "sandbox": sandbox, "approvalPolicy": APPROVAL_POLICY,
+                          "approvalsReviewer": APPROVALS_REVIEWER}
                 if sp.model:
                     params["model"] = sp.model
                 if sp.resume_id:
@@ -387,7 +432,7 @@ class _Session:
                 self.check_thread(res, sandbox)
                 self.emit({"type": "session.started", "harness": self.adapter.name, "native_session_id": self.thread_id})
                 tp = {"threadId": self.thread_id, "cwd": sp.cwd, "approvalPolicy": APPROVAL_POLICY,
-                      "sandboxPolicy": policy,
+                      "approvalsReviewer": APPROVALS_REVIEWER, "sandboxPolicy": policy,
                       "input": [{"type": "text", "text": sp.prompt, "text_elements": []}]}
                 if sp.effort:
                     tp["effort"] = self.adapter.harness_effort_map()[sp.effort]
@@ -412,13 +457,39 @@ class _Session:
         t = res.get("thread")
         tid = t.get("id") if isinstance(t, dict) else None
         if not events.valid_native_id(tid):
-            self.fail("other", "thread response carried no usable thread id")
+            self.fail("unknown", "thread response carried no usable thread id")
         sb = res.get("sandbox")
-        ok = (isinstance(sb, dict) and sb.get("type") == POLICY_TYPE[sandbox] and not sb.get("networkAccess")
-              and res.get("approvalPolicy") == APPROVAL_POLICY)
-        if not ok:
-            self.fail("policy", "codex did not apply the requested sandbox/approval policy; refusing to continue")
+        problem = None
+        if not (isinstance(sb, dict) and sb.get("type") == POLICY_TYPE[sandbox] and not sb.get("networkAccess")):
+            problem = "sandbox type or network access differs from the request"
+        elif res.get("approvalPolicy") != APPROVAL_POLICY:
+            problem = "approval policy is not %r" % APPROVAL_POLICY
+        elif res.get("approvalsReviewer") != APPROVALS_REVIEWER:
+            problem = "approvals reviewer is not %r" % APPROVALS_REVIEWER
+        else:
+            problem = self.roots_problem(res, sb, sandbox)
+        if problem:
+            self.fail("policy_violation", "codex did not apply the requested policy (%s); refusing to continue" % problem)
         self.thread_id = tid
+
+    def roots_problem(self, res, sb, sandbox):
+        """Writable roots must be exactly the worktree (implicit when the list is empty) plus this session's scratch
+        home; a read role has none. Paths are compared after normalisation, so `/work/../etc` is not `/work`."""
+        roots = sb.get("writableRoots")
+        if roots is None:
+            roots = []
+        if not isinstance(roots, list):
+            return "writableRoots is not a list"
+        if sandbox == "read-only":
+            return "a read-only sandbox reports writable roots" if roots else None
+        cwd = res.get("cwd")
+        if cwd is not None and not _same(cwd, self.spec.cwd):
+            return "reported cwd differs from the worktree"
+        allowed = [self.spec.cwd] + ([self.spec.scratch_home] if self.spec.scratch_home else [])
+        for r in roots:
+            if not isinstance(r, str) or not os.path.isabs(r) or not any(_same(r, a) for a in allowed):
+                return "writable root outside the worktree and scratch home: %s" % str(r)[:120]
+        return None
 
     def finish(self):
         t = self.done
@@ -430,7 +501,7 @@ class _Session:
             if not self.err_emitted:
                 msg = str((err.get("message") if isinstance(err, dict) else None) or "codex turn failed")
                 info = err.get("codexErrorInfo") if isinstance(err, dict) else None
-                self.emit({"type": "error", "class": classify(info, msg), "message": msg[:500],
+                self.emit({"type": "error", "class": norm_class(classify(info, msg)), "message": msg[:500],
                            "retry_at": self.reset_at})
             return self.result("failed")
         if status == "interrupted":
@@ -458,7 +529,7 @@ class Adapter(base.Adapter):
 
     def capabilities(self):
         return {"resume": self.RESUME_PERSISTED, "steer": False, "interrupt": True, "usage": True,
-                "structured_errors": True, "min_version": "0.172.0"}
+                "structured_errors": True, "min_version": MIN_VERSION}
 
     def probe(self):
         exe = shutil.which("codex")
@@ -473,6 +544,11 @@ class Adapter(base.Adapter):
             out["version"] = m.group(1) if m else None
         except (OSError, subprocess.SubprocessError):
             pass
+        out["usable"] = not below_minimum(out["version"])
+        if not out["usable"]:
+            out["class"] = "unsupported"
+            out["reason"] = "codex %s is older than the minimum supported %s (or its version could not be read)" % (
+                out["version"] or "unknown", MIN_VERSION)
         spec = self.credential_spec()
         p = os.path.join(os.path.expanduser(spec.default_dir), "auth.json")
         try:

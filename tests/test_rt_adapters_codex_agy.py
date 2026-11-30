@@ -42,13 +42,26 @@ def until(fn, timeout=15.0, what="condition"):
     raise AssertionError("timed out waiting for " + what)
 
 
+# Error classes the adapters may emit. `policy_violation` and `unknown` are the names the runtime core is adopting
+# (events.ERROR_CLASSES in an older core still says `policy`/`other`); they are added to the schema check below
+# only when the core under test does not know them yet, so these tests run against either core.
+ADAPTER_CLASSES = ("auth", "rate_limit", "quota", "unavailable", "unsupported", "sandbox", "policy_violation",
+                   "unknown")
+for _c in ("policy_violation", "unknown"):
+    if _c not in events.ERROR_CLASSES:
+        events.ERROR_CLASSES = tuple(events.ERROR_CLASSES) + (_c,)
+
+
 class Emit:
-    """Stand-in for the supervisor's emitter. Every event is validated against the real event schema."""
+    """Stand-in for the supervisor's emitter. Every event is validated against the real event schema, and every
+    error event must carry a class from the adapter contract (ADAPTER_CLASSES)."""
 
     def __init__(self):
         self.events, self.lines = [], []
 
     def __call__(self, ev):
+        if ev.get("type") == "error":
+            assert ev.get("class") in ADAPTER_CLASSES, "error event without a contract class: %r" % (ev,)
         self.events.append(events.normalize(dict(ev)))
 
     def raw(self, line):
@@ -150,6 +163,8 @@ class CodexHarness(Harness):
     def run_codex(self, scenario, access="read", hook=None, cancel_event=None, **kw):
         adapter = codex.Adapter()
         emit = Emit()
+        if os.path.exists(self.log):
+            os.unlink(self.log)  # one request log per run
         proc = self.server(scenario)
         res = self.run_drive(adapter, proc, spec_for(access, **kw), emit, cancel_event, hook)
         return res, emit, self.sent(), adapter, proc
@@ -168,6 +183,38 @@ class CodexArgvTests(Harness):
                        'web_search="disabled"', "mcp_servers={}", 'approval_policy="never"'):
             self.assertIn(needed, joined)
         self.assertEqual(env["CODEX_HOME"], "/tmp/qhome")
+
+    def test_subagent_spawning_is_disabled_by_config(self):
+        # `[agents].enabled = false` is the documented switch (codex 0.172.0 binary: "`[agents].enabled = false`
+        # disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2`
+        # is enabled"), hence multi_agent_v2 stays disabled too. Both read and write roles get it.
+        self.fake_binary("codex")
+        for access in ("read", "write"):
+            with self.env():
+                argv, _ = codex.Adapter().argv_env(spec_for(access))
+            pairs = [(argv[i], argv[i + 1]) for i in range(len(argv) - 1)]
+            self.assertIn(("-c", "agents.enabled=false"), pairs)
+            self.assertIn(("--disable", "multi_agent_v2"), pairs)
+            self.assertIn(("--disable", "multi_agent"), pairs)
+            self.assertIn("--strict-config", argv, "an unknown key must fail startup, not be ignored")
+
+    @unittest.skipUnless(shutil.which("codex"), "codex is not installed")
+    def test_real_codex_accepts_the_agents_key_under_strict_config(self):
+        # No model call, no network: only validates the configuration the adapter passes (--print-startup-config).
+        home = os.path.join(self.tmp, "chome")
+        os.makedirs(home)
+        spec = spec_for("write", scratch_home=home)
+        argv, env = codex.Adapter().argv_env(spec)
+        i = argv.index("--listen")
+        cmd = argv[:i] + argv[i + 2:] + ["--print-startup-config"]
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           universal_newlines=True, timeout=60, env=dict(os.environ, **env))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("appServerVersion", r.stdout)
+        bad = subprocess.run(cmd + ["-c", "agents_enabled_typo=false"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True,
+                             timeout=60, env=dict(os.environ, **env))
+        self.assertNotEqual(bad.returncode, 0, "strict config must reject unknown keys")
 
     def test_prompt_never_in_argv_or_env(self):
         self.fake_binary("codex")
@@ -240,6 +287,24 @@ class CodexArgvTests(Harness):
         with self.env():
             self.assertEqual(codex.Adapter().probe(), {"binary": None, "version": None, "auth": "missing"})
 
+    def test_probe_enforces_min_version(self):
+        self.assertEqual(codex.MIN_VERSION, "0.172.0")
+        self.assertEqual(codex.Adapter().capabilities()["min_version"], codex.MIN_VERSION)
+        for out, usable in (("codex-cli 0.171.9", False), ("codex-cli 0.9.0", False), ("codex-cli 0.172.0", True),
+                            ("codex-cli 0.172.1", True), ("codex-cli 0.173.0-alpha.1", True),
+                            ("codex-cli 1.0.0", True), ("codex-cli 0.172.0-alpha.3", False), ("codex-cli", False),
+                            ("garbled", False)):
+            self.fake_binary("codex", body="echo '%s'" % out)
+            with self.env():
+                p = codex.Adapter().probe()
+            self.assertEqual(p["usable"], usable, out)
+            if usable:
+                self.assertNotIn("class", p, out)
+            else:
+                self.assertEqual(p["class"], "unsupported", out)
+                self.assertIn("0.172.0", p["reason"])
+                self.assertEqual(os.path.realpath(p["binary"]), os.path.join(self.tmp, "codex"))
+
     def test_probe_makes_no_model_call(self):
         # The fake binary records every invocation: only --version may ever be run.
         calls = os.path.join(self.tmp, "calls")
@@ -255,12 +320,12 @@ class CodexClassifyTests(unittest.TestCase):
         table = [("unauthorized", "auth"), ("usageLimitExceeded", "rate_limit"), ("rateLimitExceeded", "rate_limit"),
                  ("sessionBudgetExceeded", "quota"), ("organizationSpendLimitExceeded", "quota"),
                  ("serverOverloaded", "unavailable"), ("modelNotFound", "unsupported"), ("sandboxError", "sandbox"),
-                 ("cyberPolicy", "policy"), ("other", "other"), ("contextWindowExceeded", "other"),
+                 ("cyberPolicy", "policy_violation"), ("other", "unknown"), ("contextWindowExceeded", "unknown"),
                  ({"httpConnectionFailed": {"httpStatusCode": 429}}, "rate_limit"),
                  ({"httpConnectionFailed": {"httpStatusCode": 401}}, "auth"),
                  ({"httpConnectionFailed": {"httpStatusCode": None}}, "unavailable"),
                  ({"responseStreamDisconnected": {}}, "unavailable"),
-                 (None, "other")]
+                 (None, "unknown")]
         for info, want in table:
             self.assertEqual(codex.classify(info, ""), want, info)
 
@@ -268,7 +333,7 @@ class CodexClassifyTests(unittest.TestCase):
         self.assertEqual(codex.classify(None, "401 Unauthorized"), "auth")
         self.assertEqual(codex.classify("other", "429 Too Many Requests"), "rate_limit")
         self.assertEqual(codex.classify(None, "plan quota exhausted"), "quota")
-        self.assertEqual(codex.classify(None, "kaboom"), "other")
+        self.assertEqual(codex.classify(None, "kaboom"), "unknown")
 
 
 class CodexDriveTests(CodexHarness):
@@ -343,7 +408,7 @@ class CodexDriveTests(CodexHarness):
         self.assertEqual(errs[0]["retry_at"], time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1900000000)))
 
     def test_auth_and_other_error_classes(self):
-        for scenario, cls in (("auth_error", "auth"), ("http_429", "rate_limit"), ("other_error", "other"),
+        for scenario, cls in (("auth_error", "auth"), ("http_429", "rate_limit"), ("other_error", "unknown"),
                               ("turn_start_error", "auth")):
             res, em, _, _, _ = self.run_codex(scenario)
             self.assertEqual(res["status"], "failed", scenario)
@@ -398,15 +463,57 @@ class CodexDriveTests(CodexHarness):
     def test_weaker_sandbox_than_requested_fails_closed(self):
         res, em, sent, _, _ = self.run_codex("sandbox_weaker")
         self.assertEqual(res["status"], "failed")
-        self.assertEqual([e["class"] for e in em.of("error")], ["policy"])
+        self.assertEqual([e["class"] for e in em.of("error")], ["policy_violation"])
         self.assertNotIn("turn/start", self.methods(sent), "the prompt must never be sent under a weaker sandbox")
         self.assertFalse([m for m in sent if PROMPT in json.dumps(m)])
 
     def test_different_approval_policy_fails_closed(self):
         res, em, sent, _, _ = self.run_codex("approval_weaker")
         self.assertEqual(res["status"], "failed")
-        self.assertEqual([e["class"] for e in em.of("error")], ["policy"])
+        self.assertEqual([e["class"] for e in em.of("error")], ["policy_violation"])
         self.assertNotIn("turn/start", self.methods(sent))
+
+    def assert_refused(self, scenario, access="read", **kw):
+        """The session fails closed: one policy_violation, and the prompt is never sent."""
+        res, em, sent, _, _ = self.run_codex(scenario, access=access, **kw)
+        self.assertEqual(res["status"], "failed", scenario)
+        self.assertEqual([e["class"] for e in em.of("error")], ["policy_violation"], scenario)
+        self.assertNotIn("turn/start", self.methods(sent), scenario)
+        self.assertFalse([m for m in sent if PROMPT in json.dumps(m)], scenario)
+        self.assertEqual(em.of("session.started"), [], "no session may be announced under a rejected policy")
+        return res, em
+
+    def test_writable_roots_must_be_the_worktree_and_allowed_scratch_only(self):
+        for scenario in ("write_roots_extra", "write_roots_traversal"):
+            self.assert_refused(scenario, "write", cwd="/work")
+        self.assert_refused("write_network", "write", cwd="/work")
+        self.assert_refused("write_cwd_other", "write", cwd="/work")
+        # the worktree itself, an allowed scratch home, and the implicit (empty) shape are all fine
+        for scenario in ("write_ok", "write_roots_scratch", "write_roots_implicit", "write_roots_missing"):
+            res, em, sent, _, _ = self.run_codex(scenario, "write", cwd="/work")
+            self.assertEqual(res["status"], "completed", scenario)
+            self.assertEqual(em.of("error"), [], scenario)
+        # a scratch root that is NOT this session's scratch home is refused
+        self.assert_refused("write_roots_scratch", "write", cwd="/work", scratch_home="/tmp/other-home")
+
+    def test_read_role_must_report_no_writable_roots(self):
+        self.assert_refused("read_roots")
+
+    def test_approvals_reviewer_must_be_the_user(self):
+        # auto_review routes approvals to a model subagent that can grant them; absent means unverifiable.
+        self.assert_refused("reviewer_auto")
+        self.assert_refused("reviewer_missing")
+        self.assert_refused("resume_reviewer_auto", resume_id=THREAD)
+
+    def test_non_never_approval_policy_shapes_fail_closed(self):
+        self.assert_refused("approval_granular")
+
+    def test_requested_policy_is_explicit_on_every_call(self):
+        res, em, sent, _, _ = self.run_codex("write_ok", access="write", cwd="/work")
+        start = [m for m in sent if m.get("method") == "thread/start"][0]["params"]
+        turn = [m for m in sent if m.get("method") == "turn/start"][0]["params"]
+        self.assertEqual(start["approvalsReviewer"], "user")
+        self.assertEqual(turn["approvalsReviewer"], "user")
 
     def test_other_threads_never_leak_in(self):
         res, em, _, _, _ = self.run_codex("other_thread")
@@ -563,6 +670,22 @@ class AgyArgvTests(Harness):
         self.assertEqual((p["version"], p["auth"]), ("1.5.20", "unknown"))
         with self.env(GEMINI_API_KEY="k"):
             self.assertEqual(agy.Adapter().probe()["auth"], "ok")
+
+    def test_probe_enforces_min_version(self):
+        self.assertEqual(agy.MIN_VERSION, "1.5.20")
+        self.assertEqual(agy.Adapter().capabilities()["min_version"], agy.MIN_VERSION)
+        for out, usable in (("1.5.19", False), ("agy 1.4.99", False), ("1.5.20", True), ("agy 1.5.21", True),
+                            ("agy 2.0.0", True), ("1.5.20-rc.1", False), ("agy", False), ("", False)):
+            self.fake_binary("agy", body="echo '%s'" % out)
+            with self.env():
+                p = agy.Adapter().probe()
+            self.assertEqual(p["usable"], usable, out)
+            if usable:
+                self.assertNotIn("class", p, out)
+            else:
+                self.assertEqual(p["class"], "unsupported", out)
+                self.assertIn("1.5.20", p["reason"])
+                self.assertEqual(os.path.realpath(p["binary"]), os.path.join(self.tmp, "agy"))
         with self.env(PATH=os.path.join(self.tmp, "empty")):
             self.assertEqual(agy.Adapter().probe(), {"binary": None, "version": None, "auth": "missing"})
 
@@ -600,15 +723,22 @@ class AgyDriveTests(AgyHarness):
 
     def test_error_classes(self):
         for stream, cls in (("error_auth", "auth"), ("error_quota", "quota"), ("error_rate", "rate_limit"),
-                            ("error_effort", "unsupported"), ("error_other", "other"), ("error_none", "other")):
+                            ("error_effort", "unsupported"), ("error_other", "unknown"), ("error_none", "unknown")):
             res, em, _ = self.run_agy(stream)
             self.assertEqual(res["status"], "failed", stream)
             self.assertEqual([e["class"] for e in em.of("error")], [cls], stream)
 
+    def test_every_error_event_carries_a_contract_class(self):
+        for stream in ("error_auth", "error_quota", "error_rate", "error_effort", "error_other", "error_none", "waiting"):
+            _, em, _ = self.run_agy(stream)
+            errs = em.of("error")
+            self.assertEqual(len(errs), 1, stream)
+            self.assertIn(errs[0]["class"], ADAPTER_CLASSES, stream)  # also enforced by Emit for every event
+
     def test_waiting_is_a_policy_failure_not_a_hang(self):
         res, em, _ = self.run_agy("waiting")
         self.assertEqual(res["status"], "failed")
-        self.assertEqual([e["class"] for e in em.of("error")], ["policy"])
+        self.assertEqual([e["class"] for e in em.of("error")], ["policy_violation"])
 
     def test_stream_without_result_has_no_verdict(self):
         res, em, proc = self.run_agy("no_result")

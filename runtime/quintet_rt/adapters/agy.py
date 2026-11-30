@@ -32,6 +32,10 @@ model call was made, so every one of these is UNVERIFIED against the binary):
   * SIGINT ends the turn with INTERRUPTED (documented); the process group is signalled so the sandboxed agy,
     not just bwrap, receives it.
 Anything that is not a recognised JSON object line goes to emit.raw only.
+
+Hardening: probe() enforces MIN_VERSION (1.5.20, the version the flags above were checked against); an older or
+unparseable version reports usable=False, class "unsupported". Every error event carries a class from CLASSES
+(auth, rate_limit, quota, unavailable, unsupported, policy_violation, unknown).
 """
 import json
 import os
@@ -47,6 +51,8 @@ from .. import events
 from ..policy import Blocked
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+MIN_VERSION = "1.5.20"
+CLASSES = ("auth", "rate_limit", "quota", "unavailable", "unsupported", "policy_violation", "unknown")
 READ_MODE = "plan"
 WRITE_MODE = "accept-edits"
 # Advisory permission rules (`action(target)`; unparseable rules are ignored by agy, which is why these are not
@@ -71,7 +77,25 @@ def classify_error(text):
         return "unsupported"
     if re.search(r"unavailable|overloaded|\b50[0234]\b|timed? ?out|deadline", m):
         return "unavailable"
-    return "other"
+    return "unknown"
+
+
+def norm_class(cls):
+    """Every emitted error carries one of CLASSES; anything else (or a legacy name) maps to a contract name."""
+    cls = {"policy": "policy_violation", "other": "unknown"}.get(cls, cls)
+    return cls if cls in CLASSES else "unknown"
+
+
+def version_tuple(text):
+    """(major, minor, patch, is_release) from text containing x.y.z[-prerelease], else None."""
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?", text or "")
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), not m.group(4)) if m else None
+
+
+def below_minimum(version):
+    """True when `version` is unparseable or older than MIN_VERSION (a prerelease sorts below its release)."""
+    have = version_tuple(version)
+    return have is None or have < version_tuple(MIN_VERSION)
 
 
 def _error_text(err):
@@ -187,15 +211,15 @@ class _Session:
             self.result = self.done("completed", text)
         elif status in ("CANCELED", "INTERRUPTED"):
             if not self.cancel_event.is_set():
-                self.emit({"type": "error", "class": "other", "message": "agy ended the turn: " + status})
+                self.emit({"type": "error", "class": "unknown", "message": "agy ended the turn: " + status})
             self.result = self.done("failed", text)
         elif status == "WAITING":
-            self.emit({"type": "error", "class": "policy",
+            self.emit({"type": "error", "class": "policy_violation",
                        "message": "agy is waiting for input or a permission this runtime cannot grant"})
             self.result = self.done("failed", text)
         else:  # ERROR, INVALID, anything else final
             msg = _error_text(res.get("error")) or "agy reported status %s" % status
-            self.emit({"type": "error", "class": classify_error(msg), "message": msg[:500]})
+            self.emit({"type": "error", "class": norm_class(classify_error(msg)), "message": msg[:500]})
             self.result = self.done("failed", text)
 
     def done(self, status, text):
@@ -221,7 +245,7 @@ class Adapter(base.Adapter):
 
     def capabilities(self):
         return {"resume": self.RESUME_PERSISTED, "steer": False, "interrupt": True, "usage": True,
-                "structured_errors": True, "min_version": None}
+                "structured_errors": True, "min_version": MIN_VERSION}
 
     def probe(self):
         exe = shutil.which("agy")
@@ -236,6 +260,11 @@ class Adapter(base.Adapter):
             out["version"] = m.group(1) if m else None
         except (OSError, subprocess.SubprocessError):
             pass
+        out["usable"] = not below_minimum(out["version"])
+        if not out["usable"]:
+            out["class"] = "unsupported"
+            out["reason"] = "agy %s is older than the minimum supported %s (or its version could not be read)" % (
+                out["version"] or "unknown", MIN_VERSION)
         # The Google login sits in the OS keyring and cannot be inspected passively; only an API key is checkable.
         out["auth"] = "ok" if os.environ.get("GEMINI_API_KEY") else "unknown"
         return out
