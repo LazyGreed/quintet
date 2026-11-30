@@ -1,109 +1,62 @@
 # Quintet
 
-Quintet coordinates coding tasks through native subagents in Pi, Claude Code,
-Antigravity CLI, and Codex. One installer offers two workflows. Both use the same
-coordinator contract, worker profiles, and skills.
+Quintet is a coordinator and four worker roles that run coding tasks through native
+subagents in Pi, Claude Code, Antigravity CLI and Codex. It is for people who already use
+one of these harnesses and want delegation, independent review and explicit evidence. It
+is not a hosted service, and it does not replace your harness or its model settings.
+
+## Status
+
+> **Warning**
+>
+> - Native-only use (the default) is covered by the offline tests: installers, terminal
+>   UI and ownership gates.
+> - The optional runtime (`quintet-rt`) needs Linux and `bwrap` and has known gaps. Treat
+>   it as experimental.
+> - **NOT RUN:** no live harness session has run on the runtime's final code, and the
+>   live `v1` versus `v2` comparison has not run.
+> - **BLOCKED:** live Antigravity (`agy`) checks were not completed.
+> - Resume is unsupported on every real adapter. The sandbox does not enforce the network.
+>
+> Evidence: [Status and evidence](docs/status.md). Labels:
+> [Evidence labels](docs/evidence-labels.md).
 
 ## Install
 
 ```sh
 git clone https://github.com/LazyGreed/quintet.git
 cd quintet
+./install.sh
 ```
 
-For Pi, the installer requires Pi 1.1.0 or later and Python 3.
-`npm:@tintinweb/pi-subagents@0.26.3` declares Pi peers at 1.1.0 or later.
-`npm:pi-web-access@0.48.0` requires Node.js 22.19.0 or later. Quintet tested
-these pins with Pi 1.6.1 and Node.js 26.13.1. The installer
-checks the exact registrations and installed manifests. It registers missing
-pins globally, including for project installs, and reports conflicts before
-changing settings. Resolve reported legacy, filtered, duplicate, or mismatched
-registrations in Pi before retrying. Quintet creates `subagents.json` in
-`${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}` if absent. Existing files keep their
-contents. Pi must resolve `fallbackSubagent` to `none` so unresolved worker
-names fail. For a project install, `.pi/subagents.json` can override that
-setting. If the installer reports an unsafe fallback, set
-`"fallbackSubagent": "none"` in the reported file and retry.
+Choose harness, scope and workflow (`v2` is the default) in the terminal UI. For scripts,
+pass `--harness pi|claude|antigravity|codex`, `--scope global|project` and
+`--workflow v1|v2`, and add `--dry-run` to preview. Restart the harness afterward. Pi
+needs Pi 1.1.0 or later, Python 3 and two pinned packages. Options, paths, Pi
+prerequisites and rollback are in [Install Quintet](docs/install.md).
 
-Run `./install.sh` in a terminal. Use the arrow keys and Enter or Space to
-select your harness, scope, and workflow. Review the choices before installing.
-`v2` is selected by default.
-
-For scripts, pass `--workflow v1` or `--workflow v2`. Omitting the flag also
-selects `v2`.
+### First task in five minutes
 
 ```sh
-./install.sh --harness pi --scope global --workflow v1
-./install.sh --harness claude --scope global --workflow v2
-./install.sh --harness antigravity --scope project --target /path/to/project
-./install.sh --harness codex --scope global
+./install.sh --harness claude --scope global --workflow v2 --no-tui --dry-run
 ```
 
-Use the current installer with the same harness and scope to switch workflows.
-The installer replaces the managed instructions and preserves the text outside
-that block. Restart the harness session to load the updated rules.
+Expected output: a `WORKFLOW v2` line, one `WRITE <path>` line per file the installer
+would write, the web and model notes, and `DONE`. No file is written. Rerun without
+`--dry-run`, restart Claude Code, then describe a small task with a runnable check. The
+coordinator states one acceptance condition, Felix implements, Vera reviews consequential
+diffs, and the final message starts with `DONE`, `PARTIAL` or `BLOCKED`. See the
+[quickstart](docs/quickstart.md).
 
-| Option | Purpose |
-| --- | --- |
-| `--harness pi,claude,antigravity,codex` | Install any comma-separated subset |
-| `--scope global` | Apply across projects |
-| `--scope project --target PATH` | Apply to one project, defaulting to `.` |
-| `--with-web` / `--no-web` | Enable (default) or omit web tool grants |
-| `--dry-run` | Preview without writing files |
-| `--tui` / `--no-tui` | Force or skip the terminal installer |
+## How it works
 
-Project rules take precedence over global workflow rules for the active
-harness. The installer backs up files it replaces and preserves model and
-provider settings. A failed Pi install restores the package registration file.
-Package-manager cache entries can remain. `--no-web` omits web tool grants from
-worker profiles and retains the same Pi package prerequisites.
-
-### Antigravity
-
-Both workflows install the global `quintet` plugin at
-`~/.gemini/config/plugins/quintet` or use `PROJECT/.agents` for project installs.
-The coordinator loads through `rules/AGENTS.md`. Coordinator rule backups live
-outside rule discovery, in `~/.gemini/config/quintet-rule-backups` for global
-installs or `PROJECT/.quintet-rule-backups` for project installs. If the
-installer reports `KEEP RULE`, inspect the named path and move that backup out
-of rule discovery before retrying. Use `--dry-run` to see the planned moves.
-
-### Codex
-
-Project installs write `PROJECT/AGENTS.md` (the same file as Pi),
-`PROJECT/.codex/agents/*.toml`, and skills under `PROJECT/.agents/skills`.
-Global installs write `AGENTS.md`, `agents/*.toml`, and `skills/` under
-`${CODEX_HOME:-~/.codex}`. Codex uses its existing `config.toml`, including
-its web settings and project trust. Trust the project in Codex to load its
-project-local agents. `--no-web` controls
-web tool grants Quintet adds for Pi, Claude Code, and Antigravity CLI.
-
-## Agents and personality
-
-| Agent | Responsibility | Scope |
+| Role | Responsibility | Access |
 | --- | --- | --- |
-| **Coordinator** | Delegates, sequences work, and verifies | Main session |
+| **Coordinator** (Denia by default) | Delegates, sequences work and verifies | Main session |
 | **Nora** | Researches contracts and root causes | Read-only |
 | **Felix** | Implements changes and runs focused checks | Owned paths |
 | **Vera** | Independently reviews diffs and evidence | Read-only |
 | **Iris** | Checks acceptance and smoke behavior | Read-only |
-
-For the native tool boundaries and how the coordinator supplies executable
-check evidence, see [Read-only verification](docs/read-only-verification.md).
-
-Denia is the default coordinator. Edit [PERSONALITY.md](PERSONALITY.md) in the Quintet checkout
-for global installs. For project installs, edit `PROJECT/PERSONALITY.md`. The
-installer creates it if missing and keeps your edits on reinstall. The first
-line must be `Name: Your Name`.
-Rerun the installer to apply the name and style to the coordinator, including
-its global Antigravity display name. The four workers keep their roles.
-
-The installer refuses Antigravity rules over 24,000 bytes and applies the
-32,768-byte default Codex budget to `AGENTS.md`. The check includes existing
-user instructions and any Antigravity legacy rules being carried over. Long
-custom personalities can exceed these limits.
-
-## Compare the workflows
 
 ```mermaid
 flowchart TD
@@ -122,51 +75,35 @@ flowchart TD
   I2 --> R
 ```
 
-Both workflows use isolated worktrees and exclusive write ownership for
-parallel writers, an independent Vera verdict per stream, and a separate
-combined check. [v1](workflows/v1.md) sequences handoffs through the
-coordinator and reviews the actual diffs. [v2](workflows/v2.md) tracks hard
-and read-only dependencies, refreshes stale evidence, and binds its join
-check to the landed commits. Final merge, push, and deployment require
-explicit approval in both workflows.
+*Figure: the shared task path and both workflows. Final merge, push and deployment need
+your explicit approval.*
 
-## Specialized skills
+## Choose a workflow
 
-- [Alien Science Ideation](skills/alien-science-ideation/SKILL.md) is installed
-  by default. The coordinator loads it only when the user explicitly requests
-  alien ideation, cognitively unavailable research directions, or the skill.
-- The [weight-space network audit](skills/weight-space-network-audit/SKILL.md)
-  supports protocol-based ReLU audits, read-only checkpoint inspection, and
-  explicitly requested diagnosis or reversible edits on safe copies.
+| Task | Workflow | What it does |
+| --- | --- | --- |
+| Routine single stream | Either | Felix implements. Review is by risk. |
+| Parallel work with simple handoffs | [`v1`](workflows/v1.md) | The coordinator sequences named handoffs and reviews actual diffs. |
+| Parallel work with dependencies | [`v2`](workflows/v2.md) | A dependency graph with `ready`, `invalidate` and `join` gates and a recovery ledger. |
 
-## Heterogeneous runtime
+Details: [Workflow](docs/workflow.md) and [Model guide](docs/model-guide.md).
 
-Optional. By default every role is a native subagent of the coordinator's own
-harness, and nothing below applies. The runtime, `quintet-rt`, lets a role run on
-a different harness (`pi`, `claude`, `codex`, `agy`), model, effort or account
-than the coordinator, for example Claude Code coordinating with Felix on Pi. It
-needs Linux and `bwrap`; workers run in a sandbox that fails closed. Native-only
-installs are unchanged. Runtime code goes under
-`${XDG_DATA_HOME:-~/.local/share}/quintet` for both scopes; a project install
-writes only `PROJECT/.quintet/runtime.json` inside the project.
+## Optional: heterogeneous runtime
 
-```sh
-./install.sh --harness claude --scope global --coordinator claude --felix pi --vera codex --no-tui
-~/.local/share/quintet/runtime/quintet-rt doctor
-~/.local/share/quintet/runtime/quintet-rt dispatch --help
-~/.local/share/quintet/runtime/quintet-rt status
-./install.sh --uninstall-runtime --scope global
-```
+By default every role is a native subagent of the coordinator's harness. The runtime,
+`quintet-rt`, lets a role run on a different harness, model, effort or account (for
+example, Claude Code coordinating with Felix on Pi) inside a sandbox that fails closed.
+Read [Runtime limitations](docs/runtime-limitations.md) first, then the
+[runtime guide](runtime/README.md).
 
-`doctor` makes no model calls. Roles you do not name stay native. Felix needs
-a linked git worktree and a non-empty `--owned`; git refs other than his own
-branch are not written back. The runtime has known gaps, including no live
-evidence yet for the hardened code; read the limitations first. Operator guide: [runtime/README.md](runtime/README.md). Design and limits:
-[architecture](docs/runtime-architecture.md),
-[security](docs/runtime-security.md),
-[compatibility and installer](docs/runtime-compatibility.md),
-[testing and benchmarks](docs/runtime-testing-and-benchmarks.md),
-[known limitations](docs/runtime-limitations.md).
+## Limitations and security
+
+The sandbox enforces filesystem scope only. The network is shared, and a worker can read
+its own harness credentials. Read-only roles use native tool controls that are advisory
+or unverified on some harnesses, and path ownership is advisory inside a session. See
+[Runtime limitations](docs/runtime-limitations.md),
+[Runtime security](docs/runtime-security.md) and
+[Read-only verification](docs/read-only-verification.md).
 
 ## Checks
 
@@ -178,22 +115,14 @@ python3 tests/live-graph.py --self-test
 python3 -m unittest discover -s tests -p 'test_rt_*.py'
 ```
 
-These checks exercise the installers with Pi mocked, the terminal UI, the
-Git ownership and read-only gates, offline graph fixtures, and the runtime unit
-tests (fake adapters; no model is called). Runtime live scripts and the
-benchmark are opt-in and spend a shared live-session budget; their fake mode
-is not live evidence
-([testing and benchmarks](docs/runtime-testing-and-benchmarks.md)). The opt-in
-live scripts use `tests/live-parallel-smoke.sh` with Antigravity CLI or Claude
-Code, and `tests/live-graph.py --live` with Claude Code. The live Q0/Q1
-comparison is pending. [Evaluation protocol](docs/workflow.md#v2-evaluation)
+These run offline (Pi mocked, fake adapters) and call no model. Live scripts and the
+benchmark are opt-in and spend a shared budget. See
+[Runtime testing and benchmarks](docs/runtime-testing-and-benchmarks.md).
 
-## Documentation
+## Documentation and license
 
-- [Workflow and evaluation](docs/workflow.md)
-- [Peer messaging by harness](docs/peer-messaging.md)
-- [Model and effort guide](docs/model-guide.md)
-- [Shared coordinator contract](AGENTS.md) and [worker profiles](agents/)
-- [Skills](skills/)
-- [Heterogeneous runtime guide](runtime/README.md) and [architecture](docs/runtime-architecture.md); [decisions](docs/adr/)
-- [Research lineage and acknowledgements](docs/references.md)
+- [Documentation index](docs/README.md), [decision records](docs/adr/README.md) and
+  [references](docs/references.md).
+- [Shared contract](AGENTS.md), [worker profiles](agents/) and [skills](skills/),
+  including opt-in Alien Science Ideation and the weight-space network audit.
+- License: the repository has no license file. Do not assume a license.
