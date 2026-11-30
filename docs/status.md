@@ -1,0 +1,149 @@
+# Status and evidence
+
+This page is the evidence appendix for the optional heterogeneous runtime
+(`quintet-rt`), its installer and its test scripts. It is for readers who need to
+know exactly what was run, where and when, and what was not. Other pages state a
+claim and link here for the detail. Label meanings are in
+[Evidence labels](evidence-labels.md).
+
+**TL;DR**
+
+- No live harness session has run on the final code. Live agy is `BLOCKED`.
+  Resume has no live evidence, and no real adapter supports it.
+- Offline checks passed on one Linux host on 2026-11-29 and 2026-11-30: 254
+  runtime unit tests and the fake-mode runs of the live scripts. A fake pass is not
+  live evidence.
+- The network is not enforced by the sandbox.
+
+## Host and revisions
+
+All observations come from one development host: Linux, Python 3.14.10, with
+`bwrap` available. Dates are 2026-11-29 and 2026-11-30. They are dated samples,
+not guarantees for other hosts or harness versions.
+
+The runtime was built in separate checkouts and then integrated. The ids below
+are the internal stream names and commits of the reviewed code.
+
+| Stream | Commit | Contents |
+| --- | --- | --- |
+| s1 | `4149f06` | Core (`config`, `policy`, `state`, `events`, `supervisor`, `cli`) |
+| s2a | `a84a049` | Claude Code and Pi adapters |
+| s2b | `e8ff4c6` | Codex and Antigravity adapters |
+| s3 | `0d78437` | Installer and CI |
+| s4 | `0cd8d00` | Live test scripts and benchmark |
+
+The combined trial used a clean integration worktree at `23f0f6d` that merged the
+five commits. Earlier project installs from the intermediate installer commit
+`f04d72b` kept runtime code inside the project. The later installer does not
+migrate them ([limitation 24](runtime-limitations.md#p3)).
+
+## Observed results
+
+| Check | Result | Date | Where |
+| --- | --- | --- | --- |
+| Runtime unit tests, `python3 -B -m unittest discover -s tests -p 'test_rt_*.py'` | 254 tests, OK, 18.5 s. Run by the coordinator, not by the reviewer. | 2026-11-30 | Integration trial worktree at `23f0f6d` |
+| `tests/live-rt-selftest.py` | `selftest: PASS`, exit 0 | 2026-11-30 | Scratch overlay of s1, s2a, s2b and s4 |
+| `tests/live-rt-smoke.py --fake` | Exit 0. Each harness prints `PASS (fake: no live evidence)`. | 2026-11-30 | Same overlay |
+| `tests/live-rt-cross.py --fake` | Exit 0. `live-rt-cross: PASS (fake: no live evidence)`. | 2026-11-30 | Same overlay |
+| `bench/run.py --fake -n 2` | Table printed, exit 0 | 2026-11-30 | Same overlay |
+| `tests/live-rt-smoke.py` with no flags | Prints `NOT RUN`, exit 0 | 2026-11-30 | Same overlay |
+| `tests/live-rt-smoke.py --checks bogus` and `--harness x` | Exit 2 | 2026-11-30 | Same overlay |
+| `tests/install-e2e.sh` | `install E2E PASS: ... and heterogeneous runtime`, exit 0 | 2026-11-30 | Scratch clone of s3 with the overlay's `runtime/` copied in, scratch `HOME` |
+| `tests/tui-e2e.py` | `TUI E2E PASS: ... and runtime routing`, exit 0 | 2026-11-30 | Same clone. Without `runtime/` in the clone it timed out waiting for the all-native routing line, so s3 alone is not self-contained. |
+
+The scratch overlay is outside this repository and is not committed. Whether the
+five streams still pass after landing is for the integration check.
+
+### Harness versions seen on the host
+
+| Harness | Version observed |
+| --- | --- |
+| Claude Code | 2.1.332 |
+| Pi | 1.7.0 |
+| Codex | 0.172.0 |
+| Antigravity CLI | 1.5.20 |
+
+### Installer run
+
+Observed on 2026-11-30 with the s3 installer and the runtime directory from s1,
+s2a and s2b combined in a scratch tree, a scratch `HOME` and no model call:
+`--harness antigravity --scope global --coordinator agy --felix pi --vera codex
+--no-tui` wrote `runtime.json` under the scratch `~/.config/quintet/` and the
+runtime and `agents/` under `~/.local/share/quintet/`. It printed
+`RUNTIME adapter pi installed`, `RUNTIME adapter codex installed` and
+`RUNTIME doctor ok; dispatch_ready=True`.
+
+The s3 commit alone has no `runtime/` directory. An installer run from it with a
+routed role stops with "The runtime is missing from .../runtime".
+
+A native-only Antigravity install wrote no `.quintet*` files and no
+`runtime.json`.
+
+### Antigravity rules file size
+
+Global scope, workflow `v2`, s3 installer, 2026-11-30. The limit is 24,000 bytes.
+
+| Install | Bytes | Margin |
+| --- | --- | --- |
+| Native only | 23,848 | 152 |
+| `--coordinator agy --felix pi --vera codex` (adds the routing section) | 23,990 | 10 |
+
+These numbers are a dated sample. Another configuration, a longer data path or a
+longer personality can exceed the limit.
+
+## Not run or blocked
+
+This is the only full list. Other pages summarize it in one line.
+
+| Item | Label | Reason |
+| --- | --- | --- |
+| Live sessions on the final code for Pi, Claude Code and Codex | `NOT RUN` | The 24-session live budget was spent on earlier revisions. The spent cap was reported, not re-observed: the default ledger path does not exist on the documenting host. No live result covers the Git-ref isolation, ownership claims or error classes. |
+| Live Antigravity CLI sessions | `BLOCKED` | The Google-account login is in the OS keyring, which the sandbox hides. The only usable credential is `GEMINI_API_KEY`, and the key available was capped (HTTP 429). |
+| Live resume | `NOT RUN` | Every real adapter reports `resume: false`. Only the fake adapter exercises resume. `resume` exits 3 for real harnesses. |
+| Python 3.8 interpreter | `NOT RUN` | None installed. Only the `feature_version=(3, 8)` syntax parse ran. |
+| macOS | `BLOCKED` | `bwrap` is Linux-only. Never run on macOS. |
+| CI with real `bwrap` | `NOT RUN` | The CI step exists, but no CI run was observed. GitHub-hosted runners may not allow unprivileged user namespaces (`unverified`). CI does not run the live scripts, the self-test or the benchmark. |
+| Byte-for-byte compatibility of native-only Pi installs with the pre-runtime installer | `NOT RUN` | No comparison was made on the s3 installer. |
+| Live comparison of workflow `v1` and `v2` | `NOT RUN` | The benchmark has offline fixtures and a trial plan only. See [Workflow evaluation](evaluation.md). |
+| Codex live write-denial `PASS` | `NOT RUN` | The current judge cannot reach `PASS` for Codex ([limitation 4](runtime-limitations.md#p1)). The live outcome is `NOT RUN`. |
+| Pi result shapes against the real stream | `unverified` | The Pi adapter and fixtures are synthetic. |
+| Codex's own sandbox nested inside the runtime's bwrap | `unverified` | Adapter docstring only. `bwrap` remains the boundary. |
+| Steering (`steer`) | `NOT RUN` | Only the Pi adapter advertises it, and no CLI command calls it. |
+
+### Live budget
+
+Every live session appends one line to a ledger and is refused once the cap
+exists. The cap is `QUINTET_LIVE_CAP` (default 24). The cap was reached on earlier
+revisions, so no live run exists for the final code. The commands and the
+ledger rules are in
+[Runtime testing and benchmarks](runtime-testing-and-benchmarks.md#live-budget).
+
+## Superseded benchmark sample
+
+One earlier live run measured Pi 1.7.0 through the runtime and directly: N=3,
+2026-11-29, 6 sessions, all passed, 0 interventions. The runtime showed about 2.4 s
+mean latency against about 2.2 s direct, with overlapping ranges. The supervisor
+used about 0.05 s CPU and 22 MB peak RSS, and the dispatch CLI about 0.07 s CPU.
+
+The sample is **superseded**. It ran the direct arm with the operator's real `HOME`
+and `~/.pi/agent`, which the current script no longer does. It is kept only for the
+order of magnitude. No sample with the current method exists, and no latency or
+overhead claim is made.
+
+## Workflow benchmark baseline revision
+
+The historical workflow comparison in [Workflow evaluation](evaluation.md) pins its
+baseline source (`--q0`) at commit `6715d8d52a1d69480be2f2bec778184fb7abd3cf`. No live
+comparison has run (see the table above).
+
+## Limits
+
+- Every result is a dated sample from one Linux host. Another host, harness version or
+  configuration can differ.
+- The known gaps are in [Runtime limitations](runtime-limitations.md).
+
+## Related
+
+- [Evidence labels](evidence-labels.md)
+- [Runtime limitations](runtime-limitations.md)
+- [Runtime testing and benchmarks](runtime-testing-and-benchmarks.md)

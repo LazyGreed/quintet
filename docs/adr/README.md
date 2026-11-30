@@ -1,0 +1,79 @@
+# Decision records
+
+This page explains Quintet's architecture decision records (ADRs), for readers who want
+to know why the heterogeneous runtime is built the way it is.
+
+**TL;DR**
+
+- Each record is one page: Status, Context, Decision, Consequences and Alternatives
+  considered.
+- All seven records describe the optional runtime (`quintet-rt`) and are accepted.
+- Dates are the day the record was first committed to the repository.
+
+## Index
+
+| Record | Decision | Status |
+| --- | --- | --- |
+| [0001](0001-stdlib-python-no-daemon.md) | Standard-library Python, no daemon | Accepted, 2026-11-29 |
+| [0002](0002-bwrap-sandbox-fail-closed.md) | Role permissions come from a bubblewrap sandbox that fails closed | Accepted, 2026-11-29 |
+| [0003](0003-scratch-credential-home.md) | Per-session scratch credential home with guarded writeback | Accepted, 2026-11-29 |
+| [0004](0004-documented-protocols.md) | Drive harnesses through documented protocols, not terminal scraping | Accepted, 2026-11-29 |
+| [0005](0005-agy-api-key-only.md) | Antigravity CLI inside the sandbox authenticates with an API key only | Accepted, 2026-11-29 |
+| [0006](0006-routing-rule-and-compatibility.md) | A role uses the runtime only when it differs from the coordinator | Accepted, 2026-11-29 |
+| [0007](0007-recursion-guard.md) | Recursion guard: `QUINTET_WORKER` and `QUINTET_SESSION_DIR` | Accepted, 2026-11-29 |
+
+## Statuses
+
+| Status | Meaning |
+| --- | --- |
+| Proposed | Written and under discussion. Not yet in effect. |
+| Accepted | In effect. The code and documentation follow it. |
+| Superseded | Replaced by a later record. Link to the replacement. |
+
+## Template
+
+Copy this into `NNNN-short-title.md` with the next number. Keep it to one page. Write
+alternatives only from reasons that appear in the context. Do not add internal stream
+names or commit hashes unless the decision depends on a specific revision.
+
+```markdown
+# NNNN. Title
+
+## Status
+
+Proposed | Accepted | Superseded by NNNN, YYYY-MM-DD.
+
+## Context
+
+The forces and constraints that make a decision necessary.
+
+## Decision
+
+What the project does, stated with precise must, can and does not.
+
+## Consequences
+
+What follows, including costs, residual risks and what is not covered.
+
+## Alternatives considered
+
+Each option and why it was not chosen.
+
+## Related
+
+Links to the pages that describe the behavior.
+```
+
+## Limits
+
+- The records describe decisions as of their date. The current behavior and its gaps are
+  in [Runtime limitations](../runtime-limitations.md) and
+  [Status and evidence](../status.md).
+- The records predate this template's Alternatives section. Their alternatives are
+  drawn only from the reasons already in each record's context and consequences.
+
+## Related
+
+- [Runtime architecture](../runtime-architecture.md)
+- [Runtime security](../runtime-security.md)
+- [Documentation index](../README.md)
