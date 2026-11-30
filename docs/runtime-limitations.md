@@ -54,7 +54,8 @@ development host; see [runtime-security.md](runtime-security.md).
    alternative that was not evaluated. (code, unverified)
 6. **Live runs on the hardened refs are NOT RUN.** The 24-session live ledger
    cap was spent on earlier refs. The hardened core, adapters, installer and
-   test scripts passed the 254 runtime unit tests, the selftest and fake-mode
+   test scripts passed the 254 runtime unit tests (observed by the coordinator on an overlay of
+   the five streams, not re-run by the reviewer), the selftest and fake-mode
    runs, which are not live evidence. See
    [runtime-testing-and-benchmarks.md](runtime-testing-and-benchmarks.md).
    (observed: tests; live: NOT RUN)
@@ -71,7 +72,11 @@ development host; see [runtime-security.md](runtime-security.md).
    `MIN_VERSION`) makes `doctor` report not ready. When the harness binary is
    not on `PATH`, the adapters return `binary: null` and no `usable` field, so
    the role is still counted ready; the gap shows only in the `binary` field.
-   What `dispatch` then does with an absent binary was not run. (code)
+   By code read, `dispatch` with an absent binary is refused with `Blocked`
+   (exit 3): `validate_spec` (`supervisor.py`) builds the adapter argv and
+   refuses an executable that is not found, and the codex and agy `argv_env`
+   raise `Blocked` when the binary is not on `PATH`. `doctor` still reports
+   `dispatch_ready` true for claude and pi. Code-read, not run. (code)
 9. **`MIN_VERSION` is enforced by `doctor` only.** The minimums (claude
    2.1.259, codex 0.172.0, agy 1.5.20) are checked in each adapter's `probe()`.
    `dispatch` does not probe, so an older binary starts and fails or misbehaves

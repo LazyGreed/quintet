@@ -5,7 +5,8 @@ a harness other than the coordinator's. Native-only installs do not use it.
 Statements come from reading the hardened code in `runtime/quintet_rt/`
 (`policy.py`, `supervisor.py`, `config.py`, `cli.py`, `adapters/`) and from the
 runtime unit tests (254 tests, fake adapter and offline fixtures; no live
-harness). Where something was observed by running it, or is unverified, that is
+harness; the count was observed by the coordinator on an overlay of the five
+streams and not re-run by the reviewer). Where something was observed by running it, or is unverified, that is
 said. Architecture is in
 [runtime-architecture.md](runtime-architecture.md), open issues in
 [runtime-limitations.md](runtime-limitations.md).
@@ -87,9 +88,9 @@ for tool selection but are not trusted for filesystem safety.
 
 | Harness | Tool restriction | How | Notes |
 |---|---|---|---|
-| claude | enforced by the harness | `--tools` allowlist (read: Read, Grep, Glob; write adds Edit, Write, Bash), `Agent` denied, `dontAsk`, no permission prompts, `--strict-mcp-config`, `--disable-slash-commands`, user settings only | `MIN_VERSION` is checked by `doctor` only (see compatibility) |
-| pi | enforced by the harness | `--tools` read, grep, find, ls (write adds edit, write, bash), lockdown flags | |
-| codex | enforced by the harness, verified | `thread/start` requests `readOnly` or `workspace-write` with `networkAccess: false`; the adapter checks the echoed sandbox type, `networkAccess` and `approvalPolicy` and fails with a `policy_violation` error if they differ; approval requests are always denied | the check also compares `approvalsReviewer`, `writableRoots` (the worktree plus the scratch home only; none for read-only) and the reported cwd, but a response that omits `networkAccess`, `writableRoots` or `cwd` is accepted (F6, [limitations](runtime-limitations.md)) |
+| claude | enforced by the harness; not observed in a live turn | `--tools` allowlist (read: Read, Grep, Glob; write adds Edit, Write, Bash), `Agent` denied, `dontAsk`, no permission prompts, `--strict-mcp-config`, `--disable-slash-commands`, user settings only | `MIN_VERSION` is checked by `doctor` only (see compatibility). The flags were checked against `claude --help` and observed only with a planted project hook and MCP server; no live model turn was run, and the `deny_permission` response shape is unverified |
+| pi | enforced by the harness; not observed in a live turn | `--tools` read, grep, find, ls (write adds edit, write, bash), lockdown flags | flags checked against `pi --help` 1.7.0 only; no live model session was run and all pi fixtures are synthetic |
+| codex | enforced by the harness; handshake observed against the real binary, no model call | `thread/start` requests `readOnly` or `workspace-write` with `networkAccess: false`; the adapter checks the echoed sandbox type, `networkAccess` and `approvalPolicy` and fails with a `policy_violation` error if they differ; approval requests are always denied | the check also compares `approvalsReviewer`, `writableRoots` (the worktree plus the scratch home only; none for read-only) and the reported cwd, but a response that omits `networkAccess`, `writableRoots` or `cwd` is accepted ([limitations, item 12](runtime-limitations.md)) |
 | agy | advisory | `--mode plan` (read) and `--mode accept-edits` (write); `--dangerously-skip-permissions` is never used; settings deny rules | no enforced agy-side restriction; the agy stream-json protocol is UNVERIFIED against the binary |
 
 The prompt header states role, access and the no-delegation rule. That is

@@ -57,7 +57,7 @@ Taken from the test modules, not exhaustive:
 
 | Suite | Result | Date | Where |
 |---|---|---|---|
-| unit tests | `Ran 254 tests ... OK` (18 s) | 2026-11-30 | scratch overlay of s1, s2a, s2b, s4 |
+| unit tests | `Ran 254 tests ... OK` (18 s); observed by the coordinator on an overlay of the five streams (not re-run by the reviewer) | 2026-11-30 | scratch overlay of s1, s2a, s2b, s4 |
 | `tests/live-rt-selftest.py` | `selftest: PASS`, exit 0 | 2026-11-30 | same overlay |
 | `tests/live-rt-smoke.py --fake` | exit 0; each harness prints `PASS (fake: no live evidence)` | 2026-11-30 | same overlay |
 | `tests/live-rt-cross.py --fake` | exit 0; `live-rt-cross: PASS (fake: no live evidence)` | 2026-11-30 | same overlay |

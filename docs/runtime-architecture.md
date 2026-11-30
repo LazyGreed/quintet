@@ -262,7 +262,7 @@ boundary is the sandbox for all four ([ADR 0002](adr/0002-bwrap-sandbox-fail-clo
 | `unsupported` | Unknown model, unsupported effort, or a request the harness rejects as invalid |
 | `sandbox` | The harness reported a sandbox error (the Codex adapter maps `sandboxError` to it) |
 | `timeout`, `crash` | Runtime-detected, see above |
-| `policy_violation` | The worker or supervisor broke a policy: a ref other than the own branch changed, `HEAD` was re-aimed, a credential writeback was refused, a `Blocked` refusal inside the supervisor, or an adapter reported that the harness waited for a permission the runtime cannot grant or did not apply the requested policy (Antigravity `WAITING`, the Codex `thread/start` check). The session ends `failed` if it would have been `completed` |
+| `policy_violation` | The worker or supervisor broke a policy: a ref other than the own branch changed, `HEAD` was re-aimed, a credential writeback was refused, a `Blocked` refusal inside the supervisor, or an adapter reported that the harness waited for a permission the runtime cannot grant or did not apply the requested policy (Antigravity `WAITING`, the Codex `thread/start` check). A git-ref violation (own-branch rule) ends a session `failed` if it would have been `completed`; a refused credential writeback is only recorded and leaves the status unchanged |
 | `unknown` | Anything else, including a skipped own-branch write-back and an adapter exception; adapters infer class from provider text, so a reworded message can land here |
 
 BLOCKED (exit 3) is separate from these: it is a refusal before a session
