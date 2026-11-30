@@ -139,6 +139,18 @@ def _iso_after(delay_ms):
         return None
 
 
+def _cost(v):
+    """Non-negative finite float cost from a provider record, or None for anything unusable (bool, str, nan/inf,
+    negative, or an int too large for a float: math.isfinite() raises OverflowError on those)."""
+    if not _is_num(v):
+        return None
+    try:
+        f = float(v)
+        return f if math.isfinite(f) and f >= 0 else None
+    except (OverflowError, ValueError):
+        return None
+
+
 def _count(usage, key, bad):
     """Non-negative int token counter from a provider record. Absent -> 0; invalid (bool, str, nan/inf, negative,
     beyond int64) -> 0 and the key is appended to `bad` so the caller can report it."""
@@ -376,9 +388,10 @@ class Adapter(base.Adapter):
             cache = min(_count(usage, "cache_read_input_tokens", bad) + _count(usage, "cache_creation_input_tokens", bad),
                         MAX_COUNT)
             cost = msg.get("total_cost_usd")
-            if cost is not None and not (_is_num(cost) and math.isfinite(cost) and cost >= 0):
-                bad.append("total_cost_usd")
-                cost = None
+            if cost is not None:
+                cost = _cost(cost)
+                if cost is None:
+                    bad.append("total_cost_usd")
             emit({"type": "usage", "input": n_in, "output": n_out, "cache": cache,
                   "cost_usd": cost})
             if bad:

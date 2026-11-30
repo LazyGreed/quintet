@@ -560,6 +560,20 @@ class NumericRobustnessTests(unittest.TestCase):
         self.assertIn("usage", err["message"])
         self.assertEqual(res["status"], "completed")  # a bad counter does not fail the run
 
+    def test_claude_huge_int_cost_is_dropped_and_run_still_completes(self):
+        # 10**400 is a valid JSON integer too large for a float: math.isfinite() raises OverflowError on it.
+        for cost in (10 ** 400, -10 ** 400, 2 * 10 ** 308):
+            rec = cl_result(usage={"input_tokens": 10 ** 400, "output_tokens": 7}, total_cost_usd=cost)
+            _, em, res = drive_lines(claude.Adapter(), [CL_INIT, rec])
+            self.assertEqual(res["status"], "completed", cost)
+            self.assertEqual(res["result_text"], "ok")
+            (u,) = em.of("usage")
+            self.assertEqual((u["input"], u["output"], u["cost_usd"]), (0, 7, None), cost)
+            (err,) = em.of("error")
+            self.assertEqual(err["class"], UNKNOWN)
+            self.assertIn("total_cost_usd", err["message"])
+            self.assertIn("input_tokens", err["message"])
+
     def test_claude_oversized_epoch_and_delay_give_no_retry_at(self):
         recs = [CL_INIT,
                 '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1e999}}',
@@ -571,6 +585,20 @@ class NumericRobustnessTests(unittest.TestCase):
         errs = em.of("error")
         self.assertEqual([e["class"] for e in errs], ["rate_limit", "rate_limit", "unavailable", "unavailable"])
         self.assertEqual([e["retry_at"] for e in errs], [None] * 4)
+        self.assertEqual(res["status"], "completed")
+
+    def test_huge_int_epoch_and_delay_give_no_retry_at(self):
+        recs = [CL_INIT,
+                '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":%d}}' % 10 ** 400,
+                '{"type":"system","subtype":"api_retry","error":"overloaded","attempt":1,"max_retries":2,"retry_delay_ms":%d}' % 10 ** 400,
+                cl_result()]
+        _, em, res = drive_lines(claude.Adapter(), recs)
+        self.assertEqual([e["retry_at"] for e in em.of("error")], [None, None])
+        self.assertEqual(res["status"], "completed")
+        recs = self.pi_run('{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":%d,"errorMessage":"529 overloaded"}' % 10 ** 400,
+                           self.pi_msg({"input": 1, "output": 1}))
+        _, em, res = drive_lines(pi.Adapter(), recs)
+        self.assertEqual([e["retry_at"] for e in em.of("error")], [None])
         self.assertEqual(res["status"], "completed")
 
     def test_claude_absurdly_nested_record_does_not_crash(self):
@@ -608,6 +636,26 @@ class NumericRobustnessTests(unittest.TestCase):
         errs = em.of("error")
         self.assertEqual([e["class"] for e in errs], [UNKNOWN])
         self.assertIn("usage", errs[0]["message"])
+
+    def test_pi_huge_int_cost_drops_only_that_value_and_run_completes(self):
+        bad = {"input": 10 ** 400, "output": 3, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 10 ** 400}}
+        good = {"input": 5, "output": 4, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0.25}}
+        _, em, res = drive_lines(pi.Adapter(), self.pi_run(self.pi_msg(bad), self.pi_msg(good)))
+        self.assertEqual(res["status"], "completed")
+        (u,) = em.of("usage")
+        self.assertEqual((u["input"], u["output"], u["cost_usd"]), (5, 7, 0.25))
+        errs = em.of("error")
+        self.assertEqual([e["class"] for e in errs], [UNKNOWN])  # reported once per session
+        self.assertIn("cost.total", errs[0]["message"])
+
+    def test_pi_accumulating_huge_int_costs_cannot_overflow(self):
+        # Each int converts to float on its own; their int sum would not, so the accumulator must stay a float.
+        big = {"input": 1, "output": 1, "cost": {"total": 10 ** 308}}
+        _, em, res = drive_lines(pi.Adapter(), self.pi_run(self.pi_msg(big), self.pi_msg(big)))
+        self.assertEqual(res["status"], "completed")
+        (u,) = em.of("usage")
+        self.assert_finite_usage(u)
+        self.assertEqual((u["input"], u["output"]), (2, 2))
 
     def test_pi_accumulated_usage_cannot_overflow(self):
         big = {"input": INT64, "output": 1, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 1e308}}
