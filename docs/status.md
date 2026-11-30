@@ -10,7 +10,7 @@ claim and link here for the detail. Label meanings are in
 
 - No live harness session has run on the final code. Live agy is `BLOCKED`.
   Resume has no live evidence, and no real adapter supports it.
-- Offline checks passed on one Linux host on 2026-11-29 and 2026-11-30: 254
+- Offline checks passed on one Linux host on 2026-11-30: 254
   runtime unit tests and the fake-mode runs of the live scripts. A fake pass is not
   live evidence.
 - The network is not enforced by the sandbox.
@@ -18,8 +18,9 @@ claim and link here for the detail. Label meanings are in
 ## Host and revisions
 
 All observations come from one development host: Linux, Python 3.14.10, with
-`bwrap` available. Dates are 2026-11-29 and 2026-11-30. They are dated samples,
-not guarantees for other hosts or harness versions.
+`bwrap` available. All checks were observed on 2026-11-30; the superseded benchmark
+sample below is dated 2026-11-29. They are dated samples, not guarantees for other
+hosts or harness versions.
 
 The runtime was built in separate checkouts and then integrated. The ids below
 are the internal stream names and commits of the reviewed code.

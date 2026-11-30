@@ -10,7 +10,8 @@ is not a hosted service, and it does not replace your harness or its model setti
 > **Warning**
 >
 > - Native-only use (the default) is covered by the offline tests: installers, terminal
->   UI and ownership gates.
+>   UI and ownership gates. **NOT RUN:** Pi native-only byte-compatibility with the
+>   pre-runtime installer ([status](docs/status.md)).
 > - The optional runtime (`quintet-rt`) needs Linux and `bwrap` and has known gaps. Treat
 >   it as experimental.
 > - **NOT RUN:** no live harness session has run on the runtime's final code, and the
@@ -124,5 +125,6 @@ benchmark are opt-in and spend a shared budget. See
 - [Documentation index](docs/README.md), [decision records](docs/adr/README.md) and
   [references](docs/references.md).
 - [Shared contract](AGENTS.md), [worker profiles](agents/) and [skills](skills/),
-  including opt-in Alien Science Ideation and the weight-space network audit.
+  including Alien Science Ideation (installed by default, loaded only on explicit
+  request) and the weight-space network audit.
 - License: the repository has no license file. Do not assume a license.
