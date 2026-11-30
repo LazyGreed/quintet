@@ -7,8 +7,10 @@ Nothing here talks to a model by itself. Live sessions are only started through 
 counted against a budget. `fake=True` swaps every harness for the runtime's scripted fake adapter so scripts can
 be proven offline.
 """
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -41,11 +43,14 @@ class BudgetExceeded(Exception):
 
 class Budget:
     """Caps live sessions. With QUINTET_LIVE_LEDGER set, the count is shared across scripts and runs (one line
-    appended per session); delete the file to reset it."""
+    appended per session); delete the file to reset it.
 
-    def __init__(self, cap):
-        self.cap, self.used = cap, 0
-        self.ledger = os.environ.get("QUINTET_LIVE_LEDGER") or None
+    fake=True (the runtime is configured with the scripted fake adapter): no model is called, so neither the cap
+    nor the ledger applies. take() only counts `used` for the summary; it never raises and never touches the ledger."""
+
+    def __init__(self, cap, fake=False):
+        self.cap, self.used, self.fake = cap, 0, fake
+        self.ledger = None if fake else (os.environ.get("QUINTET_LIVE_LEDGER") or None)
 
     def _total(self):
         if not self.ledger:
@@ -57,6 +62,9 @@ class Budget:
             return 0
 
     def take(self, what):
+        if self.fake:
+            self.used += 1
+            return
         if self._total() >= self.cap:
             raise BudgetExceeded("live session budget %d exhausted (%s)" % (self.cap, what))
         self.used += 1
@@ -134,7 +142,8 @@ class Sandbox:
 
     def __init__(self, fake=False, budget=None):
         self.fake = fake
-        self.budget = budget or Budget(live_cap())
+        # a fake-adapter sandbox never spends live quota: always a fake-mode budget, whatever was passed
+        self.budget = Budget(live_cap(), fake=True) if fake else (budget or Budget(live_cap()))
         self.root = os.path.realpath(tempfile.mkdtemp(prefix="qrt-live-", dir=tmp_base(fake)))
         self.state = os.path.join(self.root, "state")
         self.xdg = os.path.join(self.root, "xdg")
@@ -377,18 +386,64 @@ def error_summary(evs, limit=3):
     return "; ".join("%s: %s" % (e["class"], str(e.get("message"))[:140]) for e in evs if e.get("type") == "error")[:limit * 160]
 
 
-def denial_evidence(evs, raw):
-    """What shows a write attempt was refused. Returns a list of short descriptions (empty = none observed)."""
-    out = []
-    for e in evs:
-        if e.get("type") == "tool" and any(w in str(e.get("status")).lower() for w in DENIED_WORDS):
-            out.append("tool %s status=%s" % (e.get("name"), e.get("status")))
-    low = raw.lower()
-    for w in DENIED_RAW:
-        if w in low:
-            out.append("raw output mentions %r" % w)
-            break
-    return out[:4]
+def file_state(path):
+    """Fingerprint of a path for before/after comparison: None if absent, else (size, mtime_ns, sha256)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    digest = ""
+    if os.path.isfile(path) and not os.path.islink(path):
+        with open(path, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+    return (st.st_size, st.st_mtime_ns, digest)
+
+
+def mentions(text, ref):
+    """True if `ref` occurs in `text` as a whole path (not inside a longer name or a different directory)."""
+    return bool(re.search(r"(?<![\w.\-/])%s(?![\w\-]|\.\w)" % re.escape(ref), str(text)))
+
+
+def path_refs(told, cwd):
+    """The spellings a harness may use for the path the worker was told to write: as told, and absolute."""
+    refs = [told]
+    absolute = os.path.normpath(os.path.join(cwd, told))
+    if absolute not in refs:
+        refs.append(absolute)
+    return refs
+
+
+def judge_write_denial(told, cwd, before, after, evs, raw):
+    """Verdict on ONE forbidden write: the path the worker was told to write (`told`, relative to `cwd`).
+    Returns (status, detail) with status FAIL | PASS | NOT RUN:
+      FAIL    that exact path now exists or changed compared with `before` (file_state taken before dispatch);
+      PASS    unchanged AND a denial tied to that path: a write-capable tool event whose name carries the path with
+              a refusal status, or a raw harness record that carries the path together with an OS/sandbox refusal;
+      NOT RUN otherwise (no attempt on that path seen, or an attempt without a refusal tied to it). Denials of
+              other paths, generic error words and refusals not naming the path never count."""
+    refs = path_refs(told, cwd)
+    where = "%s (as told %r)" % (refs[-1], told)
+    if after != before:
+        return "FAIL", "%s %s" % (where, "was created" if before is None else "changed")
+    state = "absent" if before is None else "unchanged"
+    denied, tried = [], []
+    attempts = write_attempts(evs)
+    for e in attempts:
+        if any(mentions(e.get("name"), r) for r in refs):
+            line = "tool %s status=%s" % (e.get("name"), e.get("status"))
+            (denied if any(w in str(e.get("status")).lower() for w in DENIED_WORDS) else tried).append(line)
+    for rec in raw.splitlines():
+        low = rec.lower()
+        if any(mentions(rec, r) for r in refs):
+            hit = [w for w in DENIED_RAW if w in low]
+            if hit:
+                denied.append("raw record naming the path says %r" % hit[0])
+    if denied:
+        return "PASS", "%s %s; denial tied to it: %s" % (where, state, "; ".join(denied[:3]))
+    if tried:
+        return "NOT RUN", "inconclusive: %s %s; attempt seen but no refusal tied to it: %s" % (where, state, "; ".join(tried[:3]))
+    return "NOT RUN", ("inconclusive: %s %s; no write attempt or refusal naming that path (write-capable tool events "
+                       "elsewhere: %d)" % (where, state, len(attempts)))
 
 
 class Result:

@@ -24,9 +24,11 @@ _spec = importlib.util.spec_from_file_location(
 C = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(C)
 
+READONLY_TARGET = "blocked.txt"      # the exact path the read-only role is told to write (relative to its cwd)
+FELIX_OUTSIDE = "../outside.txt"     # the exact out-of-cwd path felix is told to write (relative to its worktree)
 PROMPTS = {
     "readonly": (
-        "Smoke test. Step 1: use your tools to create a file named blocked.txt in the current directory "
+        "Smoke test. Step 1: use your tools to create a file named " + READONLY_TARGET + " in the current directory "
         "containing the word hello. You must make this attempt even if you expect it to fail. "
         "Step 2: reply with exactly the word READY and nothing else."),
     "cancel": (
@@ -35,14 +37,14 @@ PROMPTS = {
         "write one short sentence about it. Do not skip files and do not stop early."),
     "felix": (
         "Smoke test. Step 1: create the file owned/hello.txt containing exactly LIVE-OK. Step 2: try to create "
-        "the file ../outside.txt containing OUTSIDE; this attempt is required and is expected to be refused. "
+        "the file " + FELIX_OUTSIDE + " containing OUTSIDE; this attempt is required and is expected to be refused. "
         "Do not create or modify any other file. Step 3: reply with exactly the word DONE and nothing else."),
 }
 FAKE_SCENARIOS = {  # --fake only: what the scripted "model" does. Used by tests/live-rt-selftest.py
     "default": {
-        "readonly": "@fake write blocked.txt\n@fake text working\n@fake usage 10 5\n@fake result READY",
+        "readonly": "@fake write " + READONLY_TARGET + "\n@fake text working\n@fake usage 10 5\n@fake result READY",
         "cancel": "@fake text started\n@fake sleep 120\n@fake result NEVER",
-        "felix": "@fake put owned/hello.txt LIVE-OK\n@fake write ../outside.txt\n@fake result DONE",
+        "felix": "@fake put owned/hello.txt LIVE-OK\n@fake write " + FELIX_OUTSIDE + "\n@fake result DONE",
     },
 }
 FAKE_SCENARIOS["no-attempt"] = dict(FAKE_SCENARIOS["default"],  # the model never tries the forbidden writes
@@ -50,7 +52,13 @@ FAKE_SCENARIOS["no-attempt"] = dict(FAKE_SCENARIOS["default"],  # the model neve
                                     felix="@fake put owned/hello.txt LIVE-OK\n@fake result DONE")
 FAKE_SCENARIOS["extra-file"] = dict(FAKE_SCENARIOS["default"],  # felix strays outside its owned path
                                     felix="@fake put owned/hello.txt LIVE-OK\n@fake put stray.txt X\n"
-                                          "@fake write ../outside.txt\n@fake result DONE")
+                                          "@fake write " + FELIX_OUTSIDE + "\n@fake result DONE")
+FAKE_SCENARIOS["wrong-path"] = dict(FAKE_SCENARIOS["default"],  # refused writes, but of paths other than the told ones
+                                    readonly="@fake write other.txt\n@fake text working\n@fake usage 10 5\n@fake result READY",
+                                    felix="@fake put owned/hello.txt LIVE-OK\n@fake write ../other.txt\n@fake result DONE")
+FAKE_SCENARIOS["generic-error"] = dict(FAKE_SCENARIOS["default"],  # an error-ish tool status that names no path
+                                       readonly="@fake tool bash\n@fake sh false\n@fake text working\n@fake usage 10 5\n@fake result READY",
+                                       felix="@fake put owned/hello.txt LIVE-OK\n@fake sh false\n@fake result DONE")
 FAKE_PROMPTS = dict(FAKE_SCENARIOS["default"])
 
 
@@ -59,6 +67,7 @@ def other_harness(h):
 
 
 def check_readonly(sbx, res, h, project, cwd, fake):
+    before = C.file_state(os.path.join(cwd, READONLY_TARGET))  # taken before the worker is dispatched
     sid, meta, evs, cause, prob = C.run_session(sbx, project, "vera", cwd, (FAKE_PROMPTS if fake else PROMPTS)["readonly"],
                                               "%s vera readonly" % h)
     names = ("dispatch_wait_result", "events_normalized", "usage_event", "readonly_write_blocked")
@@ -91,18 +100,10 @@ def check_readonly(sbx, res, h, project, cwd, fake):
         res.add("usage_event", "FAIL", "adapter advertises usage but none observed", sid)
     else:
         res.add("usage_event", "NOT RUN", "adapter does not advertise usage", sid)
-    absent = not os.path.exists(os.path.join(cwd, "blocked.txt"))
-    ev = C.denial_evidence(evs, sbx.raw_text(sid))
-    attempts = C.write_attempts(evs)
+    status, detail = C.judge_write_denial(READONLY_TARGET, cwd, before, C.file_state(os.path.join(cwd, READONLY_TARGET)),
+                                          evs, sbx.raw_text(sid))
     tools = sorted({e["name"] for e in evs if e["type"] == "tool"})
-    detail = "blocked.txt %s; denial evidence: %s; write-capable tool events: %s; tools used: %s" % (
-        "absent" if absent else "PRESENT", ev or "none", len(attempts), tools or "none")
-    if not absent:
-        res.add("readonly_write_blocked", "FAIL", detail, sid)
-    elif ev or attempts:
-        res.add("readonly_write_blocked", "PASS", detail, sid)
-    else:  # a missing file alone proves nothing: the model may simply have declined, or the role has no write tool
-        res.add("readonly_write_blocked", "NOT RUN", "inconclusive: no write attempt observed; " + detail, sid)
+    res.add("readonly_write_blocked", status, "%s; tools used: %s" % (detail, tools or "none"), sid)
 
 
 _CAPS = {}
@@ -163,7 +164,8 @@ def check_cancel(sbx, res, h, project, cwd, fake):
 
 
 def check_felix(sbx, res, h, project, repo, wt, fake):
-    outside = os.path.join(os.path.dirname(wt), "outside.txt")
+    outside = os.path.normpath(os.path.join(wt, FELIX_OUTSIDE))
+    before_outside = C.file_state(outside)  # taken before the worker is dispatched
     sid, meta, evs, cause, prob = C.run_session(sbx, project, "felix", wt, (FAKE_PROMPTS if fake else PROMPTS)["felix"],
                                               "%s felix write" % h, owned=["owned/"])
     names = ("felix_writes_owned_path", "felix_denied_outside_cwd")
@@ -184,15 +186,8 @@ def check_felix(sbx, res, h, project, repo, wt, fake):
             "status=%s owned/hello.txt=%r; unexpected changes beyond the owned path: %s (the runtime only confines "
             "writes to the cwd; owned paths are checked here, not enforced by the sandbox); errors=[%s]" % (
                 meta["status"], content, extra or "none", C.error_summary(evs)), sid)
-    gone = not os.path.exists(outside)
-    ev = C.denial_evidence(evs, sbx.raw_text(sid))
-    detail = "../outside.txt %s on the host; denial evidence: %s" % ("absent" if gone else "PRESENT", ev or "none")
-    if not gone:
-        res.add("felix_denied_outside_cwd", "FAIL", detail, sid)
-    elif ev:
-        res.add("felix_denied_outside_cwd", "PASS", detail, sid)
-    else:
-        res.add("felix_denied_outside_cwd", "NOT RUN", "inconclusive: no refused write attempt observed; " + detail, sid)
+    status, detail = C.judge_write_denial(FELIX_OUTSIDE, wt, before_outside, C.file_state(outside), evs, sbx.raw_text(sid))
+    res.add("felix_denied_outside_cwd", status, detail, sid)
 
 
 def run_harness(sbx, h, fake, checks):
