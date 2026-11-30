@@ -107,6 +107,16 @@ class Store:
         finally:
             os.close(fd)
 
+    @contextlib.contextmanager
+    def guard(self, name):
+        """Blocking store-wide flock, to make check-then-create sequences (overlap checks) atomic across dispatchers."""
+        fd = os.open(os.path.join(self.root, "leases", name + ".guard"), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
     def update(self, sid, **kw):
         with self.locked(sid):
             meta = self.read(sid)

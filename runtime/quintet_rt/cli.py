@@ -87,6 +87,15 @@ def _summary(store, sid):
     return out
 
 
+def _timeout(a):
+    """--timeout must be a positive, finite number of seconds (0 or negative used to mean 'no timeout' or expire
+    instantly; neither is a deliberate request)."""
+    t = a.timeout
+    if t is None or not (t > 0) or t == float("inf"):
+        raise UsageError("--timeout must be a positive number of seconds, got %r" % (t,))
+    return t
+
+
 def _plan(cfg, role, cwd, root):
     b = cfg["agents"][role] if cfg else None
     access = config.ACCESS[role]
@@ -104,10 +113,16 @@ def _plan(cfg, role, cwd, root):
     out.update(binding=b, argv=list(argv), prompt_delivery="adapter protocol (stdin); never argv",
                env_keys=sorted(policy.clean_env(cred, aenv)),
                effort_supported=(b["effort"] is None or b["effort"] in adapter.harness_effort_map()),
-               sandbox_argv=policy.sandbox_argv(
-                   access, cwd, bw, root, "<scratch-home>", policy.git_dirs(cwd),
-                   policy.exposure(argv, adapter.readonly_paths(), policy.masked_dirs(),
-                                   policy.clean_env(cred, aenv).get("PATH"))) if bw else None)
+               sandbox_argv=None)
+    if bw:
+        private = {"refs": "<private-refs-copy>", "logs": "<private-logs-copy>"} if access == "write" else None
+        try:
+            out["sandbox_argv"] = policy.sandbox_argv(
+                access, cwd, bw, root, "<scratch-home>", policy.git_dirs(cwd),
+                policy.exposure(argv, adapter.readonly_paths(), policy.masked_dirs(),
+                                policy.clean_env(cred, aenv).get("PATH")), private=private)
+        except Blocked as e:  # a plan explains the refusal instead of failing
+            out["blocked"] = str(e)
     return out
 
 
@@ -129,13 +144,29 @@ def _doctor(project, cfg, srcs, cfg_error):
             if ad[h].get("installed"):
                 row.update(policy.restrictions(config.ACCESS[role], adapters.get(h), chk["ok"]))
             matrix.append(row)
+    problems = [] if chk["ok"] else ["sandbox: %s" % chk["reason"]]
+    if cfg_error:
+        problems.append("config: %s" % cfg_error)
+    for role in (config.ROLES if cfg else ()):
+        h = cfg["agents"][role]["harness"]
+        if config.route(cfg, role) == "native":
+            continue  # served by the host's native subagent: no adapter involved
+        a = ad[h]
+        probe = a.get("probe") if isinstance(a.get("probe"), dict) else {}
+        if not a.get("installed"):
+            problems.append("%s: adapter %s missing (%s)" % (role, h, a.get("reason")))
+        elif a.get("probe_error"):
+            problems.append("%s: adapter %s probe failed (%s)" % (role, h, a["probe_error"]))
+        elif probe.get("usable") is False:
+            problems.append("%s: adapter %s not usable (%s%s)" % (
+                role, h, probe.get("class") or "unknown", ": " + str(probe["reason"]) if probe.get("reason") else ""))
     return {"platform": platform.platform(), "python": platform.python_version(), "sandbox": chk,
             "config": {"sources": srcs, "error": cfg_error, "effective": cfg}, "adapters": ad, "matrix": matrix,
-            "dispatch_ready": bool(chk["ok"] and not cfg_error),
+            "dispatch_ready": not problems, "not_ready": problems,
             "warnings": ["TEST MODE: QUINTET_RT_TESTING and QUINTET_RT_FAKE_ADAPTER are set; every harness is the "
                          "scripted fake, NOT a real model. Never use this for real work."]
             if adapters.fake_enabled() else [],
-            "in_worker": bool(os.environ.get("QUINTET_WORKER"))}
+            "in_worker": policy.guard_marker() is not None}
 
 
 def _doctor_text(r):
@@ -147,20 +178,24 @@ def _doctor_text(r):
     for m in r["matrix"]:
         L.append("%s/%s [%s] tool=%s fs=%s net=%s" % (m["role"], m["harness"], m["route"], m.get("tool_restriction"),
                                                        m.get("filesystem_restriction"), m.get("network_restriction")))
+    L += ["not ready: " + p for p in r["not_ready"]]
     L.append("dispatch_ready: %s" % r["dispatch_ready"])
     return "\n".join(L)
 
 
 def _guard_worker():
-    if os.environ.get("QUINTET_WORKER"):
-        raise Blocked("recursion guard: QUINTET_WORKER is set; workers must not dispatch workers")
+    """Mutating commands (dispatch, resume, cancel, reconcile) are refused inside a worker. Any non-empty value of a
+    marker counts, including "0"; the markers are set by policy.clean_env for every sandboxed worker."""
+    marker = policy.guard_marker()
+    if marker:
+        raise Blocked("recursion guard: %s is set; workers must not dispatch, resume or cancel workers" % marker)
 
 
 def _launch(a, store, cfg, role, cwd, prompt, **kw):
     if config.route(cfg, role) == "native":
         raise UsageError("role %s routes native (same harness as main, no overrides); use the host's native subagent" % role)
     config.guard_cwd(os.path.realpath(a.project or os.getcwd()), cwd, config.ACCESS[role])
-    meta = supervisor.start_session(store, role, cfg["agents"][role], cwd, prompt, timeout=a.timeout or None, **kw)
+    meta = supervisor.start_session(store, role, cfg["agents"][role], cwd, prompt, timeout=_timeout(a), **kw)
     return {"session": meta["id"], "status": meta["status"], "role": role, "harness": meta["harness"],
             "route": "runtime"}
 
@@ -183,11 +218,13 @@ def run(a, out):
     store = state.Store(state.state_dir(project))
     if a.cmd == "dispatch":
         _guard_worker()
+        _timeout(a)
         cwd = _cwd(a.cwd)
         prompt = compose_prompt(root, a.role, config.ACCESS[a.role], a.stream, a.owned, _brief(a.brief))
         return _launch(a, store, cfg, a.role, cwd, prompt, stream=a.stream, owned=a.owned), 0
     if a.cmd == "resume":
         _guard_worker()
+        _timeout(a)
         supervisor.reconcile_one(store, a.id)
         old = store.read(a.id)
         if old["status"] not in events.TERMINAL:
@@ -198,7 +235,8 @@ def run(a, out):
             raise Blocked("session %s has a malformed native session id; refusing to pass it to a harness" % a.id)
         if cfg is None or cfg["agents"][old["role"]]["harness"] != old["harness"]:
             raise UsageError("configured harness for %s no longer matches the session's (%s)" % (old["role"], old["harness"]))
-        res = _launch(a, store, cfg, old["role"], old["cwd"], _brief(a.brief), stream=old["stream"],
+        prompt = compose_prompt(root, old["role"], old["access"], old["stream"], old["owned_paths"], _brief(a.brief))
+        res = _launch(a, store, cfg, old["role"], old["cwd"], prompt, stream=old["stream"],
                       owned=old["owned_paths"], resume_of=a.id, resume_id=old["native_session_id"])
         return res, 0
     if a.cmd == "wait":
@@ -225,8 +263,10 @@ def run(a, out):
                 "errors": [e for e in evs if e["type"] == "error"],
                 "usage": [e for e in evs if e["type"] == "usage"]}, 0 if m["status"] == "completed" else 1
     if a.cmd == "cancel":
+        _guard_worker()
         return {"id": a.id, "cancel": supervisor.cancel(store, a.id)}, 0
     if a.cmd == "reconcile":
+        _guard_worker()
         return {"crashed": supervisor.reconcile(store)}, 0
     raise UsageError("unknown command")
 

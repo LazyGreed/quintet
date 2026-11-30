@@ -3,7 +3,9 @@
 No daemon: `dispatch` starts one detached supervisor per session; it exits when the session ends.
 """
 import calendar
+import contextlib
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -20,6 +22,58 @@ BOOT = ("import sys; sys.path.insert(0, sys.argv[1]); "
 TEXTS_CAP = 1 << 20     # chars of text kept as the fallback result_text
 RAW_CAP = 64 << 20      # bytes of raw provider output kept in raw.jsonl; the rest is dropped with a marker
 RT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def validate_spec(adapter, spec, sid):
+    """Build the adapter's argv/env the way run() will and refuse anything unusable, so a bad spec is a synchronous
+    Blocked (exit 3) at dispatch instead of a crashed background session. Returns (argv, env)."""
+    name = getattr(adapter, "name", "?")
+    try:
+        cred = adapter.credential_spec()
+        argv, aenv = adapter.argv_env(spec)
+    except Blocked:
+        raise
+    except Exception as e:
+        raise Blocked("adapter %s rejected the session spec: %s: %s" % (name, type(e).__name__, e))
+    if not isinstance(argv, (list, tuple)) or not argv or not all(isinstance(x, str) and "\0" not in x for x in argv):
+        raise Blocked("adapter %s produced an invalid argv (need a non-empty list of NUL-free strings)" % name)
+    if not argv[0]:
+        raise Blocked("adapter %s produced an empty executable" % name)
+    if spec.prompt and any(spec.prompt in x for x in argv):
+        raise Blocked("adapter %s put the prompt into argv; prompts must be delivered over the adapter protocol" % name)
+    if aenv is None:
+        aenv = {}
+    if not isinstance(aenv, dict) or not all(isinstance(k, str) and k and "=" not in k and "\0" not in k
+                                             and isinstance(v, str) and "\0" not in v for k, v in aenv.items()):
+        raise Blocked("adapter %s produced an invalid env (need str -> str, no '=' or NUL in names)" % name)
+    env = policy.clean_env(cred, aenv, sid)
+    exe = argv[0] if os.sep in argv[0] else shutil.which(argv[0], path=env.get("PATH"))
+    if not exe or not os.path.isfile(exe) or not os.access(exe, os.X_OK):
+        raise Blocked("adapter %s executable %r was not found or is not executable" % (name, argv[0]))
+    return list(argv), env
+
+
+def _owned_conflict(store, sid, owned, common):
+    """Blocked when an --owned pattern overlaps one of another ACTIVE write session on the same repository."""
+    for other in store.ids():
+        if other == sid:
+            continue
+        try:
+            m = store.read(other)
+        except ValueError:
+            continue
+        if m["status"] in events.TERMINAL or m.get("access") != "write":
+            continue
+        if not (store.alive(m) or (not m.get("supervisor") and time.time() - _age(m["created_at"]) < 30)):
+            continue
+        oc = (m.get("git") or {}).get("common")
+        if oc and common and oc != common:
+            continue
+        for a in owned:
+            for b in m.get("owned_paths") or ():
+                if policy.owned_overlap(a, b):
+                    raise Blocked("--owned %r overlaps %r owned by active session %s; owned paths of concurrent "
+                                  "write sessions must be disjoint" % (a, b, other))
 
 
 def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, owned=(),
@@ -41,23 +95,34 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
             raise Blocked("operator-owned path %s lies inside the worker cwd" % p)
     if policy.inside(cwd, store.root):
         raise Blocked("worker cwd lies inside the state dir")
+    policy.check_cwd(cwd)
+    git = None
+    if access == "write":
+        gitdir, common, branch = policy.require_linked_worktree(cwd)
+        git = {"common": common, "branch": branch}
     chk = policy.check()
     if not chk["ok"]:
         raise Blocked("sandbox unavailable: %s" % chk["reason"])
-    policy.check_cwd(cwd)
     sid = state.new_id()
+    validate_spec(adapter, RunSpec(role=role, access=access, cwd=cwd, prompt=prompt, model=binding["model"],
+                                   effort=binding["effort"], session_id=sid, resume_id=resume_id,
+                                   scratch_home=policy.SCRATCH, owned_paths=tuple(owned), timeout=timeout), sid)
     fds = []
     try:
-        if access == "write":
-            fds.append(store.lease("cwd-" + state.digest(os.path.realpath(cwd)), sid))
-            if stream:
-                fds.append(store.lease("stream-%s-%s" % (role, state.digest(stream)), sid))
-        meta = {"id": sid, "role": role, "access": access, "stream": stream, "harness": binding["harness"],
-                "model": binding["model"], "effort": binding["effort"], "account": acct, "cwd": cwd,
-                "owned_paths": list(owned), "timeout": timeout, "resume_of": resume_of, "resume_id": resume_id,
-                "native_session_id": resume_id, "supervisor": None, "child_pid": None, "status": "starting",
-                "created_at": events.now(), "started_at": None, "finished_at": None}
-        store.create(sid, meta, prompt)
+        # The overlap check and the session record are one critical section: two concurrent dispatches cannot both
+        # pass the check before either is visible to the other.
+        with (store.guard("dispatch") if access == "write" else contextlib.nullcontext()):
+            if access == "write":
+                fds.append(store.lease("cwd-" + state.digest(os.path.realpath(cwd)), sid))
+                if stream:
+                    fds.append(store.lease("stream-%s-%s" % (role, state.digest(stream)), sid))
+                _owned_conflict(store, sid, owned, git["common"])
+            meta = {"id": sid, "role": role, "access": access, "stream": stream, "harness": binding["harness"],
+                    "model": binding["model"], "effort": binding["effort"], "account": acct, "cwd": cwd,
+                    "owned_paths": list(owned), "timeout": timeout, "resume_of": resume_of, "resume_id": resume_id,
+                    "native_session_id": resume_id, "supervisor": None, "child_pid": None, "status": "starting",
+                    "git": git, "created_at": events.now(), "started_at": None, "finished_at": None}
+            store.create(sid, meta, prompt)
         log = open(store.path(sid, "supervisor.log"), "ab")
         try:
             proc = subprocess.Popen([sys.executable, "-I", "-B", "-c", BOOT, RT_DIR, store.root, sid],
@@ -100,10 +165,11 @@ class Emitter:
         self.started, self.texts, self.lock = False, [], threading.Lock()
         self.text_len, self.text_cut = 0, False
         self.rawlock, self.raw_len, self.raw_cut = threading.Lock(), 0, False
+        self.redactor = events.DEFAULT_REDACTOR  # replaced by the run's redactor once the credentials are known
         self.rawfd = os.open(store.path(sid, "raw.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
 
     def raw(self, line):
-        data = (line + "\n").encode("utf-8", "replace")
+        data = (self.redactor.text(line) + "\n").encode("utf-8", "replace")
         with self.rawlock:
             if self.raw_len + len(data) > RAW_CAP:
                 if not self.raw_cut:
@@ -123,11 +189,13 @@ class Emitter:
                 ev = dict(ev)
                 if ev.get("type") == "session.started":
                     ev.setdefault("harness", self.harness)
+                if ev.get("type") == "error" and ev.get("class") is None:
+                    ev["class"] = events.classify_message(ev.get("message"))  # fallback: the adapter gave no class
                 ev = events.normalize(ev)
                 if ev["type"] == "session.finished":
                     raise ValueError("adapters must not emit session.finished")
             except (ValueError, TypeError, AttributeError) as e:
-                ev = {"type": "error", "class": "other", "message": "invalid adapter event: %s" % e, "retry_at": None}
+                ev = {"type": "error", "class": "unknown", "message": "invalid adapter event: %s" % e, "retry_at": None}
             if ev["type"] != "session.started":
                 self.ensure_started()
             self._write(ev)
@@ -159,22 +227,28 @@ def run(store, sid):
     store.update(sid, status="running", started_at=events.now(),
                  supervisor={"pid": os.getpid(), "token": state.pid_token(os.getpid())})
     cancel_ev, reason, result, failure = threading.Event(), None, None, None
-    proc, cred, home, src, seeded = None, None, None, None, {}
+    proc, cred, home, src, seeded, priv = None, None, None, None, {}, None
+    violated = False
     try:
         adapter = adapters.get(meta["harness"])
         cred = adapter.credential_spec()
         home, src, seeded = policy.seed_scratch(sdir, cred, meta["account"])
+        red = events.Redactor(policy.credential_values(home, cred, os.environ))
+        writer.redactor = emit.redactor = red
         spec = RunSpec(role=meta["role"], access=meta["access"], cwd=meta["cwd"], prompt=_read(store.path(sid, "prompt.txt")),
                        model=meta["model"], effort=meta["effort"], session_id=sid, resume_id=meta["resume_id"],
                        scratch_home=policy.SCRATCH, owned_paths=tuple(meta["owned_paths"]), timeout=meta["timeout"])
-        argv, aenv = adapter.argv_env(spec)
+        argv, env = validate_spec(adapter, spec, sid)
         bw = policy.find_bwrap()
         if not bw:
             raise Blocked("bwrap disappeared; refusing to run unsandboxed")
         git = policy.git_dirs(meta["cwd"])
-        env = policy.clean_env(cred, aenv)
+        if meta["access"] == "write":
+            gitdir, common, _ = policy.require_linked_worktree(meta["cwd"])
+            priv = policy.PrivateGit(common, gitdir, sdir)
         expose = policy.exposure(argv, adapter.readonly_paths(), policy.masked_dirs(), env.get("PATH"))
-        full = policy.sandbox_argv(meta["access"], meta["cwd"], bw, store.root, home, git, expose) + list(argv)
+        full = policy.sandbox_argv(meta["access"], meta["cwd"], bw, store.root, home, git, expose,
+                                   private=priv.binds if priv else None) + list(argv)
         errlog = open(store.path(sid, "harness.stderr"), "ab")
         try:
             proc = subprocess.Popen(full, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errlog,
@@ -227,7 +301,7 @@ def run(store, sid):
     except BaseException as e:
         failure = "supervisor error: %s: %s" % (type(e).__name__, e)
         if isinstance(e, Blocked):
-            _err(emit, "policy", str(e))
+            _err(emit, "policy_violation", str(e))
     finally:
         if proc is not None:
             _killpg(proc, signal.SIGKILL)  # sweep stragglers
@@ -235,22 +309,36 @@ def run(store, sid):
                 proc.wait(5)
             except subprocess.TimeoutExpired:
                 pass
+        if priv is not None:  # the worker is dead: audit its private refs, write back only the own branch
+            try:
+                violations, notes = priv.finish()
+                for v in violations:
+                    _err(emit, "policy_violation", v)
+                for n in notes:
+                    _err(emit, "unknown", n)
+                violated = bool(violations or notes)
+            except Exception as e:
+                _err(emit, "policy_violation", "could not verify git refs after the session: %s" % e)
+                violated = True
+            finally:
+                priv.cleanup()
         if cred is not None and home:
             try:
                 refused = []
                 policy.writeback(home, src, cred, seeded, refused)
                 for r in refused:
-                    _err(emit, "policy", "credential writeback refused: " + r)
+                    _err(emit, "policy_violation", "credential writeback refused: " + r)
             except Exception as e:
-                _err(emit, "other", "credential writeback failed: %s" % e)
-        _finish(store, sid, emit, writer, result, reason or ("cancelled" if stop.is_set() else None), failure, proc)
+                _err(emit, "unknown", "credential writeback failed: %s" % e)
+        _finish(store, sid, emit, writer, result, reason or ("cancelled" if stop.is_set() else None), failure, proc,
+                violated)
 
 
-def _finish(store, sid, emit, writer, result, reason, failure, proc):
+def _finish(store, sid, emit, writer, result, reason, failure, proc, violated=False):
     """Always write a terminal session.finished, whatever happened."""
     rc = proc.returncode if proc is not None else None
     if result and result.get("status") == "completed":
-        status = "completed"
+        status = "failed" if violated else "completed"  # a policy_violation never ends as a success
     elif reason:
         status = reason
         if reason == "timeout":
@@ -261,7 +349,7 @@ def _finish(store, sid, emit, writer, result, reason, failure, proc):
         status = "crashed"
         _err(emit, "crash", failure or "harness ended without a result (exit code %s)" % rc)
     if failure and status != "crashed":
-        _err(emit, "other", failure)
+        _err(emit, "unknown", failure)
     emit.ensure_started()
     text = (result or {}).get("result_text")
     if text is None:

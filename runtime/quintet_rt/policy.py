@@ -1,8 +1,10 @@
 """Fail-closed sandbox policy: bubblewrap argv, scratch credential home, env allowlist."""
+import fnmatch
 import glob
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -19,12 +21,19 @@ CRED_MAX = 1 << 20  # largest credential file accepted for write-back (bytes)
 SCRATCH = "/tmp/qhome"  # where the per-session scratch home appears inside the sandbox
 ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "TERM", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
              "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+GUARD_VARS = ("QUINTET_WORKER", "QUINTET_SESSION_DIR")  # recursion-guard markers: any non-empty value counts as set
+NETWORK_POLICY = ("not enforced: the sandbox shares the host network namespace (bwrap --share-net), so a worker has "
+                  "the same network access as the operator, including loopback services and abstract unix sockets; "
+                  "only HTTP(S)/ALL_PROXY variables are passed through. Nothing here restricts or audits network use.")
 GIT_POLICY = ("Every role can read the repository (git log/diff/status work, even when the repo lives under a hidden "
-              "HOME). Felix may write the stream worktree plus the shared git objects/, refs/, logs/ and its own "
-              "worktrees/<id>/ dir; hooks/, config, info/, packed-refs, config.worktree and the worktree's .git pointer, "
-              "commondir and gitdir files are read-only. Refs of OTHER branches and worktrees stay writable (objects/refs "
-              "are shared): that is verified by the gates, not enforced by the sandbox. Global git config is not visible "
-              "(HOME is a scratch dir), so commits need identity via env or -c.")
+              "HOME). Felix needs a LINKED worktree (cwd/.git is a file); the main checkout is refused. Felix may write "
+              "the stream worktree, the shared objects/ and its own worktrees/<id>/ dir. refs/ and logs/ are a "
+              "PRIVATE per-session copy: git commit works, but only the ref of the branch that was checked out at "
+              "dispatch (refs/heads/<branch>) is written back to the real repository when the session ends. Any change "
+              "to another ref or reflog is discarded and reported as a policy_violation error (session status failed). "
+              "hooks/, config, info/, packed-refs, config.worktree and the worktree's .git pointer, commondir and "
+              "gitdir files are read-only. Global git config is not visible (HOME is a scratch dir), so commits need "
+              "identity via env or -c. Network: " + NETWORK_POLICY)
 
 
 class Blocked(Exception):
@@ -117,42 +126,178 @@ def _ro_if_exists(*paths):
     return a
 
 
-def git_binds(access, cwd, gitdir, common):
+def require_linked_worktree(cwd):
+    """(gitdir, common, branch) for a Felix cwd, which must be the root of a LINKED git worktree (cwd/.git is a
+    file). The main checkout (.git is a directory), a subdirectory and a non-repo are refused: their shared git dir
+    cannot be confined per stream. branch is None for a detached HEAD."""
+    cwd = os.path.realpath(cwd)
+    dotgit = os.path.join(cwd, ".git")
+    if not os.path.isfile(dotgit) or os.path.islink(dotgit):
+        raise Blocked("write roles need a linked git worktree (`git worktree add`): %s has no .git file (main "
+                      "checkout, subdirectory or not a repository)" % cwd)
+    dirs = git_dirs(cwd)
+    if not dirs or dirs[0] == dirs[1]:
+        raise Blocked("write roles need a linked git worktree: %s is not one" % cwd)
+    return dirs[0], dirs[1], head_branch(dirs[0])
+
+
+def head_branch(gitdir):
+    """Branch name HEAD points at (refs/heads/<name>), or None when detached/unreadable."""
+    try:
+        with open(os.path.join(gitdir, "HEAD"), encoding="utf-8", errors="replace") as f:
+            head = f.read().strip()
+    except OSError:
+        return None
+    return head[len("ref: refs/heads/"):] if head.startswith("ref: refs/heads/") else None
+
+
+def git_binds(access, cwd, gitdir, common, private=None):
     """Git mounts, to follow the cwd bind. EVERY role gets the common dir read-only (it may sit under a hidden HOME or
-    outside the cwd), so git log/diff/status work. Felix additionally gets rw sub-binds. Linked worktree: objects/,
-    refs/, logs/ and worktrees/<id>. Plain checkout (git dir is the common dir): the dir itself. In both, hooks/,
-    config, info/, packed-refs, config.worktree and the pointer files that could re-aim git at attacker-chosen
-    config/hooks are forced read-only afterwards (later mounts win)."""
+    outside the cwd), so git log/diff/status work. Felix (linked worktree only; anything else is Blocked) additionally
+    gets rw: objects/ and its own worktrees/<id>/ dir.
+
+    Ref protection (M1). A per-branch bind (only refs/heads/<own> + its reflog rw, the rest of refs/ and logs/ ro) was
+    tried under real bwrap and cannot work: `git commit` creates refs/heads/<own>.lock next to the ref and a read-only
+    parent dir yields "Unable to create '.../refs/heads/<own>.lock': Read-only file system"; binding the whole
+    refs/heads dir rw would again expose every branch. So refs/ and logs/ are bound from PRIVATE per-session copies
+    (see private_git): git commit works, nothing reaches the real repo through them, and the supervisor afterwards
+    diffs the private refs against the copy it started from. Only refs/heads/<own branch> is written back (via
+    `git update-ref`, compare-and-swap); any other change is discarded and reported as a policy_violation. Without
+    `private` the refs and logs stay read-only (commits fail, nothing can move). hooks/, config, info/, packed-refs,
+    config.worktree and the pointer files that could re-aim git at attacker-chosen config/hooks are forced
+    read-only afterwards (later mounts win)."""
     write, linked = access == "write", gitdir != common
-    outside = not inside(common, cwd)
+    if write and not linked:
+        raise Blocked("write roles need a linked git worktree; %s is not one" % cwd)
     a = []
-    if linked or outside:
+    if linked or not inside(common, cwd):
         a += ["--ro-bind", common, common]
     if not write:
         return a + _ro_if_exists(*{os.path.join(d, "config.worktree") for d in (gitdir, common)})
-    rw_parent = gitdir  # the one dir whose files the worker can create
-    if linked:
-        for n in ("objects", "refs", "logs"):
-            d = os.path.join(common, n)
-            if os.path.isdir(d):
-                a += ["--bind", d, d]
-        a += ["--bind", gitdir, gitdir]
-    elif outside:
-        a += ["--bind", common, common]
+    d = os.path.join(common, "objects")
+    if os.path.isdir(d):
+        a += ["--bind", d, d]
+    for n in ("refs", "logs"):
+        d = os.path.join(common, n)
+        if private and os.path.isdir(d) and private.get(n):
+            a += ["--bind", private[n], d]
+    a += ["--bind", gitdir, gitdir]
     a += _ro_if_exists(*[os.path.join(common, n) for n in ("hooks", "config", "info", "packed-refs")])
-    if linked:
-        a += _ro_if_exists(*[os.path.join(gitdir, n) for n in ("commondir", "gitdir")])
-        dotgit = os.path.join(cwd, ".git")
-        if os.path.isfile(dotgit):
-            a += _ro_if_exists(dotgit)
+    a += _ro_if_exists(*[os.path.join(gitdir, n) for n in ("commondir", "gitdir")])
+    dotgit = os.path.join(cwd, ".git")
+    if os.path.isfile(dotgit):
+        a += _ro_if_exists(dotgit)
     # config.worktree is read when extensions.worktreeConfig is on: pin it. A missing file is overlaid with
     # /dev/null (bwrap leaves an empty read-only placeholder) so it cannot be created either.
     for cw in sorted({os.path.join(gitdir, "config.worktree"), os.path.join(common, "config.worktree")}):
         if os.path.exists(cw):
             a += ["--ro-bind", cw, cw]
-        elif os.path.dirname(cw) == rw_parent:
+        elif os.path.dirname(cw) == gitdir:
             a += ["--ro-bind", "/dev/null", cw]
     return a
+
+
+_HEX_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_REF_MAX = 4096
+
+
+def _snapshot_refs(root):
+    """{relative path: ("f", bytes) | ("l", target) | ("x", None)} for every non-lock entry under a refs tree."""
+    out = {}
+    for dp, dns, fns in os.walk(root, followlinks=False):
+        for n in dns + fns:
+            full = os.path.join(dp, n)
+            rel = os.path.relpath(full, root)
+            if n.endswith(".lock"):
+                continue
+            st = os.lstat(full)
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = ("l", os.readlink(full))
+            elif stat.S_ISREG(st.st_mode):
+                if st.st_size > _REF_MAX:
+                    out[rel] = ("x", None)
+                else:
+                    with open(full, "rb") as f:
+                        out[rel] = ("f", f.read(_REF_MAX))
+            elif not stat.S_ISDIR(st.st_mode):
+                out[rel] = ("x", None)
+    return out
+
+
+class PrivateGit:
+    """Per-session private copies of the shared git refs/ and logs/ (see git_binds) plus the baseline needed to
+    audit them afterwards."""
+
+    def __init__(self, common, gitdir, sdir):
+        self.common, self.gitdir = common, gitdir
+        self.branch = head_branch(gitdir)
+        self.root = os.path.join(sdir, "gitpriv")
+        shutil.rmtree(self.root, ignore_errors=True)
+        os.makedirs(self.root, mode=0o700)
+        self.binds = {}
+        for n in ("refs", "logs"):
+            src = os.path.join(common, n)
+            if os.path.isdir(src):
+                dst = os.path.join(self.root, n)
+                shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns("*.lock"))
+                self.binds[n] = dst
+        self.before = _snapshot_refs(self.binds["refs"]) if "refs" in self.binds else {}
+        self.head_before = self._head()
+        self.old = self._host_ref(self.branch) if self.branch else None
+
+    def _head(self):
+        try:
+            with open(os.path.join(self.gitdir, "HEAD"), "rb") as f:
+                return f.read(_REF_MAX)
+        except OSError:
+            return None
+
+    def _git(self, *args):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_COMMITTER_NAME="quintet-rt", GIT_COMMITTER_EMAIL="quintet-rt@localhost")
+        return subprocess.run(["git", "--git-dir", self.common] + list(args), env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+
+    def _host_ref(self, branch):
+        r = self._git("rev-parse", "--verify", "-q", "refs/heads/" + branch)
+        return r.stdout.decode().strip() if r.returncode == 0 else ""
+
+    def finish(self):
+        """Audit the private refs, write back the own branch, restore a re-aimed HEAD. Returns (violations, notes):
+        violations are policy_violation messages (changes discarded); notes are non-violation problems."""
+        violations, notes = [], []
+        now = _snapshot_refs(self.binds["refs"]) if "refs" in self.binds else {}
+        own = ("heads/" + self.branch) if self.branch else None
+        for rel in sorted(set(self.before) | set(now)):
+            if rel == own or self.before.get(rel) == now.get(rel):
+                continue
+            what = "deleted" if rel not in now else "created" if rel not in self.before else "modified"
+            violations.append("ref refs/%s was %s (only the worktree's own branch may change; change discarded)" % (rel, what))
+        if self._head() != self.head_before:
+            before = self.head_before or b""
+            if before.startswith(b"ref:") or (self._head() or b"").startswith(b"ref:"):
+                try:
+                    with open(os.path.join(self.gitdir, "HEAD"), "wb") as f:
+                        f.write(before)
+                except OSError as e:
+                    notes.append("could not restore HEAD: %s" % e)
+                violations.append("HEAD was re-aimed away from its dispatch-time target (restored)")
+        if own and self.before.get(own) != now.get(own):
+            cur = now.get(own)
+            new = cur[1].decode("ascii", "replace").strip() if cur and cur[0] == "f" else None
+            if new is None or not _HEX_RE.fullmatch(new):
+                violations.append("own branch ref refs/%s was deleted or made unreadable (change discarded)" % own)
+            elif self._git("cat-file", "-e", new + "^{commit}").returncode != 0:
+                violations.append("own branch ref refs/%s points at a non-commit (change discarded)" % own)
+            elif new != self._host_ref(self.branch):
+                r = self._git("update-ref", "-m", "quintet-rt: felix session", "refs/" + own, new, self.old)
+                if r.returncode != 0:
+                    notes.append("could not update refs/%s to %s (the branch moved on the host during the session?): %s; "
+                                 "the commits are in the object store" % (own, new, r.stderr.decode(errors="replace").strip()))
+        return violations, notes
+
+    def cleanup(self):
+        shutil.rmtree(self.root, ignore_errors=True)
 
 
 def resolver_paths():
@@ -176,7 +321,7 @@ def check_cwd(cwd, home=None):
     return masks
 
 
-def sandbox_argv(access, cwd, bwrap, state_root=None, scratch_real=None, git=None, expose=(), home=None):
+def sandbox_argv(access, cwd, bwrap, state_root=None, scratch_real=None, git=None, expose=(), home=None, private=None):
     """bwrap prefix. Mount order matters (later wins): ro root, tmpfs over /tmp and /run (host sockets), the
     resolver files, tmpfs over HOME,/root,/run/user/* and the state dir, read-only re-exposure of harness install
     trees, the cwd (rw only for write access), scratch home, git binds."""
@@ -197,7 +342,7 @@ def sandbox_argv(access, cwd, bwrap, state_root=None, scratch_real=None, git=Non
     if scratch_real:
         a += ["--bind", scratch_real, SCRATCH]
     if git:
-        a += git_binds(access, cwd, git[0], git[1])
+        a += git_binds(access, cwd, git[0], git[1], private)
     return a + ["--chdir", cwd, "--"]
 
 
@@ -339,22 +484,93 @@ def writeback(home, src, cred, seeded, refused=None):
     return changed
 
 
-def clean_env(cred, adapter_env):
+def clean_env(cred, adapter_env, sid=None):
     """Allowlisted ambient env + adapter env; HOME and the harness config dir point at the scratch home."""
     env = {k: os.environ[k] for k in ENV_ALLOW + tuple(cred.api_env) if k in os.environ}
     env.update(adapter_env or {})
     env["HOME"] = SCRATCH
     env[cred.env_var] = SCRATCH
-    env["QUINTET_WORKER"] = "1"  # recursion guard
+    env["QUINTET_WORKER"] = "1"  # recursion guard (see guard_marker)
+    env["QUINTET_SESSION_DIR"] = sid or "1"  # second marker: marks "this process runs inside a quintet-rt session"
     return env
+
+
+def guard_marker(environ=None):
+    """Name of the first recursion-guard variable that is set to ANY non-empty value ("0" and "false" count), else
+    None. Workers must never dispatch, resume or cancel sessions."""
+    environ = os.environ if environ is None else environ
+    for v in GUARD_VARS:
+        if environ.get(v):
+            return v
+    return None
+
+
+def credential_values(home, cred, env=()):
+    """Literal secret strings to redact: string values inside the scratch-home credential files (JSON leaves, or the
+    lines/whole content of other files) plus the passed-through provider API key values."""
+    out = set()
+
+    def leaves(x):
+        if isinstance(x, str):
+            out.add(x)
+        elif isinstance(x, dict):
+            for v in x.values():
+                leaves(v)
+        elif isinstance(x, list):
+            for v in x:
+                leaves(v)
+    for name in cred.files:
+        try:
+            raw = _read_regular(os.path.join(home, name)).decode("utf-8", "replace")
+        except (OSError, ValueError):
+            continue
+        try:
+            leaves(json.loads(raw))
+        except ValueError:
+            out.add(raw.strip())
+            out.update(l.strip() for l in raw.splitlines())
+    for k in cred.api_env:
+        if k in env:
+            out.add(env[k])
+    return {v for v in out if isinstance(v, str) and len(v) >= 8}
+
+
+def _comps(pattern):
+    p = pattern.replace("\\", "/").strip()
+    while p.startswith("./"):
+        p = p[2:]
+    return [c for c in p.split("/") if c not in ("", ".")]
+
+
+def _comp_overlap(x, y):
+    gx, gy = any(c in x for c in "*?["), any(c in y for c in "*?[")
+    if gx and gy:
+        return True  # two globs: assume they can match a common name
+    if gx:
+        return fnmatch.fnmatchcase(y, x)
+    if gy:
+        return fnmatch.fnmatchcase(x, y)
+    return x == y
+
+
+def owned_overlap(a, b):
+    """Conservative: could two --owned path patterns (literal paths, directories or globs) name a common file? A path
+    also covers everything beneath it, and `**` matches any depth."""
+    ca, cb = _comps(a), _comps(b)
+    for x, y in zip(ca, cb):
+        if x == "**" or y == "**":
+            return True
+        if not _comp_overlap(x, y):
+            return False
+    return True  # equal up to the shorter one: one is an ancestor directory of (or equal to) the other
 
 
 def restrictions(role_access, adapter, sandbox_ok):
     """What is actually enforced for a role+harness, by mechanism."""
     fs = "unavailable (sandbox blocked)"
     if sandbox_ok:
-        fs = "enforced: writes confined to cwd + git objects/refs/logs/worktree dir; HOME and /run sockets hidden" if role_access == "write" else "enforced: read-only filesystem; HOME and /run sockets hidden"
+        fs = "enforced: writes confined to the linked worktree + git objects/ + its worktrees/<id> dir; refs/logs are a private copy and only the own branch ref is written back; HOME and /run sockets hidden" if role_access == "write" else "enforced: read-only filesystem; HOME and /run sockets hidden"
     return {"tool_restriction": adapter.tool_restriction(role_access),
             "filesystem_restriction": fs,
-            "network_restriction": "none (network shared; provider API access required)",
+            "network_restriction": "none (" + NETWORK_POLICY + ")",
             "advisory": "prompt header states role, access and the no-delegation rule"}
