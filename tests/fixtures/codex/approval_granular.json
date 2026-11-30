@@ -1,0 +1,290 @@
+{
+ "_synthetic": "SYNTHETIC hand-written scenario for tests/fixtures/codex/fake_server.py; not captured from a real Codex.",
+ "_scenario": "read role: granular approval policy object instead of never",
+ "on": {
+  "initialize": [
+   {
+    "reply": {
+     "userAgent": "synthetic/0",
+     "codexHome": "/tmp/qhome",
+     "platformFamily": "unix",
+     "platformOs": "linux"
+    }
+   },
+   {
+    "send": {
+     "method": "remoteControl/status/changed",
+     "params": {
+      "status": "disabled"
+     }
+    }
+   }
+  ],
+  "thread/start": [
+   {
+    "reply": {
+     "thread": {
+      "id": "0194f0aa-0000-7000-8000-000000000001"
+     },
+     "model": "synthetic-model",
+     "approvalPolicy": {
+      "granular": {
+       "mcp_elicitations": true,
+       "rules": true,
+       "sandbox_approval": true
+      }
+     },
+     "sandbox": {
+      "type": "readOnly",
+      "networkAccess": false
+     },
+     "cwd": "/work",
+     "approvalsReviewer": "user"
+    }
+   },
+   {
+    "send": {
+     "method": "thread/started",
+     "params": {
+      "thread": {
+       "id": "0194f0aa-0000-7000-8000-000000000001"
+      }
+     }
+    }
+   }
+  ],
+  "turn/start": [
+   {
+    "reply": {
+     "turn": {
+      "id": "turn-1",
+      "status": "inProgress",
+      "items": []
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "turn/started",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turn": {
+       "id": "turn-1",
+       "status": "inProgress",
+       "items": []
+      }
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "item/agentMessage/delta",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "itemId": "m1",
+      "delta": "Looking "
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "item/agentMessage/delta",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "itemId": "m1",
+      "delta": "around."
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "item/started",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "item": {
+       "type": "commandExecution",
+       "id": "c1",
+       "command": "ls -la",
+       "status": "inProgress"
+      }
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "item/completed",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "item": {
+       "type": "commandExecution",
+       "id": "c1",
+       "command": "ls -la",
+       "status": "completed",
+       "exitCode": 0
+      }
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "item/started",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "item": {
+       "type": "fileChange",
+       "id": "f1",
+       "changes": [
+        {
+         "path": "a"
+        }
+       ],
+       "status": "inProgress"
+      }
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "item/completed",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "item": {
+       "type": "fileChange",
+       "id": "f1",
+       "changes": [
+        {
+         "path": "a"
+        }
+       ],
+       "status": "declined"
+      }
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "item/completed",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "item": {
+       "type": "agentMessage",
+       "id": "m1",
+       "text": "Looking around.",
+       "phase": "commentary"
+      }
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "thread/tokenUsage/updated",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "tokenUsage": {
+       "last": {
+        "inputTokens": 100,
+        "cachedInputTokens": 60,
+        "outputTokens": 20,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 120
+       },
+       "total": {
+        "inputTokens": 100,
+        "cachedInputTokens": 60,
+        "outputTokens": 20,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 120
+       }
+      }
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "thread/tokenUsage/updated",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "tokenUsage": {
+       "last": {
+        "inputTokens": 100,
+        "cachedInputTokens": 60,
+        "outputTokens": 20,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 120
+       },
+       "total": {
+        "inputTokens": 100,
+        "cachedInputTokens": 60,
+        "outputTokens": 20,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 120
+       }
+      }
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "thread/tokenUsage/updated",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "tokenUsage": {
+       "last": {
+        "inputTokens": 160,
+        "cachedInputTokens": 100,
+        "outputTokens": 30,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 190
+       },
+       "total": {
+        "inputTokens": 260,
+        "cachedInputTokens": 100,
+        "outputTokens": 30,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 290
+       }
+      }
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "item/completed",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "item": {
+       "type": "agentMessage",
+       "id": "m2",
+       "text": "FINAL ANSWER",
+       "phase": "final_answer"
+      }
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "turn/completed",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turn": {
+       "id": "turn-1",
+       "status": "completed",
+       "items": []
+      }
+     }
+    }
+   }
+  ]
+ }
+}

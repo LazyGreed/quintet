@@ -1,0 +1,13 @@
+# SYNTHETIC hand-written stream (shapes from vendor docs, not captured from a real agy)
+this is plain text, not JSON
+[1,2,3]
+{"event":"init","conversation_id":
+{"event":"future_event","x":1}
+{"no_event_key":true}
+{"event":"step_update","step_update":"not-an-object"}
+{"event":"result","result":"not-an-object"}
+{"event":"init","conversation_id":"conv-0001","init":{"cwd":"/work","tools":[],"permission_mode":"plan"}}
+{"event":"result","result":{"conversation_id":"conv-0001","status":"RUNNING"}}
+{"event":"step_update","step_update":{"conversation_id":"conv-0001","step_index":2,"step_type":"agent_response","state":"ACTIVE","text_delta":42}}
+{"event":"result","result":{"conversation_id":"conv-0001","status":"SUCCESS","response":"survived","duration_seconds":1,"num_turns":1,"usage":{"input_tokens":"x","output_tokens":true}}}
+@wait-eof
