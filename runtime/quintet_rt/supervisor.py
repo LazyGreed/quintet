@@ -420,16 +420,20 @@ def run(store, sid):
 
 
 def _finish(store, sid, emit, writer, result, reason, failure, proc, violated=False):
-    """Always write a terminal session.finished, whatever happened."""
+    """Always write a terminal session.finished, whatever happened.
+
+    Precedence, strongest first: a policy violation (failed) > timeout > cancelled > the adapter's own verdict
+    (failed, completed) > crashed. A `completed` result that arrives after a timeout or cancel was already recorded
+    (the harness finished during the escalation grace) therefore never wins: the operator's stop request stands."""
     rc = proc.returncode if proc is not None else None
-    if result and result.get("status") == "completed":
-        status = "failed" if violated else "completed"  # a policy_violation never ends as a success
+    if reason == "timeout":
+        _err(emit, "timeout", "session exceeded its timeout")
+    if violated:
+        status = "failed"
     elif reason:
         status = reason
-        if reason == "timeout":
-            _err(emit, "timeout", "session exceeded its timeout")
-    elif result and result.get("status") == "failed":
-        status = "failed"
+    elif result and result.get("status") in ("completed", "failed"):
+        status = result["status"]
     else:
         status = "crashed"
         _err(emit, "crash", failure or "harness ended without a result (exit code %s)" % rc)

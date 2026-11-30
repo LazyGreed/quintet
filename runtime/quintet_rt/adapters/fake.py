@@ -31,6 +31,7 @@ for line in req["prompt"].splitlines():
     elif cmd == "error":
         cls, _, msg = arg.partition(" "); out(k="error", cls=cls, message=msg); status = "failed"
     elif cmd == "sleep": sleep(float(arg))
+    elif cmd == "ignore": time.sleep(float(arg))  # deaf to the graceful cancel (stdin EOF): finishes on its own
     elif cmd == "hang":
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         out(k="text", text="hanging")
