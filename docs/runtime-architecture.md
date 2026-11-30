@@ -276,9 +276,11 @@ From each adapter's `capabilities()` and `tool_restriction()` at the time of wri
 ## Cancel, timeout, crash and reconcile
 
 - **Cancel.** `cancel` writes `<session>/cancel` and sends SIGTERM to a live
-  supervisor. The supervisor calls the adapter's in-band cancel, then escalates
-  against the harness process group: SIGTERM after `GRACE`, SIGKILL after `2*GRACE`,
-  and it abandons the adapter thread after `3*GRACE`. `GRACE` defaults to 5 s
+  supervisor. The supervisor asks the adapter for its in-band cancel on a helper
+  thread it never waits for (a harness that stopped reading stdin can block that
+  write), and escalates against the harness process group from the moment of the
+  request: SIGTERM after `GRACE`, SIGKILL after `2*GRACE`, and it abandons the
+  adapter thread after `3*GRACE`. `GRACE` defaults to 5 s
   (`QUINTET_RT_GRACE`). The status is `cancelled`, even when the harness completes
   during the grace period.
 - **Timeout.** `--timeout` (default 3600 s, positive and finite, so `0` is rejected)

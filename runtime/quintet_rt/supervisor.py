@@ -363,11 +363,8 @@ def run(store, sid):
                     reason = "timeout"
                 if reason:
                     cancel_ev.set()
-                    t0 = now
-                    try:
-                        adapter.cancel(proc)
-                    except Exception:
-                        pass
+                    t0 = now  # the escalation clock starts at the request, whatever the adapter does next
+                    _request_cancel(adapter, proc)
             else:
                 if now - t0 > GRACE and not termed:
                     termed = True
@@ -417,6 +414,19 @@ def run(store, sid):
                 _err(emit, "unknown", "credential writeback failed: %s" % e)
         _finish(store, sid, emit, writer, result, reason or ("cancelled" if stop.is_set() else None), failure, proc,
                 violated)
+
+
+def _request_cancel(adapter, proc):
+    """Ask the adapter for its in-band stop on a daemon thread and never wait for it. adapter.cancel writes to the
+    harness stdin under a lock that prompt delivery also holds, so a harness that stopped reading stdin blocks it
+    indefinitely; the SIGTERM/SIGKILL escalation must not depend on protocol I/O. Once the process group is killed
+    the blocked write fails and the thread ends on its own."""
+    def go():
+        try:
+            adapter.cancel(proc)
+        except BaseException:
+            pass
+    threading.Thread(target=go, name="qrt-adapter-cancel", daemon=True).start()
 
 
 def _finish(store, sid, emit, writer, result, reason, failure, proc, violated=False):

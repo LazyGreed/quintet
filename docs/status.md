@@ -55,6 +55,19 @@ migrate them ([limitation 24](runtime-limitations.md#p3)).
 The scratch overlay is outside this repository and is not committed. Whether the
 five streams still pass after landing is for the integration check.
 
+### Hardening round (reviewer findings fixed)
+
+Six reviewer findings were fixed on branch `dev/rt-hardening` and confirmed by code
+read. Each has a regression test in `tests/test_rt_hardening.py` that fails on the
+previous code and passes on the new one (`observed`, offline: fake adapters and stub
+executables, no real harness, no network, 2026-11-30). None of this is live evidence;
+no live session ran on the fixed code.
+
+| Finding | Fix | Offline test |
+| --- | --- | --- |
+| Terminal-state precedence | `_finish` applies policy violation (`failed`) > `timeout` > `cancelled` > adapter verdict (`failed`, `completed`) > `crashed`, so a late `completed` no longer wins over a recorded timeout or cancel. | `TerminalPrecedenceTests`, `TerminalRaceTests` |
+| Cancel could wedge the supervisor | The in-band adapter cancel runs on a daemon thread that is never waited for, and the escalation clock starts at the request. SIGTERM and SIGKILL no longer depend on a write to a harness that stopped reading stdin. | `CancelNeverDependsOnProtocolIoTests` (real `claude` and `pi` adapters, stub executable that never reads stdin, prompt larger than the pipe buffer) |
+
 ### Harness versions seen on the host
 
 | Harness | Version observed |

@@ -106,5 +106,54 @@ class TerminalRaceTests(core.Base):
         self.assertEqual(self.meta(sid)["status"], "completed")
 
 
+class CancelNeverDependsOnProtocolIoTests(core.Base):
+    """Fix 1: the REAL claude and pi adapters write their cancel request to the harness stdin under a lock that the
+    prompt delivery also holds. A harness that never reads stdin and a prompt larger than the pipe buffer used to
+    wedge the supervisor in adapter.cancel(), so SIGTERM/SIGKILL were never sent. The harness here is a stub
+    executable on PATH (`exec sleep`): no real harness, no network."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ.pop("QUINTET_RT_FAKE_ADAPTER")  # use the real adapters, with a stub binary on PATH
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.bin)
+        for name in ("claude", "pi"):
+            path = os.path.join(self.bin, name)
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\necho $$ > \"$QRT_STUB_PIDFILE\" 2>/dev/null\nexec sleep 600\n")
+            os.chmod(path, 0o755)
+        os.environ["PATH"] = self.bin + os.pathsep + os.environ["PATH"]
+
+    def stuck_session(self, harness, mode):
+        self.write_config(harness, {"vera": {"harness": harness, "model": None, "effort": "low"}})
+        sid = self.dispatch("vera", "x" * (3 << 20), None, *(("--timeout", "1") if mode == "timeout" else ()))
+        child = core.until(lambda: self.meta(sid).get("child_pid"), what="child started")
+        if mode == "cancel":
+            time.sleep(0.5)  # the drive thread is now blocked in the prompt write, holding the adapter write lock
+            self.rt("cancel", sid)
+        return sid, child
+
+    def check(self, harness, mode, want):
+        sid, child = self.stuck_session(harness, mode)
+        t0 = time.monotonic()
+        code, data = self.rt("wait", sid, "--timeout", 20)
+        self.assertNotEqual(code, 124, "supervisor wedged: session never ended (%s)" % data)
+        self.assertEqual(self.meta(sid)["status"], want, self.evs(sid))
+        self.assertLess(time.monotonic() - t0, 12)  # about 3 * GRACE (0.5 s) plus scheduling slack
+        core.until(lambda: not core.pid_alive(child), 5, "the harness process group to be killed")
+
+    @core.needs_bwrap
+    def test_claude_timeout_with_a_harness_that_never_reads_stdin(self):
+        self.check("claude", "timeout", "timeout")
+
+    @core.needs_bwrap
+    def test_claude_cancel_with_a_harness_that_never_reads_stdin(self):
+        self.check("claude", "cancel", "cancelled")
+
+    @core.needs_bwrap
+    def test_pi_timeout_with_a_harness_that_never_reads_stdin(self):
+        self.check("pi", "timeout", "timeout")
+
+
 if __name__ == "__main__":
     unittest.main()
