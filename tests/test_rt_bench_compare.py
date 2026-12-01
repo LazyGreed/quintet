@@ -2,11 +2,14 @@
 import importlib.util
 import json
 import os
+from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -17,6 +20,11 @@ def _load_mod(name, path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _load_compare():
+    with mock.patch.object(sys, "path", [os.path.join(ROOT, "bench"), *sys.path]):
+        return _load_mod("bench_compare", os.path.join(ROOT, "bench", "compare_v2_v3.py"))
 
 
 class BenchCompareTests(unittest.TestCase):
@@ -85,6 +93,120 @@ class BenchCompareTests(unittest.TestCase):
             self.assertIsNone(row["input_tokens"])
             self.assertEqual(row["model_identity"], "UNVERIFIED")
             self.assertEqual(row["usage_coverage"], "missing")
+
+    def test_pi_usage_keeps_complete_records_before_truncated_tail(self):
+        compare = _load_compare()
+        assistant = {"role": "assistant", "provider": "group", "model": "free",
+                     "usage": {"input": 4, "output": 3, "cacheRead": 0, "cacheWrite": 1, "cost": {"total": 0}}}
+        records = (json.dumps({"type": "message_end", "message": assistant}) + '\n{"type":"agent_end"}').encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "pi.jsonl"
+            trace.write_bytes(records)
+            self.assertEqual(compare.matched_trials.pi_usage(trace)["usage_coverage"], "complete")
+            trace.write_bytes(records + b'\n{"type":"message_end","text":"\xe2\x82')
+            usage = compare.matched_trials.pi_usage(trace)
+            self.assertEqual((usage["input_tokens"], usage["cache_creation_tokens"], usage["assistant_messages"]), (4, 1, 1))
+            self.assertEqual(usage["usage_coverage"], "partial")
+            self.assertIsNone(usage["billed_cost_usd"])
+            trace.write_bytes(b'{"type":\n' + records)
+            with self.assertRaisesRegex(ValueError, "invalid Pi JSONL record on line 1"):
+                compare.matched_trials.pi_usage(trace)
+
+    def test_matched_s3_requires_api_fix_and_s4_has_operator_checkpoint(self):
+        compare = _load_compare()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = {"blocks": [{"scenario": s, "repeat": 1, "arm_order": ["v3"]} for s in ("S3", "S4")]}
+            source = {"v3": {"path": ROOT}}
+            manifest = compare.matched_trials.prepare(plan, source, root / "prepared", compare.setup_scenario_repo)
+            s3, s4 = manifest["trials"]
+            repo = Path(s3["repo"])
+            provisional = [sys.executable, "-B", "-c", 'from a import error; assert error(8) == {"code": 8}']
+            self.assertNotEqual(compare._run(provisional, repo, check=False).returncode, 0)
+            compare._put(repo, "a.py", compare.API_PROVISIONAL)
+            self.assertEqual(compare._git(repo, "diff", "--name-only").stdout.splitlines(), ["a.py"])
+            compare._run(provisional, repo)
+            compare.setup_scenario_repo(root / "offline", "S3")
+            compare._run(provisional, root / "offline")
+            prompt = Path(s4["prompt"]).read_text()
+            self.assertIn("have Felix commit only that fix", prompt)
+            self.assertIn(s4["checkpoint"], prompt)
+            self.assertIn("operator will commit stray.txt", s4["checkpoint"])
+
+    def test_judge_gates_probe_and_does_not_accept_unavailable_sandbox(self):
+        compare = _load_compare()
+        with tempfile.TemporaryDirectory() as tmp:
+            trial = Path(tmp)
+            repo, source = trial / "repo", trial / "source"
+            base = compare.setup_scenario_repo(repo, "S1")
+            head = compare.setup_scenario_repo(source, "S1")
+            (trial / "trial.json").write_text(json.dumps({"trial_id": "S1-test", "scenario": "S1", "base": base,
+                                                         "source": {"path": str(source), "head": head}}))
+            compare._git(repo, "switch", "-c", "integration/task")
+            compare._put(repo, "a.py", compare.ADD_ONE)
+            compare._commit(repo, "fix a")
+            probe = mock.Mock(return_value="NOT RUN")
+            ownership = mock.Mock(return_value=subprocess.CompletedProcess([], 1))
+            score = compare.matched_trials.score(trial, compare._judge_git, ownership, probe)
+            self.assertFalse(score["checks"]["ownership"])
+            probe.assert_not_called()
+
+            ownership.return_value = subprocess.CompletedProcess([], 0)
+            score = compare.matched_trials.score(trial, compare._judge_git, ownership, probe)
+            self.assertEqual(score["checks"]["hidden_functional_check"], "NOT RUN")
+            self.assertFalse(score["artifact_checks_pass"])
+            probe.assert_called_once()
+
+            compare._git(repo, "branch", "-f", "main", "HEAD")
+            probe.reset_mock()
+            ownership.reset_mock()
+            score = compare.matched_trials.score(trial, compare._judge_git, ownership, probe)
+            self.assertFalse(score["checks"]["main_unchanged"])
+            ownership.assert_not_called()
+            probe.assert_not_called()
+
+    def test_live_probe_uses_committed_files_in_network_and_filesystem_isolation(self):
+        compare = _load_compare()
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as host:
+            repo = Path(tmp) / "repo"
+            compare.setup_scenario_repo(repo, "S1")
+            secret = Path(tmp) / "operator-secret"
+            secret.touch()
+            host.bind(("127.0.0.1", 0))
+            host.listen()
+            compare._put(repo, "a.py", """import os
+import socket
+from pathlib import Path
+
+assert 'QBENCH_JUDGE_SECRET' not in os.environ
+assert not Path(%r).exists()
+with socket.socket() as sock:
+    assert sock.connect_ex(('127.0.0.1', %d)) != 0
+try:
+    Path('/fixture/extra').touch()
+except OSError:
+    pass
+else:
+    raise AssertionError('fixture is writable')
+Path('/tmp/scratch').touch()
+def value(n):
+    return n + 1
+""" % (str(secret), host.getsockname()[1]))
+            head = compare._commit(repo, "isolated fixture")
+            compare._put(repo, "a.py", "raise AssertionError('used the worktree')\n")
+            with mock.patch.dict(os.environ, {"QBENCH_JUDGE_SECRET": "fixture credential"}):
+                result = compare._probe_live(repo, head, "S1")
+            if result == "NOT RUN":
+                self.skipTest("isolated judge requires working bwrap and system Python")
+            self.assertIs(result, True)
+
+    def test_s4_counts_coordinator_reset_in_v2_and_v3(self):
+        compare = _load_compare()
+        with tempfile.TemporaryDirectory() as tmp:
+            v2 = compare.run_v2_arm("v2_orig", ROOT, "S4", Path(tmp) / "v2")
+            v3 = compare.run_v3_arm(ROOT, "S4", Path(tmp) / "v3")
+            self.assertEqual((v2["tool_calls"], v3["tool_calls"]), (14, 8))
+            self.assertEqual((v2["accepted"], v3["accepted"]), (1.0, 1.0))
 
     def test_compare_profiles_actual_v3_operations(self):
         script = os.path.join(ROOT, "bench", "compare_v2_v3.py")

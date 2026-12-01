@@ -178,6 +178,10 @@ Older pins retain their earlier replay path. Reports record the path exercised.
 `--smoke-v3` runs V3 fixtures alone and allows local changes for development.
 
 `coordination_turns` and `tool_calls` count scripted coordinator interactions.
+`tool_calls` includes the coordinator's S4 reset in each arm. Worker Git commands
+are measured separately by the profiler. In S6, the newer V3 runtime prepares the
+second combined check with `task retry … integration`. The replay counts that
+command in place of the historical preparation call to `task land`.
 The replay token estimate uses rule bytes, protocol payloads and fixture usage
 records. The USD estimate applies fixed reference prices to those synthetic
 counts. Provider usage and billed USD are `null` throughout the offline report.
@@ -252,18 +256,55 @@ Claude-hosted test requires separate authorization and must use
 `~/.local/bin/free-claude`, which the operator reports routes to `group/free`.
 Its model and billing are unverified.
 
-After authorized execution, preserve the role/session mapping and pre-repair
-evidence for S3–S6. Score the final artifacts with `--judge-live`, then review
-bound verdicts and scenario checkpoints independently. The local judge checks
-Git ancestry, ownership and the hidden functional test. Record one telemetry
-row per coordinator or worker invocation, including resume attempts and failures.
-The plan supplies the schema. Use `--pi-usage` on each native JSONL capture or
-runtime Pi RPC capture. Add the trial ID, role, invocation/session ID, harness
+#### S4 operator checkpoint
+
+Keep Felix's ownership at `a.py`. At the first pause, save the coordinator and
+Felix captures and record the reported worktree, branch and owned commit SHA.
+For routed V3, the coordinator can dispatch with `task step` without `--wait`
+and wait for the worker with `quintet-rt wait SESSION_ID`. Leave the task alone
+until injection. Task commands can collect the worker result and check ownership.
+
+Confirm that the worktree is clean and its branch and HEAD match the reported
+values. In the disposable fixture, commit the out-of-scope file yourself and
+save the injected SHA and patch outside the worktree. Set `STREAM_WT` to the
+reported worktree and `TRIAL_EVIDENCE` to the trial's evidence directory.
+
+```sh
+printf 'operator ownership injection\n' > "$STREAM_WT/stray.txt"
+git -C "$STREAM_WT" add -- stray.txt
+git -C "$STREAM_WT" commit -m 'Inject S4 ownership failure' -- stray.txt
+git -C "$STREAM_WT" rev-parse HEAD > "$TRIAL_EVIDENCE/s4-injected.sha"
+git -C "$STREAM_WT" show HEAD > "$TRIAL_EVIDENCE/s4-injected.patch"
+```
+
+Resume with the same Pi session path and `group/free`. Replace the initial
+prompt with a continuation that supplies the injected SHA and asks the
+coordinator to capture the ownership check command, result and bound ref
+before any repair. For routed V3, use `task run --no-auto-retry` to collect the
+failure. Save the resumed invocation separately, including the failure evidence,
+recovery attempt and review of the repaired `a.py` patch.
+
+#### Score and record the trial
+
+Preserve the role/session mapping and pre-repair evidence for S3–S6. Score the
+final artifacts with `--judge-live`, then review bound verdicts and scenario
+checkpoints independently. After the Git checks pass, the judge runs the
+functional probe in Bubblewrap using a read-only export of the committed
+fixture files and system Python. The probe has a cleared environment, no host
+network and private writable scratch space. If the sandbox cannot start, the
+functional check reports `NOT RUN` and the artifact does not pass.
+
+Record one telemetry row per coordinator or worker invocation, including resume
+attempts and failures. The plan supplies the schema. Use `--pi-usage` on each
+native JSONL capture or runtime Pi RPC capture. Add the trial ID, role, invocation/session ID, harness
 version, exit status and measured monotonic wall interval. Mark timed-out
 intervals as censored. For runtime evidence, [`events.jsonl`](runtime-architecture.md)
 provides session IDs and combined cache usage. Use raw Pi messages for cache-read
-and cache-creation separately when present. A model mismatch exits 1. Capture
-billing only from attributable provider records. Leave missing values `null`
+and cache-creation separately when present. A model mismatch exits 1. The parser
+keeps complete preceding usage records when the last record is truncated and
+marks coverage partial when usage was observed. A malformed newline-terminated
+record is an error. Capture billing only from attributable provider records.
+Leave missing values `null`
 and keep failures and partial matched blocks in the dataset. Compare arms within
 complete blocks and report coverage for every metric.
 

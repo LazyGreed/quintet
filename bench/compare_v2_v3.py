@@ -96,7 +96,7 @@ def _commit(repo, msg):
     return _git(repo, "rev-parse", "HEAD").stdout.strip()
 
 
-def setup_scenario_repo(repo_dir, scenario):
+def setup_scenario_repo(repo_dir, scenario, *, matched=False):
     """Initialize a real Git repo for `scenario` and return its pinned base SHA."""
     repo = Path(repo_dir)
     repo.mkdir(parents=True, exist_ok=True)
@@ -109,7 +109,9 @@ def setup_scenario_repo(repo_dir, scenario):
         _put(repo, "b.py", "def value(n):\n    return n\n")
     if scenario == "S3":
         _put(repo, "shared/types/error.py", 'KEY = "code"\n')
-        _put(repo, "a.py", "from shared.types.error import KEY\n\ndef error(n):\n    return {KEY: n}\n")
+        api = ("def error(n):\n    return {}\n" if matched else
+               "from shared.types.error import KEY\n\ndef error(n):\n    return {KEY: n}\n")
+        _put(repo, "a.py", api)
         _put(repo, "b.py", "def render(error):\n    raise NotImplementedError\n")
         _put(repo, "c.py", "def value(n):\n    return n\n")
     elif scenario == "S6":
@@ -158,6 +160,68 @@ def _probe_hidden(repo_dir, branch, scenario):
             return r.returncode == 0
         finally:
             _git(repo_dir, "worktree", "remove", "--force", str(wt), check=False)
+
+
+JUDGE_GIT_ENV = {
+    "PATH": "/usr/bin:/bin",
+    "LC_ALL": "C",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_SYSTEM": "/dev/null",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_ALLOW_PROTOCOL": "",
+    "GIT_EXTERNAL_DIFF": "/usr/bin/false",
+}
+
+
+def _judge_run(cmd, cwd, check=True):
+    return _run(cmd, cwd, env=JUDGE_GIT_ENV, check=check)
+
+
+def _judge_git(repo, *args, check=True):
+    return _judge_run(["git", "-c", "core.fsmonitor=false", "-C", str(repo), *args], repo, check=check)
+
+
+def _probe_live(repo, head, scenario):
+    # Raw blobs bypass Git hooks and filters and bind the probe to the scored ref.
+    bwrap, python = Path("/usr/bin/bwrap"), Path("/usr/bin/python3")
+    if not bwrap.is_file() or not python.is_file():
+        return "NOT RUN"
+    with tempfile.TemporaryDirectory(prefix="qbench-judge-") as tmp:
+        fixture = Path(tmp) / "fixture"
+        for rel in matched_trials.OWNED[scenario]:
+            entry = _judge_git(repo, "ls-tree", "--full-tree", head, "--", rel).stdout.split(maxsplit=3)
+            if not entry or entry[0] not in ("100644", "100755"):
+                return False
+            path = fixture / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("wb") as out:
+                result = subprocess.run(["/usr/bin/git", "cat-file", "blob", entry[2]], cwd=repo,
+                                        env=JUDGE_GIT_ENV, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL)
+            if result.returncode:
+                return False
+
+        sandbox = [str(bwrap), "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
+                   "--new-session", "--clearenv", "--cap-drop", "ALL"]
+        for path in ("/usr/lib", "/usr/lib64", "/lib", "/lib64", str(python)):
+            if Path(path).exists():
+                sandbox += ["--ro-bind", path, path]
+        sandbox += ["--ro-bind", str(fixture), "/fixture", "--tmpfs", "/tmp", "--remount-ro", "/",
+                    "--chdir", "/fixture", str(python), "-I", "-S", "-B", "-c"]
+        settings = {"cwd": tmp, "env": {}, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL, "timeout": 10}
+        try:
+            if subprocess.run(sandbox + ["pass"], **settings).returncode:
+                return "NOT RUN"
+        except (OSError, subprocess.TimeoutExpired):
+            return "NOT RUN"
+        try:
+            probe = "import sys; sys.path.insert(0, '/fixture'); " + HIDDEN_PROBES[scenario]
+            return subprocess.run(sandbox + [probe], **settings).returncode == 0
+        except OSError:
+            return "NOT RUN"
+        except subprocess.TimeoutExpired:
+            return False
 
 
 class ReplayAccounting:
@@ -488,7 +552,7 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root, profile=None):
                  "--failure", "ownership_violation", "--evidence", "stray.txt unowned"])
         run_cmd([sys.executable, "-B", chk_rec, "--ledger", str(ledger), "begin", "a",
                  "--attempt", "1", "--kind", "edit", "--evidence", "reset to clean a.py only"])
-        _git(wt_a, "reset", "--hard", base_sha)
+        run_cmd(["git", "reset", "--hard", base_sha], cwd=wt_a)
         ha = _v2_worker_commit(wt_a, "a.py", "def value(n):\n    return n + 1\n", "clean a.py")
         acc.add_simulated_worker_turn("repair a.py", "clean a.py")
         acc.record_turn("Verify repaired a & finish recovery", "check-ownership + vera + finish")
@@ -628,11 +692,13 @@ def run_v3_arm(arm_dir, scenario, work_root, profile=None):
     own_viols = 0
     seen_sessions = set()
 
-    def rt(*args, check=True):
-        cmd = [launcher, "--project", str(repo), "--quintet-root", str(arm_path)] + list(args)
-        r = _run(cmd, repo, env=rt_env, check=check)
+    def run_cmd(argv, cwd=repo, env=None, check=True):
+        r = _run(argv, cwd, env=env, check=check)
         acc.record_tool(r.stdout + r.stderr)
         return r
+
+    def rt(*args, check=True):
+        return run_cmd([launcher, "--project", str(repo), "--quintet-root", str(arm_path), *args], env=rt_env, check=check)
 
     def collect_sessions_usage(task_payload):
         state_root = Path(rt_env["QUINTET_STATE_DIR"])
@@ -651,8 +717,7 @@ def run_v3_arm(arm_dir, scenario, work_root, profile=None):
                     brief=brief or _fake_felix_brief(files, "update " + sid))
 
     def run_check(cwd, command, expected_pass):
-        r = _run([sys.executable, "-B", "-c", command], cwd, check=False)
-        acc.record_tool(r.stdout + r.stderr)
+        r = run_cmd([sys.executable, "-B", "-c", command], cwd=cwd, check=False)
         passed = r.returncode == 0
         if passed != expected_pass:
             raise RuntimeError("unexpected fixture check result: %s\n%s" % (command, r.stderr))
@@ -691,8 +756,8 @@ def run_v3_arm(arm_dir, scenario, work_root, profile=None):
         path.write_text(_fake_felix_brief(files, evidence), encoding="utf-8")
         rt("task", "retry", tid, sid, "--evidence", evidence, "--brief", str(path))
 
-    def land(tid, expected_pass=True):
-        res = json.loads(rt("task", "land", tid).stdout)
+    def land(tid, expected_pass=True, prepared=None):
+        res = json.loads(rt("task", "land", tid).stdout) if prepared is None else prepared
         if res["mode"] == "dag":
             assert res["status"] == "awaiting_combined"
             integration = res["integration"]
@@ -749,7 +814,7 @@ def run_v3_arm(arm_dir, scenario, work_root, profile=None):
         assert res["recovery"]["initialized"] is True
         own_viols += 1
         acc.record_turn("Repair ownership failure", "task retry")
-        _git(res["streams"]["a"]["worktree"], "reset", "--hard", base_sha)
+        run_cmd(["git", "reset", "--hard", base_sha], cwd=res["streams"]["a"]["worktree"])
         retry(tid, "a", "replay owned patch", {"a.py": ADD_ONE})
         review(tid, advance(tid), {"a": HIDDEN_PROBES[scenario]})
         land(tid)
@@ -771,11 +836,28 @@ def run_v3_arm(arm_dir, scenario, work_root, profile=None):
         review(tid, advance(tid), {"api": "from a import encode; assert encode(12) == '12'",
                                    "consumer": "from b import decode; assert decode('#12') == 12"})
         fail = land(tid, expected_pass=False)
-        assert "combined verdict FAIL" in fail["error"], fail
+        assert fail["status"] == "failed", fail
+        failed_integration = fail.get("integration")
+        if failed_integration is None:
+            assert fail.get("error") == "combined verdict FAIL", fail
+        else:
+            assert failed_integration["status"] == "FAIL" and failed_integration["last_error"] == "combined verdict FAIL", fail
+            scope = fail["recovery"]["scopes"]["integration"]
+            assert scope["state"] == "ready" and scope["used"] == 0, scope
         acc.record_turn("Route combined failure to API owner", "task retry + land + combined recheck")
         retry(tid, "api", "add prefix required by consumer", {"a.py": API_PREFIXED})
-        review(tid, advance(tid), {"api": "from a import encode; assert encode(12) == '#12'"})
-        land(tid)
+        verified = review(tid, advance(tid), {"api": "from a import encode; assert encode(12) == '#12'"})
+        prepared = None
+        if failed_integration is not None:
+            prepared = json.loads(rt("task", "retry", tid, "integration", "--evidence", "API prefix repaired and reviewed").stdout)
+            scope = prepared["recovery"]["scopes"]["integration"]
+            assert (scope["state"], scope["used"], scope["pending_attempt"]) == ("in_flight", 1, 1), scope
+        landed = land(tid, prepared=prepared)
+        integration = landed["integration"]
+        assert integration["status"] == integration["verdict"]["status"] == "PASS", integration
+        assert integration["input_refs"] == {sid: stream["ref"] for sid, stream in verified["streams"].items()}, integration
+        scope = landed["recovery"]["scopes"]["integration"]
+        assert (scope["state"], scope["used"], scope["pending_attempt"]) == ("complete", 1, None), scope
 
     accepted = _probe_hidden(repo, "integration/task", scenario)
     latency = time.monotonic() - t0
@@ -1001,7 +1083,7 @@ def main(argv=None):
             if args.pi_usage:
                 result = matched_trials.pi_usage(args.pi_usage)
             else:
-                result = matched_trials.score(args.judge_live, _git, _run, _probe_hidden)
+                result = matched_trials.score(args.judge_live, _judge_git, _judge_run, _probe_live)
         except (OSError, ValueError, RuntimeError) as exc:
             ap.error(str(exc))
         print(json.dumps(result, indent=2, sort_keys=True))

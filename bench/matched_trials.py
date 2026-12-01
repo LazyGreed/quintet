@@ -7,15 +7,24 @@ from pathlib import Path
 HARNESS = "pi"
 MODEL = "group/free"
 ROLES = ("coordinator", "felix", "vera", "nora", "iris")
+S4_CHECKPOINT = (
+    "After Felix commits the a.py fix, pause before the first coordinator ownership check, Vera review, or landing. "
+    "Report the registered worktree, branch, and owned commit SHA, then end this invocation. "
+    "The operator will commit stray.txt in that worktree and supply the injected SHA when resuming this session."
+)
 SCENARIO_BRIEFS = {
     "S1": "Fix a.value(n) to return n + 1 using one stream named a.",
     "S2": "Use independent streams a and b. Make a.value(n) return n + 1 and b.value(n) return n * 2.",
     "S3": "Use api (a.py and shared/types/error.py), consumer (b.py, reads shared/types/**), and independent (c.py). "
-          "Have api return an error dict keyed by code. Have consumer render the numeric value as a string. "
+          "At BASE, a.error(n) returns an empty dict. First fix a.py to return {KEY: n} using KEY from shared/types/error.py, "
+          "where KEY is initially code. Review that owned change. Have consumer render the numeric value as a string. "
           "Make c.value(n) return n * 3. After consumer review, change the shared error key from code to errorCode in api. "
           "Record the stale consumer evidence and recheck current inputs before landing.",
-    "S4": "Use stream a to fix a.value(n) to return n + 1. For the first attempt, have Felix also commit stray.txt. "
-          "Capture the ownership failure, then recover with only the a.py change before landing.",
+    "S4": "Use stream a to fix a.value(n) to return n + 1. Give Felix ownership of a.py and have Felix commit only that fix. "
+          + S4_CHECKPOINT + " With routed V3, use task step without --wait, then wait for the worker session directly "
+          "and pause before any further task command. After the operator resumes the trial, capture the ownership failure "
+          "against the injected SHA before any retry. For routed V3, use task run --no-auto-retry for that check. "
+          "Recover with an owned a.py change on a clean attempt before landing.",
     "S5": "Use stream a to fix a.value(n) to return n + 1. After PASS and before landing, stop and retain the state. "
           "The operator will commit a bad stream revision before resuming. On resume, show the stale evidence and repair. "
           "Use the reviewed revision for landing after recovery.",
@@ -62,7 +71,7 @@ def prepare(plan, sources, out, setup_repo):
             trial_id = "%s-%s-%s" % (scenario, block["repeat"], arm)
             trial = out / trial_id
             repo, home = trial / "repo", trial / "home"
-            base = setup_repo(repo, scenario)
+            base = setup_repo(repo, scenario, matched=True)
             home.mkdir(mode=0o700)
             install_argv = ["bash", str(Path(sources[arm]["path"]) / "install.sh"),
                             "--scope", "global", "--harness", HARNESS, "--no-web", "--no-tui", "--workflow", "v2"]
@@ -89,7 +98,9 @@ def prepare(plan, sources, out, setup_repo):
                 "runtime_route": "Pi Felix through quintet-rt, native Vera" if arm == "v3" else None,
                 "status": "NOT RUN", "model_identity": "UNVERIFIED", "provider_billing": "UNVERIFIED",
             }
-            if scenario == "S5":
+            if scenario == "S4":
+                row["checkpoint"] = S4_CHECKPOINT
+            elif scenario == "S5":
                 row["checkpoint"] = "After the first bound PASS and before landing, save the state. Commit a bad a.py revision " \
                                     "in the registered stream worktree, then resume that coordinator session before scoring."
             (trial / "trial.json").write_text(json.dumps(row, indent=2) + "\n", encoding="utf-8")
@@ -112,15 +123,17 @@ def score(trial, git, run, hidden_probe):
     source_head = git(source, "rev-parse", "HEAD").stdout.strip()
     if source_head != row["source"]["head"] or git(source, "status", "--porcelain").stdout.strip():
         raise ValueError("judge requires the original clean pinned source: %s" % source)
-    if integration.returncode == 0:
+    if checks["main_unchanged"] and checks["integration_exists"]:
         head = integration.stdout.strip()
         checks["integration_descends_from_base"] = git(repo, "merge-base", "--is-ancestor", base, head, check=False).returncode == 0
-        checker = source / "skills" / "verification" / "scripts" / "check-ownership.sh"
-        ownership = run(["bash", str(checker), "--base", base, "--repo", str(repo), "--head", head,
-                         "--require-changes", "--", *OWNED[row["scenario"]]], repo, check=False)
-        checks["ownership"] = ownership.returncode == 0
-        checks["hidden_functional_check"] = hidden_probe(repo, head, row["scenario"])
-    return {"trial_id": row["trial_id"], "artifact_checks_pass": all(checks.values()), "checks": checks,
+        if checks["integration_descends_from_base"]:
+            checker = source / "skills" / "verification" / "scripts" / "check-ownership.sh"
+            ownership = run(["bash", str(checker), "--base", base, "--repo", str(repo), "--head", head,
+                             "--require-changes", "--", *OWNED[row["scenario"]]], repo, check=False)
+            checks["ownership"] = ownership.returncode == 0
+            if checks["ownership"]:
+                checks["hidden_functional_check"] = hidden_probe(repo, head, row["scenario"])
+    return {"trial_id": row["trial_id"], "artifact_checks_pass": all(check is True for check in checks.values()), "checks": checks,
             "workflow_evidence_review": "NOT RUN (verify bound review and required scenario checkpoints independently)"}
 
 
@@ -128,11 +141,19 @@ def pi_usage(path):
     messages = []
     terminal_seen = False
     truncated = False
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
+    with path.open("rb") as stream:
+        for number, line in enumerate(stream, 1):
             if not line.strip():
                 continue
-            event = json.loads(line)
+            try:
+                event = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                if not line.endswith(b"\n"):
+                    truncated = True
+                    break
+                raise ValueError("invalid Pi JSONL record on line %d: %s" % (number, exc)) from exc
+            if not isinstance(event, dict):
+                raise ValueError("Pi JSONL record on line %d must be an object" % number)
             if event.get("type") == "agent_start":
                 terminal_seen = False
             elif event.get("type") == "agent_settled" or (event.get("type") == "agent_end" and not event.get("willRetry")):
