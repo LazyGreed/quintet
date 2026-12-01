@@ -42,7 +42,12 @@ class RecoveryTests(unittest.TestCase):
                           *self.failure_args(failures), "--evidence", evidence, *extra, name=name, code=code)
 
     def test_default_limit_and_final_pass(self):
-        self.call("status", code=2)
+        self.assertEqual(
+            self.call("status"),
+            {"limit": None, "stagnation_limit": 2, "scopes": {}, "initialized": False},
+        )
+        self.assertFalse(self.ledger.exists())
+        self.scope("status", code=1)
         self.assertFalse(self.ledger.exists())
         self.call("init", "--limit", "0", code=2)
         self.assertEqual(self.call("init"), {"limit": 8, "stagnation_limit": 2, "scopes": {}})
@@ -318,6 +323,55 @@ class RecoveryTests(unittest.TestCase):
         state = self.finish(2, "a")
         self.assertEqual((state["state"], state["used"]), ("change_strategy", 2))
         self.assertEqual(state["history"][2]["result"], "abandoned")
+
+    def test_lazy_init_happy_path_stagnation_and_resume_parity(self):
+        # Zero-DB happy path: status stays initialized=False and creates no SQLite file.
+        missing = self.ledger.parent / "nested" / "lazy.sqlite3"
+        cli = [str(CHECKER), "--ledger", str(missing)]
+        res = subprocess.run([*cli, "status"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout), {"limit": None, "stagnation_limit": 2, "scopes": {}, "initialized": False})
+        self.assertFalse(missing.exists())
+
+        # Invalid baseline does not leave behind an empty file.
+        bad = subprocess.run([*cli, "baseline", "api", "--evidence", "no failure"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(bad.returncode, 1)
+        self.assertFalse(missing.exists())
+
+        # First real baseline lazily creates the ledger with pinned limit and preserves stagnation=2 + resume.
+        out = subprocess.run(
+            [*cli, "baseline", "api", "--limit", "4", "--failure", "f1", "--evidence", "Initial failure"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        data = json.loads(out.stdout)
+        self.assertEqual((data["limit"], data["stagnation_limit"]), (4, 2))
+        self.assertTrue(missing.exists())
+        # Conflicting --limit on subsequent baseline is rejected.
+        dup_limit = subprocess.run(
+            [*cli, "baseline", "other", "--limit", "9", "--failure", "f2", "--evidence", "Other"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(dup_limit.returncode, 1)
+
+        # Stagnation=2 and in-flight resume parity without ever calling `init`.
+        for attempt in (1, 2):
+            self.assertEqual(subprocess.run([*cli, "begin", "api", "--attempt", str(attempt), "--kind", "edit",
+                                             "--evidence", f"Try {attempt}"], capture_output=True).returncode, 0)
+            fin = subprocess.run([*cli, "finish", "api", "--attempt", str(attempt), "--result", "fail",
+                                  "--failure", "f1", "--evidence", f"Still {attempt}"],
+                                 capture_output=True, text=True, timeout=10)
+            self.assertEqual(fin.returncode, 0, fin.stderr)
+            st = json.loads(fin.stdout)["scopes"]["api"]
+        self.assertEqual((st["state"], st["stagnation"], st["used"]), ("change_strategy", 2, 2))
+
+        self.assertEqual(subprocess.run([*cli, "strategy", "api", "--evidence", "Nora new tactic"],
+                                        capture_output=True).returncode, 0)
+        self.assertEqual(subprocess.run([*cli, "begin", "api", "--attempt", "3", "--kind", "edit",
+                                         "--evidence", "Interrupted mid-attempt"], capture_output=True).returncode, 0)
+        resumed = json.loads(subprocess.run([*cli, "status", "api"], capture_output=True, text=True, timeout=10).stdout)["scopes"]["api"]
+        self.assertEqual((resumed["state"], resumed["pending_attempt"], resumed["used"], resumed["remaining"]),
+                         ("in_flight", 3, 3, 1))
 
 
 if __name__ == "__main__":
