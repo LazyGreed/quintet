@@ -303,12 +303,13 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root):
         return "%s@%s" % (branch, head)
 
     def review(sid, wt, paths, command, reviewed_dir=None, upstream=None):
-        ref = observe_ref(wt)
         if is_improved_v2:
             argv = [sys.executable, "-B", str(v2_gate), "verify-stream", "--stream", sid,
                     "--base", base_sha, "--worktree", str(wt)]
-            run_cmd(argv + [arg for path in paths for arg in ("--write", path)])
+            verification = run_cmd(argv + [arg for path in paths for arg in ("--write", path)])
+            ref = json.loads(verification.stdout)["ref"]
         else:
+            ref = observe_ref(wt)
             run_cmd(["bash", chk_own, "--base", base_sha, "--repo", str(wt), "--head", ref.rsplit("@", 1)[1],
                      "--require-changes", "--", *paths])
         verdict = verify_readonly(reviewed_dir or wt, "vera-" + sid, command)
@@ -939,8 +940,10 @@ def main(argv=None):
         "repeats": args.repeats,
         "scope": "v3_smoke" if args.smoke_v3 else "three_arm_comparison",
         "sources": sources,
-        "note": "Local replay with real Git and gates, scripted coordination and worker fixtures. Replay token counts and "
-                "estimated costs use rule bytes, payloads and synthetic usage events. Provider tokens and billing are unavailable.",
+        "note": "Local replay with real Git and gates, scripted coordination and worker fixtures. Tool calls count replayed "
+                "coordinator-facing commands and checks. A V2 gate or V3 runtime call can run multiple subprocesses. "
+                "Replay token counts and estimated costs use rule bytes, payloads and synthetic usage events. "
+                "Provider tokens and billing are unavailable.",
         "summary": summary,
         "trials": trials,
     }
