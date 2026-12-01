@@ -562,4 +562,75 @@ run_check 0 'GRAPH READY PASS' check ready --stream reader
 printf 'populated without an initialized worktree\n' > "$sub_parent/dependency/data"
 run_check 1 'populated or unreadable submodule path is unsupported: dependency' check ready --stream reader
 
+# Consolidated v2-gate.py helper: preflight, verify-stream (with readonly verify), and record-verdict -> check-graph join.
+v2_gate="$root/skills/verification/scripts/v2-gate.py"
+gate_repo="$tmp/gate-repo"
+gate_wt_a="$tmp/gate-wt-a"
+gate_wt_b="$tmp/gate-wt-b"
+gate_int="$tmp/gate-int"
+gate_plan="$tmp/gate-plan"
+gate_ev="$tmp/gate-ev"
+gate_snap="$tmp/gate-snap"
+new_repo "$gate_repo"
+printf 'a0\n' > "$gate_repo/a.txt"
+printf 'b0\n' > "$gate_repo/b.txt"
+gate_base="$(commit_all "$gate_repo" 'gate base')"
+git -C "$gate_repo" worktree add -q -b wt/ga "$gate_wt_a" "$gate_base"
+git -C "$gate_repo" worktree add -q -b wt/gb "$gate_wt_b" "$gate_base"
+
+# Overlapping writes and dirty worktrees are rejected by preflight.
+run_check 1 'write overlap' "$v2_gate" preflight --base "$gate_base" \
+  --stream "a:$gate_wt_a:src/**,shared.txt" --stream "b:$gate_wt_b:shared.txt"
+printf 'dirty\n' > "$gate_wt_a/untracked.tmp"
+run_check 1 'is not clean' "$v2_gate" preflight --base "$gate_base" \
+  --stream "a:$gate_wt_a:a.txt" --stream "b:$gate_wt_b:b.txt"
+rm -- "$gate_wt_a/untracked.tmp"
+
+# Clean disjoint preflight emits a valid plan.
+: > "$gate_ev"
+"$v2_gate" preflight --base "$gate_base" --plan "$gate_plan" \
+  --stream "a:$gate_wt_a:a.txt" --stream "b:$gate_wt_b:b.txt" > "$tmp/gate-pf.json"
+grep -Fq '"ok": true' "$tmp/gate-pf.json"
+"$checker" ready --plan "$gate_plan" --base-ref "main@$gate_base" --repo "$gate_repo" "$gate_ev" > /dev/null
+
+# Felix commits on wt/ga and wt/gb; verify-stream harvests bindings + checks ownership + readonly snapshot.
+printf 'a1\n' > "$gate_wt_a/a.txt"
+ga_head="$(commit_all "$gate_wt_a" 'update a')"
+printf 'b1\n' > "$gate_wt_b/b.txt"
+gb_head="$(commit_all "$gate_wt_b" 'update b')"
+"$readonly_checker" snapshot "$gate_wt_b" > "$gate_snap"
+
+"$v2_gate" verify-stream --stream a --worktree "$gate_wt_a" --base "$gate_base" --plan "$gate_plan" \
+  --readonly-snapshot "$gate_snap" --readonly-repo "$gate_wt_b" > "$tmp/gate-vs-a.json"
+python3 - "$tmp/gate-vs-a.json" "$ga_head" "$gate_base" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] and d["ref"] == "wt/ga@" + sys.argv[2] and d["base"] == sys.argv[3]
+assert "READONLY_OK" in d["readonly"]
+assert "REF: wt/ga@" + sys.argv[2] in d["vera_bindings"]
+assert "status:" not in d["vera_bindings"]
+PY
+"$v2_gate" verify-stream --stream b --worktree "$gate_wt_b" --base "$gate_base" --plan "$gate_plan" > "$tmp/gate-vs-b.json"
+
+# record-verdict rejects missing/malformed verdicts (exit 2) and writes valid evidence on PASS.
+run_check 2 'expected exactly one STREAM a verdict line' "$v2_gate" record-verdict \
+  --evidence "$gate_ev" --stream a --worktree "$gate_wt_a" --verdict-text "looks good to me"
+"$v2_gate" record-verdict --evidence "$gate_ev" --stream a --worktree "$gate_wt_a" \
+  --verdict-text "PASS: ok
+STREAM a; VERDICT PASS; REF wt/ga@$ga_head; BASE $gate_base; VERIFIED_AGAINST none; ACCEPT ok" > /dev/null
+"$v2_gate" record-verdict --evidence "$gate_ev" --stream b --worktree "$gate_wt_b" \
+  --verdict-text "STREAM b; VERDICT PASS; REF wt/gb@$gb_head; BASE $gate_base; VERIFIED_AGAINST none" > /dev/null
+"$v2_gate" verify-stream --stream a --worktree "$gate_wt_a" --base "main@$gate_base" --plan "$gate_plan" \
+  --evidence "$gate_ev" --invalidate > /dev/null
+
+# Join via check-graph.sh using record-verdict --combined.
+git -C "$gate_repo" worktree add -q -b integration/gate "$gate_int" "$gate_base"
+git -C "$gate_int" merge -q --ff-only "$ga_head"
+git -C "$gate_int" merge -q --no-ff -m 'join b' "$gb_head"
+gate_int_head="$(git -C "$gate_int" rev-parse HEAD)"
+"$v2_gate" record-verdict --evidence "$gate_ev" --combined \
+  --verdict-text "JOIN; VERDICT PASS; INTEGRATION_REF integration/gate@$gate_int_head; BASE $gate_base; INPUT_REFS a=wt/ga@$ga_head,b=wt/gb@$gb_head" > /dev/null
+"$checker" join --plan "$gate_plan" --base-ref "main@$gate_base" \
+  --integration-ref "integration/gate@$gate_int_head" --integration-worktree "$gate_int" "$gate_ev" | grep -Fxq 'GRAPH JOIN PASS'
+
 printf 'graph E2E PASS\n'
