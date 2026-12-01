@@ -24,6 +24,7 @@ def find_script(name, project=None, quintet_root=None):
             os.path.join(p, ".agents", "skills", "verification", "scripts", name),
             os.path.join(p, ".claude", "skills", "verification", "scripts", name),
             os.path.join(p, ".pi", "agent", "skills", "verification", "scripts", name),
+            os.path.join(p, ".pi", "skills", "verification", "scripts", name),
         ])
     home = os.path.expanduser("~")
     codex_home = os.environ.get("CODEX_HOME") or os.path.join(home, ".codex")

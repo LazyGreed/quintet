@@ -56,6 +56,17 @@ def _fake_commit_brief(files_dict, msg, verdict_line=None):
 
 
 class GatesAndRecoveryUnitTests(unittest.TestCase):
+    def test_find_script_in_pi_project_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = os.path.join(tmp, "project")
+            script = os.path.join(project, ".pi", "skills", "verification", "scripts", "check-graph.sh")
+            os.makedirs(os.path.dirname(script))
+            with open(script, "w", encoding="utf-8"):
+                pass
+            with mock.patch.object(gates, "ROOT_DEFAULT", os.path.join(tmp, "installed-runtime")), \
+                    mock.patch.dict(os.environ, {"HOME": os.path.join(tmp, "home")}, clear=True):
+                self.assertEqual(gates.find_script("check-graph.sh", project=project), script)
+
     def test_patterns_overlap_matches_check_graph_rules(self):
         self.assertTrue(gates.patterns_overlap("src/**", "src/a.py"))
         self.assertTrue(gates.patterns_overlap("shared/types/**", "shared/types/error.py"))
