@@ -250,6 +250,12 @@ def _init_schema(db, limit):
     )""")
 
 
+def _uninitialized_status(scope):
+    if scope is not None:
+        raise RecoveryError("unknown scope; check status without a scope for the original IDs")
+    return {"limit": None, "stagnation_limit": STAGNATION_LIMIT, "scopes": {}, "initialized": False}
+
+
 def run(db, args):
     if args.command == "init":
         if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
@@ -257,7 +263,9 @@ def run(db, args):
         _init_schema(db, args.limit)
         return {"limit": args.limit, "stagnation_limit": STAGNATION_LIMIT, "scopes": {}}
 
-    if args.command == "baseline" and not db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+    if args.command in ("baseline", "status") and not db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+        if args.command == "status":
+            return _uninitialized_status(args.scope)
         _init_schema(db, DEFAULT_LIMIT if args.limit is None else args.limit)
 
     setting = db.execute("SELECT attempt_limit FROM settings").fetchone()
@@ -294,22 +302,18 @@ def run(db, args):
 
 def main():
     args = parser().parse_args()
-    if args.command == "status" and not args.ledger.exists():
-        if args.scope is not None:
-            print(json.dumps({"error": "unknown scope; check status without a scope for the original IDs"}),
-                  file=sys.stderr)
-            return 1
-        print(json.dumps({"limit": None, "stagnation_limit": STAGNATION_LIMIT, "scopes": {}, "initialized": False}))
-        return 0
     mode = {"init": "rwc", "baseline": "rwc", "status": "ro"}.get(args.command, "rw")
     try:
-        if args.command == "baseline":
-            failure_fields(args, comparable=True)
-        if mode == "rwc":
-            args.ledger.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(f"{args.ledger.resolve().as_uri()}?mode={mode}", uri=True)) as db, db:
-            db.execute("BEGIN" if mode == "ro" else "BEGIN IMMEDIATE")
-            output = run(db, args)
+        if args.command == "status" and not args.ledger.exists():
+            output = _uninitialized_status(args.scope)
+        else:
+            if args.command == "baseline":
+                failure_fields(args, comparable=True)
+            if mode == "rwc":
+                args.ledger.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(f"{args.ledger.resolve().as_uri()}?mode={mode}", uri=True)) as db, db:
+                db.execute("BEGIN" if mode == "ro" else "BEGIN IMMEDIATE")
+                output = run(db, args)
     except RecoveryError as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
         return 1

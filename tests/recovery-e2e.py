@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Exercise the recovery checker through separate offline CLI invocations."""
 
+from contextlib import closing
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -323,6 +326,47 @@ class RecoveryTests(unittest.TestCase):
         state = self.finish(2, "a")
         self.assertEqual((state["state"], state["used"]), ("change_strategy", 2))
         self.assertEqual(state["history"][2]["result"], "abandoned")
+
+    def test_status_after_interrupted_first_baseline(self):
+        interrupt = """
+import os
+import runpy
+import sqlite3
+import sys
+
+db = sqlite3.connect(sys.argv[2])
+db.execute("BEGIN IMMEDIATE")
+runpy.run_path(sys.argv[1])["_init_schema"](db, 99)
+os._exit(73)
+"""
+        for limit in (8, 4):
+            with self.subTest(limit=limit):
+                self.ledger = self.ledger.with_name(f"interrupted-{limit}.sqlite3")
+                self.cli = [str(CHECKER), "--ledger", str(self.ledger)]
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", interrupt, str(CHECKER), str(self.ledger)], timeout=10,
+                )
+                self.assertEqual(result.returncode, 73)
+                contents = {path.name: path.read_bytes() for path in self.ledger.parent.iterdir()}
+                self.assertIn(self.ledger.name, contents)
+                self.assertEqual(
+                    self.call("status"),
+                    {"limit": None, "stagnation_limit": 2, "scopes": {}, "initialized": False},
+                )
+                self.assertIn("unknown scope", self.scope("status", code=1))
+                self.assertEqual({path.name: path.read_bytes() for path in self.ledger.parent.iterdir()}, contents)
+                self.assertEqual(self.baseline("api:validation", extra=("--limit", str(limit)))["remaining"], limit)
+                self.assertEqual(self.call("status")["limit"], limit)
+
+    def test_status_rejects_corrupt_and_partial_ledgers(self):
+        self.ledger.write_bytes(b"invalid SQLite database")
+        self.call("status", code=2)
+        self.ledger = self.ledger.with_name("partial.sqlite3")
+        self.cli = [str(CHECKER), "--ledger", str(self.ledger)]
+        with closing(sqlite3.connect(self.ledger)) as db, db:
+            db.execute("CREATE TABLE settings (attempt_limit INTEGER NOT NULL)")
+            db.execute("INSERT INTO settings VALUES (8)")
+        self.assertIn("no such table: events", self.call("status", code=2))
 
     def test_lazy_baseline_pins_limit_through_interruption_and_exhaustion(self):
         self.ledger = self.ledger.parent / "nested" / "lazy.sqlite3"

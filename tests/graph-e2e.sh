@@ -137,8 +137,25 @@ write_evidence() {
 pass_record up "$up_ref" "$up" > "$evidence"
 run_check 0 'GRAPH READY PASS' check ready --stream reader
 run_check 0 'GRAPH INVALIDATE PASS' check invalidate --stream up
-run_check 0 'GRAPH INVALIDATE PASS' "$v2_gate" verify-stream --stream up --worktree "$up" \
-  --base "$base_ref" --plan "$plan" --evidence "$evidence" --invalidate
+verify_up=("$v2_gate" verify-stream --stream up --base "$base_ref" --plan "$plan" --invalidate)
+run_check 0 'GRAPH INVALIDATE PASS' "${verify_up[@]}" --worktree "$up" --evidence "$evidence"
+
+# Leave the original review binding intact while checking the replacement.
+replacement_up="$tmp/wt-up-replacement"
+git -C "$repo" worktree add -qb wt/up-replacement "$replacement_up" "$up_head"
+printf 'replacement patch\n' >> "$replacement_up/up/result"
+replacement_head="$(commit_all "$replacement_up" 'replace upstream patch')"
+run_check 1 'evidence worktree mismatch' "${verify_up[@]}" --worktree "$replacement_up" --evidence "$evidence"
+pass_record up "wt/up@${up_head:0:7}" "$replacement_up" > "$evidence"
+run_check 1 'evidence REF mismatch' "${verify_up[@]}" --worktree "$replacement_up" --evidence "$evidence"
+pass_record up "wt/up-replacement@$replacement_head" "$replacement_up" > "$evidence"
+run_check 0 'GRAPH INVALIDATE PASS' "${verify_up[@]}" --worktree "$replacement_up" --evidence "$evidence"
+
+# Both input paths resolve from the caller, even when the evidence is copied.
+ln -s -- "$up" "$tmp/up-alias"
+pass_record up "wt/up@${up_head:0:7}" ./up-alias > "$evidence"
+(cd -- "$tmp" && run_check 0 'GRAPH INVALIDATE PASS' "${verify_up[@]}" --worktree './wt up' --evidence ./evidence)
+pass_record up "$up_ref" "$up" > "$evidence"
 run_check 1 'stream not PASS: reader' check ready --stream leaf
 printf 'id: up\nstatus: PASS\nref: %s\n' "$up_ref" > "$evidence"
 run_check 1 'worktree unavailable' check ready --stream reader

@@ -167,14 +167,14 @@ retry and retain the acceptance checks.
 
 ### v2 recovery
 
-The coordinator owns one SQLite ledger per task, created **lazily** on the first
-failed check or stale-binding invalidation (`baseline` creates the database
-atomically and pins `--limit`, default eight; clean happy-path runs create no
-database, and `status` returns `initialized: false` without creating a file;
-`init` remains supported). Keep it with the plan and check evidence at a durable
-path outside worker checkouts. Record the path and original scope IDs in the
-task's handoff. Eight retries and two consecutive unproductive attempts are policy
-defaults without live validation.
+The coordinator owns one SQLite ledger per task. The first `baseline` records
+an observed failure and pins the retry limit (eight by default) in one
+transaction. `status` is read-only and returns `initialized: false` when the
+file is missing or the schema is empty after an interrupted first transaction.
+Keep the ledger with the plan and check evidence at a durable path outside
+worker checkouts. Record the path and original scope IDs in the handoff. Eight
+retries and two consecutive unproductive attempts are policy defaults without
+live validation.
 
 Use `check-recovery.py` from the verification skill's `scripts` directory.
 The installer copies it for Pi, Claude Code, Antigravity, and Codex. Running
@@ -249,8 +249,7 @@ skill and use the ledger path recorded with the task plan.
 ```sh
 recovery=skills/verification/scripts/check-recovery.py
 ledger=/absolute/path/to/task-evidence/recovery.sqlite3
-"$recovery" --ledger "$ledger" init --limit 8
-"$recovery" --ledger "$ledger" baseline api --failure api:validation \
+"$recovery" --ledger "$ledger" baseline api --limit 8 --failure api:validation \
   --evidence 'Initial validation test failed at api-work@abc123'
 "$recovery" --ledger "$ledger" status api
 "$recovery" --ledger "$ledger" begin api --attempt 1 --kind edit \

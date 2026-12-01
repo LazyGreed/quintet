@@ -300,14 +300,11 @@ def _atomic_write(path, content):
         raise
 
 
-def _parse_kv_records(path):
-    p = Path(path)
-    if not p.is_file():
-        return []
+def _parse_kv_lines(lines, path, whitespace=None):
     blocks = []
     cur = []
-    for line in p.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
+    for line in lines:
+        if not line.strip(whitespace):
             if cur:
                 blocks.append(cur)
                 cur = []
@@ -315,10 +312,17 @@ def _parse_kv_records(path):
             if ":" not in line:
                 raise GateError(f"malformed record line in {path}: {line!r}", code=2)
             k, v = line.split(":", 1)
-            cur.append((k.strip(), v.strip()))
+            cur.append((k.strip(whitespace), v.strip(whitespace)))
     if cur:
         blocks.append(cur)
     return blocks
+
+
+def _parse_kv_records(path):
+    p = Path(path)
+    if not p.is_file():
+        return []
+    return _parse_kv_lines(p.read_text(encoding="utf-8").splitlines(), path)
 
 
 def _format_kv_records(blocks):
@@ -427,6 +431,59 @@ def _check_landing_verdict(args, wt, observed, base_sha):
         raise GateError(f"stream {args.stream} landing requires VERIFIED_AGAINST none")
 
 
+def _invalidate_stream(args, info, base_ref):
+    if not (args.plan and args.evidence):
+        raise GateError("--invalidate requires --plan and --evidence", code=2)
+    if not base_ref:
+        raise GateError("--invalidate requires --base BRANCH@SHA", code=2)
+
+    sid = args.stream
+    wt = info["worktree"]
+    observed = (info["branch"], info["head"])
+    try:
+        if not args.evidence.is_file():
+            raise GateError(f"cannot read evidence file: {args.evidence}", code=2)
+        if args.plan.samefile(args.evidence):
+            raise GateError("plan and evidence must be separate files", code=2)
+        source = os.fsdecode(args.evidence.read_bytes())
+        if "\0" in source:
+            raise GateError(f"NUL byte in evidence file: {args.evidence}", code=2)
+        # Match the graph checker's LF-delimited records and C-locale whitespace.
+        blocks = _parse_kv_lines(source.split("\n"), args.evidence, " \t\n\r\v\f")
+        matches = [block for block in blocks if ("id", sid) in block]
+        if len(matches) != 1:
+            raise GateError(f"expected exactly one evidence record for stream {sid}, found {len(matches)}", code=2)
+        record = matches[0]
+        bindings = {}
+        for key in ("id", "worktree", "ref"):
+            values = [value for field, value in record if field == key]
+            if len(values) != 1 or not values[0]:
+                raise GateError(f"stream {sid} evidence requires exactly one {key} field", code=2)
+            bindings[key] = values[0]
+        if os.path.realpath(bindings["worktree"]) != wt:
+            raise GateError(f"stream {sid} evidence worktree mismatch: expected {wt} got {bindings['worktree']}")
+        if _parse_bound_ref(wt, bindings["ref"]) != observed:
+            raise GateError(f"stream {sid} evidence REF mismatch: expected {'@'.join(observed)} got {bindings['ref']}")
+
+        with tempfile.TemporaryDirectory(prefix="quintet-v2-evidence.") as scratch:
+            # Keep the graph tied to the checked directory if the caller's alias changes.
+            checkout = Path(scratch) / "worktree"
+            checkout.symlink_to(wt, target_is_directory=True)
+            frozen = {"worktree": str(checkout), "ref": "@".join(observed)}
+            record[:] = [(key, frozen.get(key, value)) for key, value in record]
+            snapshot = Path(scratch) / "evidence"
+            snapshot.write_bytes(os.fsencode(_format_kv_records(blocks)))
+            inv = _run([
+                "bash", str(GRAPH_CHECKER), "invalidate", "--plan", str(args.plan),
+                "--base-ref", base_ref, "--stream", sid, str(snapshot),
+            ])
+    except OSError as error:
+        raise GateError(f"cannot snapshot evidence file {args.evidence}: {error}", code=2) from error
+    if inv.returncode != 0:
+        raise GateError(f"graph invalidate failed:\n{inv.stderr or inv.stdout}")
+    return inv.stdout.strip()
+
+
 def cmd_verify_stream(args):
     if args.landing and not (args.expected_ref and args.verdict_file):
         raise GateError("--landing requires --base TARGET@SHA, --expected-ref and --verdict-file", code=2)
@@ -491,20 +548,7 @@ def cmd_verify_stream(args):
             raise GateError(f"readonly check failed:\n{ro.stderr or ro.stdout}")
         readonly_out = ro.stdout.strip()
 
-    invalidate_out = None
-    if args.invalidate:
-        if not (args.plan and args.evidence):
-            raise GateError("--invalidate requires --plan and --evidence", code=2)
-        bref = base_ref
-        if not bref:
-            raise GateError("--invalidate requires --base BRANCH@SHA", code=2)
-        inv = _run([
-            "bash", str(GRAPH_CHECKER), "invalidate", "--plan", str(args.plan),
-            "--base-ref", bref, "--stream", args.stream, str(args.evidence),
-        ])
-        if inv.returncode != 0:
-            raise GateError(f"graph invalidate failed:\n{inv.stderr or inv.stdout}")
-        invalidate_out = inv.stdout.strip()
+    invalidate_out = _invalidate_stream(args, info, base_ref) if args.invalidate else None
 
     ref = f"{info['branch']}@{info['head']}"
     diff_stat = _git(wt, "diff", "--stat", f"{base_sha}..{info['head']}")
