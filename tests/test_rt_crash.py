@@ -5,7 +5,7 @@ import sys
 from unittest import mock
 
 import test_rt_orchestrator as orch
-from quintet_rt import recovery, state, supervisor, worktrees
+from quintet_rt import dag, recovery, state, supervisor, worktrees
 
 
 class Interrupted(BaseException):
@@ -73,7 +73,10 @@ sys.exit(cli.main(sys.argv[1:]))
         _, pending = self.rt('task', 'status', tid)
         scope = pending['recovery']['scopes']['integration']
         self.assertEqual((pending['status'], scope['used'], scope['pending_attempt']), ('assembling', 1, 1))
-        rc, prepared = self.rt('task', 'resume', tid)
+        with mock.patch.object(worktrees, 'integration_candidate', wraps=worktrees.integration_candidate) as plan:
+            rc, prepared = self.rt('task', 'resume', tid)
+        plan.assert_called_once()
+        self.assertTrue(plan.call_args.args[3].endswith('/integration/2'))
         self.assertEqual(rc, 0, prepared)
         self.assertEqual(prepared['status'], 'awaiting_combined')
         with self._fault_after(recovery.TaskStore, '_run_recovery',
@@ -90,6 +93,108 @@ sys.exit(cli.main(sys.argv[1:]))
             self.assertEqual(scope['history'][-1]['result'], 'pass')
         rows = self._task_store(tid).attempts('integration')
         self.assertEqual([(r['status'], r['ledger_attempt']) for r in rows], [('failed', None), ('completed', 1)])
+
+    def test_retry_checks_applied_candidate_after_transient_cleanliness_failure(self):
+        for external_reset in (False, True):
+            with self.subTest(external_reset=external_reset):
+                repo, base, task = self._verified_native_pair('dirty-after-apply-%s' % external_reset)
+                tid = task['task_id']
+                tstore = self._task_store(tid)
+                apply = worktrees.apply_integration_candidate
+
+                def hide_path(cwd, candidate, *args):
+                    apply(cwd, candidate, *args)
+                    orch._git(cwd, 'update-index', '--skip-worktree', 'a.txt')
+
+                with mock.patch.object(worktrees, 'apply_integration_candidate', side_effect=hide_path) as applied:
+                    rc, failed = self.rt('task', 'land', tid)
+                self.assertEqual(rc, 1, failed)
+                self.assertIn('skip-worktree', failed['integration']['last_error'])
+                self.assertEqual(failed['integration']['head'], base)
+                self.assertFalse(failed['approval_required_for_target_merge'])
+                cwd = failed['integration']['worktree']
+                candidate = orch._git(cwd, 'rev-parse', 'HEAD')
+                self.assertNotEqual(candidate, base)
+                applied.assert_called_once()
+                orch._git(cwd, 'update-index', '--no-skip-worktree', 'a.txt')
+                if external_reset:
+                    orch._git(cwd, 'reset', '--keep', base)
+                    orch._git(cwd, 'reset', '--keep', candidate)
+                logs = worktrees.assembly_reflogs(cwd, failed['integration']['branch'])
+                check = dag._check_integration_checkout
+
+                def check_reservation(doc):
+                    scope = tstore.recovery_status()['scopes']['integration']
+                    self.assertEqual((scope['used'], scope['pending_attempt']), (1, 1))
+                    return check(doc)
+
+                with (mock.patch.object(worktrees, 'apply_integration_candidate') as apply_again,
+                      mock.patch.object(worktrees, 'integration_candidate') as plan_again,
+                      mock.patch.object(dag, '_check_integration_checkout', side_effect=check_reservation)):
+                    rc, retried = self.rt('task', 'retry', tid, 'integration', '--evidence', 'cleared hidden bit')
+                apply_again.assert_not_called()
+                plan_again.assert_not_called()
+                self.assertEqual(worktrees.assembly_reflogs(cwd, failed['integration']['branch']), logs)
+                self.assertEqual(orch._git(repo, 'rev-parse', 'main'), base)
+                self.assertEqual(retried['recovery']['scopes']['integration']['used'], 1)
+                self.assertFalse(retried['approval_required_for_target_merge'])
+                if external_reset:
+                    self.assertEqual(rc, 1, retried)
+                    self.assertIn('changed during interrupted assembly', retried['integration']['last_error'])
+                    self.assertEqual(retried['integration']['head'], base)
+                    state_after_retry = 'failed'
+                else:
+                    self.assertEqual(rc, 0, retried)
+                    self.assertEqual(retried['status'], 'awaiting_combined')
+                    self.assertEqual(retried['integration']['head'], candidate)
+                    self.assertEqual(self._attach_join(tid, retried['integration'], base)[1]['status'], 'landed')
+                    state_after_retry = 'completed'
+                self.assertEqual([(r['status'], r['ledger_attempt']) for r in tstore.attempts('integration')],
+                                 [('failed', None), (state_after_retry, 1)])
+
+    def test_upgrade_legacy_assembly_intent_before_and_after_git_merge(self):
+        for merged in (False, True):
+            with self.subTest(merged=merged):
+                repo, base, task = self._verified_native_pair('legacy-assembly-%s' % merged)
+                tid = task['task_id']
+                tstore = self._task_store(tid)
+                doc = tstore.load_task(tid)
+                cwd = os.path.join(doc['worktree_root'], tid, '_integration')
+                branch = doc['integration_branch']
+                orch._git(repo, 'worktree', 'add', '-b', branch, cwd, base)
+                # Populate the task fields saved by a632cf9 immediately before merge_streams.
+                inputs = {sid: doc['streams'][sid]['ref'] for sid in doc['order']}
+                doc['integration'] = dict(worktrees.checkout_info(cwd), status='assembling', input_refs={},
+                                          assembly_inputs=inputs)
+                tstore.save_task(tid, doc)
+                if merged:
+                    heads = [doc['streams'][sid]['head'] for sid in doc['order']]
+                    orch._git(cwd, 'merge', '--no-ff', '--no-overwrite-ignore', '-m',
+                              'Integrate streams: ' + ', '.join(doc['order']), *heads)
+                    legacy_head = orch._git(cwd, 'rev-parse', 'HEAD')
+                    _, failed = self.rt('task', 'status', tid)
+                    self.assertEqual(failed['integration']['status'], 'FAIL')
+                    self.assertIn('legacy integration assembly', failed['integration']['last_error'])
+                    self.assertIn(doc['integration']['ref'], failed['integration']['last_error'])
+                    self.assertEqual(failed['integration']['assembly_inputs'], inputs)
+                    self.assertEqual(failed['integration']['head'], base)
+                    self.assertFalse(failed['approval_required_for_target_merge'])
+                    self.assertEqual(orch._git(cwd, 'rev-parse', 'HEAD'), legacy_head)
+                    self.assertEqual(failed['recovery']['scopes']['integration']['used'], 0)
+                    orch._git(cwd, 'reset', '--keep', base)
+                    rc, prepared = self.rt('task', 'retry', tid, 'integration', '--evidence', 'restored recorded ref')
+                    self.assertEqual(prepared['recovery']['scopes']['integration']['pending_attempt'], 1)
+                else:
+                    rc, prepared = self.rt('task', 'resume', tid)
+                self.assertEqual(rc, 0, prepared)
+                self.assertEqual(prepared['status'], 'awaiting_combined')
+                self.assertNotIn('assembly_inputs', prepared['integration'])
+                self.assertEqual(prepared['integration']['input_refs'], inputs)
+                self.assertEqual(orch._git(repo, 'rev-parse', 'main'), base)
+                self.assertEqual(self._attach_join(tid, prepared['integration'], base)[1]['status'], 'landed')
+                rows = tstore.attempts('integration')
+                self.assertEqual([(r['status'], r['ledger_attempt']) for r in rows],
+                                 [('completed', 1 if merged else None)])
 
     def test_native_verdict_replays_when_task_commit_precedes_ledger(self):
         _, base, task = self._verified_native_pair('stored-verdict')

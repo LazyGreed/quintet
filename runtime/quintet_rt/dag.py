@@ -1181,10 +1181,21 @@ def _check_integration_binding(doc):
         raise RuntimeError("integration ref changed (expected %s, current %s)" % (integration["ref"], info["ref"]))
     if integration["input_refs"] != _integration_inputs(doc):
         raise RuntimeError("integration inputs changed")
-    tips = [worktrees.parse_branch_ref(ref)[1] for ref in integration["input_refs"].values()]
+    _check_integration_history(doc, info, integration["input_refs"])
+
+
+def _check_integration_history(doc, info, inputs):
+    tips = [worktrees.parse_branch_ref(ref)[1] for ref in inputs.values()]
     worktrees.check_integration_assembly(info["worktree"], doc["base"]["sha"], info["head"], tips)
     if doc["mode"] == "fast" and tips != [info["head"]]:
         raise RuntimeError("fast integration HEAD must equal its reviewed stream tip")
+
+
+def _check_legacy_assembly(integration, info):
+    if "assembly_inputs" in integration and info["ref"] != integration["ref"]:
+        raise RuntimeError("legacy integration assembly has no recorded candidate (current %s). "
+                           "Preserve any work you need, restore the integration worktree to %s, "
+                           "then run task retry for integration" % (info["ref"], integration["ref"]))
 
 
 def _assemble_integration(doc, tstore):
@@ -1203,29 +1214,38 @@ def _assemble_integration(doc, tstore):
         intent["from_head"] = base
         tstore.save_task(doc["tid"], doc)
     info = _check_integration_checkout(doc)
+    _check_legacy_assembly(integration, info)
     if integration["input_refs"] == intent["inputs"]:
         _check_integration_binding(doc)
         return
-    entries = [_entry(doc, sid) for sid in doc["order"]]
     if "candidate" not in intent:
         if info["head"] != intent["from_head"]:
+            unpublished = integration.get("unpublished_assembly")
+            if (unpublished and unpublished["inputs"] == intent["inputs"]
+                    and _reconcile_assembly(doc, tstore, unpublished)):
+                return
             raise RuntimeError("restore the recorded integration ref %s before retrying" % integration["ref"])
-        intent["from_reflogs"] = worktrees.assembly_reflogs(info["worktree"], info["branch"])
-        intent["candidate"] = worktrees.integration_candidate(doc["repo"], base, entries, intent["operation"],
-                                                             intent["timestamp"])
-        worktrees.check_integration_assembly(doc["repo"], base, intent["candidate"], [e["head"] for e in entries])
+        integration.pop("unpublished_assembly", None)
+        entries = [_entry(doc, sid) for sid in doc["order"]]
+        reflogs = worktrees.assembly_reflogs(info["worktree"], info["branch"])
+        candidate = worktrees.integration_candidate(doc["repo"], base, entries, intent["operation"],
+                                                    intent["timestamp"])
+        worktrees.check_integration_assembly(doc["repo"], base, candidate, [e["head"] for e in entries])
+        intent.update(candidate=candidate, from_reflogs=reflogs)
+        integration.pop("assembly_inputs", None)
         tstore.save_task(doc["tid"], doc)
-    if not _reconcile_assembly(doc, tstore):
+    if not _reconcile_assembly(doc, tstore, intent):
         _validate_landing_inputs(doc, tstore)
         worktrees.apply_integration_candidate(info["worktree"], intent["candidate"], intent["operation"],
                                               intent["from_head"], integration["branch"], intent["from_reflogs"])
-        if not _reconcile_assembly(doc, tstore):
+        if not _reconcile_assembly(doc, tstore, intent):
             raise RuntimeError("Git did not install the integration candidate")
 
 
-def _reconcile_assembly(doc, tstore):
+def _reconcile_assembly(doc, tstore, intent):
     integration = doc["integration"]
-    intent = integration["assembly"]
+    if intent["inputs"] != _integration_inputs(doc):
+        raise RuntimeError("integration inputs changed during assembly")
     info = _check_integration_checkout(doc)
     if integration["input_refs"] == intent["inputs"]:
         _check_integration_binding(doc)
@@ -1237,9 +1257,11 @@ def _reconcile_assembly(doc, tstore):
     if unchanged and candidate != info["head"]:
         return False
     if info["head"] != candidate or (not unchanged and reflogs != [expected, expected]):
-        raise RuntimeError("integration worktree changed during interrupted assembly (current %s)" % info["ref"])
+        raise RuntimeError("integration worktree changed during interrupted assembly (current %s). "
+                           "Restore the recorded integration ref %s before retrying" % (info["ref"], integration["ref"]))
+    _check_integration_history(doc, info, intent["inputs"])
     integration.update(head=info["head"], ref=info["ref"], input_refs=intent["inputs"])
-    _check_integration_binding(doc)
+    integration.pop("unpublished_assembly", None)
     tstore.save_task(doc["tid"], doc)
     return True
 
@@ -1253,9 +1275,10 @@ def _reconcile_integration(doc, tstore):
             intent = integration.get("assembly") or {}
             if intent.get("candidate"):
                 _validate_landing_inputs(doc, tstore)
-                _reconcile_assembly(doc, tstore)
+                _reconcile_assembly(doc, tstore, intent)
             elif not intent and integration.get("head"):
                 info = _check_integration_checkout(doc)
+                _check_legacy_assembly(integration, info)
                 if info["ref"] != integration["ref"]:
                     raise RuntimeError("integration ref changed before the candidate was recorded")
             return
@@ -1280,8 +1303,10 @@ def _integration_failure(doc, tstore, detail, fingerprint):
         if integration["status"] in ("assembling", "prepared") and integration.get("attempt"):
             outcome.update_attempt("integration", integration["attempt"], "failed", detail=detail)
         integration.update(status="FAIL", last_error=detail)
-        integration.pop("assembly", None)
-        integration.pop("assembly_inputs", None)
+        intent = integration.pop("assembly", None)
+        if intent and intent.get("candidate") and integration["input_refs"] != intent["inputs"]:
+            # Git may have applied the candidate before checkout validation failed.
+            integration["unpublished_assembly"] = intent
         integration.pop("dispatch_pending", None)
         integration.pop("pending_verdict", None)
     _save_summary(doc, tstore)
@@ -1379,7 +1404,7 @@ def resume_task(store, cfg, tid, run=False, timeout=None):
         doc, tstore, tdir = _load(store, tid)
         _reconcile_task(store, doc, tstore, cfg=cfg, continue_dispatch=True)
         integration = doc.get("integration") or {}
-        if integration.get("status") == "assembling" and integration.get("assembly"):
+        if integration.get("status") == "assembling" and (integration.get("assembly") or "assembly_inputs" in integration):
             out = _land_locked(store, cfg, doc, tstore, tdir)
         else:
             out = _save_summary(doc, tstore)
