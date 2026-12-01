@@ -25,8 +25,10 @@ without a dedicated installer target.
 ## Handoffs
 
 Use direct messages for API contracts, blockers, dependency changes, and
-review findings. Include the stream, path or ref, verified fact, and next
-action.
+review findings (including `Felix -> Vera` review-ready handoffs with `STREAM`,
+`REF`, `BASE`, `CHECKS` and `Vera -> Felix` defect findings in v2 when native
+peer transport is exposed). Include the stream, path or ref, verified fact, and
+next action.
 
 ```text
 STREAM: api

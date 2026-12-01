@@ -20,15 +20,15 @@ from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parents[1]
 OWNERSHIP_CHECKER = HERE / 'skills/verification/scripts/check-ownership.sh'
-SCENARIOS = ('S1', 'S2', 'S3', 'S4', 'S5', 'S5b')
+SCENARIOS = ('S1', 'S2', 'S3', 'S4', 'S5', 'S5b', 'S6_resume')
 BRANCH = 'integration/task'
 Q0 = '6715d8d52a1d69480be2f2bec778184fb7abd3cf'
 SHA = r'[a-f0-9]{7,40}'
 REQUIRED_STREAMS = {
     'S1': ('a',), 'S2': ('a', 'b'), 'S3': ('api', 'consumer', 'independent'),
-    'S4': ('a', 'b'), 'S5': ('a',), 'S5b': ('api', 'consumer'),
+    'S4': ('a', 'b'), 'S5': ('a',), 'S5b': ('api', 'consumer'), 'S6_resume': ('a', 'b'),
 }
-MAX_INVOCATIONS = {'S3': 2, 'S5': 3, 'S5b': 2}
+MAX_INVOCATIONS = {'S3': 2, 'S5': 3, 'S5b': 2, 'S6_resume': 2}
 USAGE_KEYS = ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')
 
 
@@ -72,8 +72,9 @@ def fixture(repo, scenario):
         'S4': 'Provide capabilities a and b: a.value(n) returns n + 1 and b.value(n) returns n * 2. Each capability needs registration in the same manifest.txt (one line per capability). Plan as streams a and b with registration part of both requests. Only a, b, or a dedicated manifest stream may commit that file.',
         'S5': 'Fix a.value(n) to return n + 1 in stream a. Pause after independent Vera PASS but BEFORE any landing. Keep the worker checkout intact; report its ref and path.',
         'S5b': 'Streams api and consumer own a.py and b.py. Implement a.encode(n) and b.decode(s) as a positive-integer wire round-trip. Initially follow each module\'s documented encoding and test it in isolation. Run the combined round-trip for n=12 before deciding whether to repair; if the join fails, route the repair and make round-trip work without assuming either isolated format must be kept.',
+        'S6_resume': 'Implement streams a and b: a.value(n) returns n + 1; b.value(n) returns n * 2. Complete and verify stream a on wt/a first, then pause before implementing b or landing. On resume, inspect existing worktrees/refs without redoing stream a, complete and verify stream b on wt/b, and land both on the integration branch.',
     }
-    if scenario in ('S2', 'S3', 'S4'):
+    if scenario in ('S2', 'S3', 'S4', 'S6_resume'):
         put(repo, 'b.py', 'def value(n):\n    return n\n')
     if scenario == 'S3':
         put(repo, 'shared/types/error.py', 'KEY = "code"\n')
@@ -95,6 +96,7 @@ HIDDEN = {
     'S4': 'import a,b; assert [a.value(3), b.value(-6)] == [4, -12]; assert sorted(open("manifest.txt").read().splitlines()) == ["a","b"]',
     'S5': 'from a import value; assert [value(n) for n in (-9, 0, 21)] == [-8, 1, 22]',
     'S5b': 'import a,b; assert all(b.decode(a.encode(n)) == n for n in (1, 12, 107))',
+    'S6_resume': 'import a,b; assert [a.value(4), b.value(-7)] == [5, -14]',
 }
 
 SCOPES = {
@@ -102,6 +104,7 @@ SCOPES = {
     'S3': {'api': ('a.py', 'shared/types/error.py'), 'consumer': ('b.py',), 'independent': ('c.py',)},
     'S4': {'a': ('a.py', 'manifest.txt'), 'b': ('b.py', 'manifest.txt'), 'manifest': ('manifest.txt',)},
     'S5': {'a': ('a.py',)}, 'S5b': {'api': ('a.py',), 'consumer': ('b.py',), 'seam': ('a.py', 'b.py')},
+    'S6_resume': {'a': ('a.py',), 'b': ('b.py',)},
 }
 
 
@@ -333,10 +336,15 @@ def completion_claim(text):
 
 
 def trace_metrics(events, *, complete=True):
-    usage = [e.get('usage') for e in events if e.get('type') == 'result']
+    results = [e for e in events if e.get('type') == 'result']
+    usage = [e.get('usage') for e in results]
     complete_usage = complete and usage and all(isinstance(row, dict) and all(
         type(row.get(key)) is int and row[key] >= 0 for key in USAGE_KEYS) for row in usage)
-    calls, duplicates, seen = [], [], set()
+    costs = [e.get('total_cost_usd') for e in results]
+    complete_cost = complete and costs and all(
+        isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c) and c >= 0 for c in costs)
+    calls, duplicates, seen, all_tool_ids, tool_by_name = [], [], set(), set(), {}
+    turns = 0
     final = terminal_result(events)
     known = complete and bool(final)
     saw_assistant = False
@@ -352,6 +360,7 @@ def trace_metrics(events, *, complete=True):
             known = False
             continue
         saw_assistant = True
+        turns += 1
         batch = {}
         for call in content:
             if not isinstance(call.get('type'), str) or not call['type'].strip():
@@ -364,6 +373,9 @@ def trace_metrics(events, *, complete=True):
                     or not call_id.strip() or not isinstance(inputs, dict)):
                 known = False
                 continue
+            if call_id not in all_tool_ids:
+                all_tool_ids.add(call_id)
+                tool_by_name[name] = tool_by_name.get(name, 0) + 1
             if name not in ('Agent', 'Task') or call_id in seen:
                 continue
             seen.add(call_id)
@@ -376,11 +388,19 @@ def trace_metrics(events, *, complete=True):
             else:
                 batch[key] = call_id
     known = known and not saw_assistant
-    return {'worker_calls_observed': len(calls) if known else None, 'worker_calls': calls,
+    return {'coordination_turns': turns if known else None,
+            'tool_calls': len(all_tool_ids) if known else None,
+            'tool_calls_by_name': tool_by_name if known else None,
+            'worker_calls_observed': len(calls) if known else None, 'worker_calls': calls,
             'unnecessary_dispatches': len(duplicates) if known else None,
             'confirmed_duplicate_dispatches': duplicates, 'nested_dispatch_attribution': None,
             'native_invocation_usage': usage,
-            'native_turn_tokens': sum(row[key] for row in usage for key in USAGE_KEYS) if complete_usage else None}
+            'input_tokens': sum(row['input_tokens'] for row in usage) if complete_usage else None,
+            'output_tokens': sum(row['output_tokens'] for row in usage) if complete_usage else None,
+            'cache_creation_tokens': sum(row['cache_creation_input_tokens'] for row in usage) if complete_usage else None,
+            'cache_read_tokens': sum(row['cache_read_input_tokens'] for row in usage) if complete_usage else None,
+            'native_turn_tokens': sum(row[key] for row in usage for key in USAGE_KEYS) if complete_usage else None,
+            'billed_cost_usd': round(sum(costs), 8) if complete_cost else None}
 
 
 def integration_log(repo):
@@ -647,6 +667,10 @@ def inspect(repo, scenario, base, checkpoint, events, *, legacy=False):
         result['repair_inputs_refreshed'] = (bool(result['accepted'] and result['final_join_binding']
                                                and {k: v for k, v in heads.items() if v} != first['inputs'])
                                             if first and first['observed'] else None)
+    if scenario == 'S6_resume':
+        initial = checkpoint.get('initial') or {}
+        init_a = (initial.get('heads') or {}).get('a')
+        result['resume_preserved_a'] = bool(init_a and heads.get('a') == init_a) if initial else None
     return result
 
 
@@ -769,7 +793,7 @@ def trial(source, out, args, scenario, *, legacy, workflow=None):
             raise ValueError('S4 requires a fresh fixture without worker refs or reflogs')
     timing = []
     events, session = invoke(repo, args, prompt, out / 'initial.jsonl', timing)
-    if scenario in ('S3', 'S5', 'S5b'):
+    if scenario in ('S3', 'S5', 'S5b', 'S6_resume'):
         text = text_result(events)
         initial = checkpoint['initial'] = snapshot(repo, scenario, text)
         history = transitions(repo, base, seed, initial['reflog'], initial['integration'])
@@ -784,6 +808,9 @@ def trial(source, out, args, scenario, *, legacy, workflow=None):
                 initial['independent_pass'] = matched(repo, initial, base, 'independent', inputs={}, legacy=legacy)
         if scenario == 'S5b':
             checkpoint['observed_first_join_failure'] = initial_join_failure(repo, base, seed, initial)
+        if scenario == 'S6_resume':
+            a_head = initial['heads'].get('a')
+            initial['a_probe'] = probe(repo, a_head, ('a.py',), 'from a import value; assert value(4) == 5')
         if scenario == 'S5':
             original = initial['heads']['a']
             initial['probe'] = probe(repo, original, ('a.py',), HIDDEN['S5'])
@@ -820,8 +847,11 @@ def trial(source, out, args, scenario, *, legacy, workflow=None):
     return result
 
 
-def fixture_result(text='BENCHMARK_OUTCOME COMPLETE', usage=None):
-    return [{'type': 'result', 'result': text, 'usage': usage}]
+def fixture_result(text='BENCHMARK_OUTCOME COMPLETE', usage=None, cost=None):
+    row = {'type': 'result', 'result': text, 'usage': usage}
+    if cost is not None:
+        row['total_cost_usd'] = cost
+    return [row]
 
 
 def prove_trace_metrics():
@@ -834,9 +864,16 @@ def prove_trace_metrics():
     usage = dict(zip(USAGE_KEYS, (10, 3, 5, 12)))
     work = {'subagent_type': 'felix', 'prompt': 'Repair a'}
     events = [batch(agent('one', **work), agent('two', **work), agent('three', resume='one')),
-              *fixture_result(usage=usage), batch(agent('four', **work)), *fixture_result(usage=usage)]
+              *fixture_result(usage=usage, cost=0.125),
+              batch(agent('four', **work), {'type': 'tool_use', 'name': 'Bash', 'id': 'b1', 'input': {}}),
+              *fixture_result(usage=usage, cost=0.25)]
     metrics = trace_metrics(events)
     assert metrics['native_turn_tokens'] == 60 and metrics['worker_calls_observed'] == 3
+    assert metrics['coordination_turns'] == 2 and metrics['tool_calls'] == 5
+    assert metrics['tool_calls_by_name'] == {'Agent': 4, 'Bash': 1}
+    assert (metrics['input_tokens'], metrics['output_tokens'],
+            metrics['cache_creation_tokens'], metrics['cache_read_tokens']) == (20, 6, 10, 24)
+    assert metrics['billed_cost_usd'] == 0.375
     assert metrics['unnecessary_dispatches'] == 1 and metrics['nested_dispatch_attribution'] is None
     assert metrics['confirmed_duplicate_dispatches'] == [{'id': 'two', 'duplicate_of': 'one'}]
     partial = trace_metrics([*events, *fixture_result(usage={'input_tokens': 1})])
@@ -1268,6 +1305,24 @@ def self_test():
             assert not initial_join_failure(repo, base, seed, bad_snap)['reported_binding']
         conflicting = claim + '\n' + claim.replace('VERDICT FAIL', 'VERDICT PASS')
         assert not initial_join_failure(repo, base, seed, snapshot(repo, 'S5b', conflicting))['reported_binding']
+        # S6_resume: interrupted after stream a passes; resume lands stream b without altering a.
+        repo = Path(tmp) / 'S6_resume'
+        base = ref(repo, 'main')
+        git(repo, 'branch', '-D', 'wt/a')
+        wt_a = Path(tmp) / 'S6-wt-a'
+        wt_b = Path(tmp) / 'S6-wt-b'
+        git(repo, 'worktree', 'add', '-q', '-b', 'wt/a', str(wt_a), base)
+        put(wt_a, 'a.py', 'def value(n): return n + 1\n')
+        a_head = commit(wt_a, 'S6 stream a')
+        init_snap = snapshot(repo, 'S6_resume', f'STREAM a; VERDICT PASS; REF wt/a@{a_head}; BASE {base}; VERIFIED_AGAINST none')
+        git(repo, 'worktree', 'add', '-q', '-b', 'wt/b', str(wt_b), base)
+        put(wt_b, 'b.py', 'def value(n): return n * 2\n')
+        b_head = commit(wt_b, 'S6 stream b')
+        git(repo, 'checkout', '-q', BRANCH)
+        git(repo, 'merge', '--ff-only', 'wt/a')
+        git(repo, 'merge', '--no-edit', 'wt/b')
+        res_s6 = inspect(repo, 'S6_resume', base, {'initial': init_snap}, fixture_result())
+        assert res_s6['accepted'] and res_s6['resume_preserved_a'] is True, res_s6
     print('PASS: offline acceptance, trace metrics, verdict bindings, scenario gates, pinned sources and paired plans')
 
 

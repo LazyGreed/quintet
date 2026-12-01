@@ -86,11 +86,18 @@ VERIFIER: vera-api / vera
 
 ## Dependency graph
 
-In v2, Denia uses one directed acyclic graph (DAG) for two or more
-implementation streams or when a verified stream changes. Edges point from
-provider or writer to dependent or reader. The coordinator records the
-stream `REF` from the observed checkout and keeps the verdict binding
-separate. See the [v2 instructions](../workflows/v2.md).
+In v2, Denia scales verification to the task graph.
+A single isolated writer uses the **single-stream fast path** (no `plan`,
+`check-graph.sh`, integration branch, or recovery DB init, while keeping clean
+worktrees, `REF=branch@sha`, `BASE`, `check-ownership.sh`, and Vera review). Two
+or more disjoint independent streams use `skills/verification/scripts/v2-gate.py`
+(`preflight`, `verify-stream`, `record-verdict`) and a single `check-graph.sh join`.
+Streams with `depends`, `read_depends`, or overlapping writes promote to the full
+DAG path (`ready`, `invalidate`, `join`). Edges point from provider or writer to
+dependent or reader. The coordinator records the stream `REF` from the observed
+checkout (or via `v2-gate.py verify-stream`) and keeps the verdict binding
+separate (`record-verdict` parses Vera's output strictly and never guesses from
+`HEAD`). See the [v2 instructions](../workflows/v2.md).
 
 An independent v2 stream needs no dependency or read fields. For example:
 
@@ -148,12 +155,14 @@ retry and retain the acceptance checks.
 
 ### v2 recovery
 
-The coordinator owns one SQLite ledger per task. Keep it with the plan and
-check evidence at a durable path outside worker checkouts. Record the path and
-original scope IDs in the task's handoff. Initialize the ledger once. The
-per-scope limit defaults to eight, and `init --limit N` pins an override for
-all scopes and subsequent sessions. Eight retries and two consecutive
-unproductive attempts are policy defaults without live validation.
+The coordinator owns one SQLite ledger per task, created **lazily** on the first
+failed check or stale-binding invalidation (`baseline` creates the database
+atomically and pins `--limit`, default eight; clean happy-path runs create no
+database, and `status` returns `initialized: false` without creating a file;
+`init` remains supported). Keep it with the plan and check evidence at a durable
+path outside worker checkouts. Record the path and original scope IDs in the
+task's handoff. Eight retries and two consecutive unproductive attempts are policy
+defaults without live validation.
 
 Use `check-recovery.py` from the verification skill's `scripts` directory.
 The installer copies it for Pi, Claude Code, Antigravity, and Codex. Running
