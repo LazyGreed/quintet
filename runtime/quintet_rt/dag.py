@@ -2,6 +2,8 @@
 import math
 import os
 import re
+import shlex
+import textwrap
 import time
 
 from . import config, events, gates, notify, policy, recovery, state, supervisor, worktrees
@@ -335,25 +337,27 @@ def build_handoff(store, tid, stream_id=None, stage="felix"):
 def _build_handoff(doc, stream_id, stage):
     base_ref = doc["base"]["ref"]
     if stage == "combined":
+        integration = doc.get("integration")
+        if not integration or not integration["input_refs"]:
+            raise ValueError("prepare the integration checkout with task land first")
         inputs = []
         for sid in doc["order"]:
+            ref = integration["input_refs"][sid]
+            _, head = worktrees.parse_branch_ref(ref)
             s = doc["streams"][sid]
             inputs.append({
                 "id": sid,
                 "edge": "join",
-                "ref": s.get("ref") or "-",
-                "verdict": s.get("evidence_status"),
-                "diff_stat": worktrees.diff_stat(doc["repo"], doc["base"]["sha"], s["head"]) if s.get("head") else "",
-                "result_text": s.get("result_text"),
+                "ref": ref,
+                "verdict": s["evidence_status"] if s["ref"] == ref else None,
+                "diff_stat": worktrees.diff_stat(doc["repo"], doc["base"]["sha"], head),
+                "result_text": s["result_text"] if s["ref"] == ref else None,
             })
-        integration = doc.get("integration")
-        if not integration:
-            raise ValueError("prepare the integration checkout with task land first")
         return notify.build_handoff_brief(
             "integration", base_ref, owned=(), read_paths=(),
             upstream_records=inputs,
             base_brief=(doc.get("combined_brief", "") + "\n\n") +
-                       "Run the acceptance checks in %s and report commands and results. "
+                       "Run the separate combined checks in %s and report commands and results. "
                        "Use BASE %s and the listed input refs in your verdict."
                        % (integration["worktree"], doc["base"]["sha"]),
             stage="combined", integration_ref=integration["ref"],
@@ -363,13 +367,13 @@ def _build_handoff(doc, stream_id, stage):
     s = doc["streams"][stream_id]
     ups = _upstream_records(doc, s)
     if stage == "vera":
-        info = worktrees.checkout_info(s["worktree"])
-        dstat = worktrees.diff_stat(doc["repo"], doc["base"]["sha"], info["head"])
+        reviewed_ref = s["ref"]
+        _, head = worktrees.parse_branch_ref(reviewed_ref)
         self_rec = [{
             "id": stream_id,
             "edge": "review_target",
-            "ref": info["ref"] or ("%s@%s" % (s["branch"], info["head"])),
-            "diff_stat": dstat,
+            "ref": reviewed_ref or "pending Felix ownership check",
+            "diff_stat": worktrees.diff_stat(doc["repo"], doc["base"]["sha"], head) if head else "",
             "result_text": s.get("result_text"),
         }]
         base_brief = s.get("vera_brief") or s.get("brief")
@@ -377,6 +381,17 @@ def _build_handoff(doc, stream_id, stage):
         base_brief += ("\n\nRun the acceptance checks in %s and report commands and results. "
                        "Use the reviewed stream REF and bare BASE %s in your verdict."
                        % (active.get("review_worktree") or s["worktree"], doc["base"]["sha"]))
+        ownership = s.get("ownership_evidence") or {}
+        base_sha = doc["base"]["sha"]
+        if ownership.get("ref") == reviewed_ref and ownership.get("base") == base_sha and ownership.get("checks"):
+            base_brief += ("\n\n### Mechanical Ownership Evidence\n"
+                           "Observed by the runtime for REF %s and BASE %s. Use these results for the ownership review."
+                           % (reviewed_ref, base_sha))
+            for check in ownership["checks"]:
+                transcript = "%s\nExit status %d\n%s" % (shlex.join(check["argv"]), check["rc"], check["summary"])
+                base_brief += "\n\n" + textwrap.indent(transcript, "    ")
+        else:
+            base_brief += "\n\nRuntime ownership evidence is unavailable for the reviewed REF and BASE."
         return notify.build_handoff_brief(
             stream_id, base_ref, owned=s["write"], read_paths=s["read"],
             upstream_records=self_rec + ups, base_brief=base_brief, stage="vera",
@@ -390,49 +405,48 @@ def _build_handoff(doc, stream_id, stage):
     )
 
 
-def _check_downstream_staleness(doc, tstore, updated_sid, prev_head, new_head):
-    """Invalidate downstream streams impacted by an upstream head change (check_read_diff semantics)."""
-    if not prev_head or prev_head == new_head:
-        return []
+def _check_downstream_staleness(doc, tstore, updated_sid):
+    """Compare each dependent's reviewed binding with the ownership-accepted upstream ref."""
     up = doc["streams"][updated_sid]
-    stale_ids = []
+    repo, base = doc["repo"], doc["base"]["sha"]
     for sid in doc["order"]:
         ds = doc["streams"][sid]
-        if ds["state"] != "verified":
+        if ds["state"] != "verified" or updated_sid not in ds["depends"] + ds["read_depends"]:
+            continue
+        old_ref = ds["verified_against"].get(updated_sid)
+        if _ref_matches(old_ref, up["branch"], up["head"], repo):
             continue
         if updated_sid in ds["depends"]:
-            old_ref = (ds.get("verified_against") or {}).get(updated_sid)
-            if not _ref_matches(old_ref, up["branch"], new_head, doc["repo"]):
-                ds["state"] = "stale"
-                ds["evidence_status"] = None
-                ds["last_error"] = "hard dependency %s updated to %s" % (updated_sid, up.get("ref"))
-                stale_ids.append(sid)
-        elif updated_sid in ds["read_depends"]:
-            old_ref = (ds.get("verified_against") or {}).get(updated_sid)
-            _, old_sha = worktrees.parse_branch_ref(old_ref)
-            if (not old_sha or not worktrees.is_ancestor(doc["repo"], doc["base"]["sha"], old_sha)
-                    or not worktrees.is_ancestor(doc["repo"], old_sha, new_head)):
-                ds["state"] = "stale"
-                ds["evidence_status"] = None
-                ds["last_error"] = "read_depends %s updated without recorded baseline" % updated_sid
-                stale_ids.append(sid)
+            detail = "hard dependency %s updated to %s" % (updated_sid, up["ref"])
+        else:
+            branch, old_sha = worktrees.parse_branch_ref(old_ref)
+            if (branch != up["branch"] or not worktrees.is_ancestor(repo, base, old_sha)
+                    or not worktrees.is_ancestor(repo, old_sha, up["head"])):
+                detail = "read_depends %s updated without recorded baseline" % updated_sid
             else:
-                res = gates.check_read_diff(up["worktree"], ds["read"], old_sha, new_head)
-                if res["stale"]:
-                    ds["state"] = "stale"
-                    ds["evidence_status"] = None
-                    ds["last_error"] = "read_depends %s changed read paths: %s" % (
-                        updated_sid, ", ".join(res["intersecting"])
-                    )
-                    stale_ids.append(sid)
-    for sid in stale_ids:
-        ds = doc["streams"][sid]
-        tstore.record_failure(sid, ds["last_error"], ["stale_upstream"], ref=ds["ref"], base_sha=doc["base"]["sha"])
-    return stale_ids
+                res = gates.check_read_diff(up["worktree"], ds["read"], old_sha, up["head"])
+                if not res["stale"]:
+                    continue
+                detail = "read_depends %s changed read paths: %s" % (updated_sid, ", ".join(res["intersecting"]))
+        ds.update(state="stale", evidence_status=None, last_error=detail)
+        tstore.record_failure(sid, detail, ["stale_upstream"], ref=ds["ref"], base_sha=base)
+
+
+def _check_committed_ownership(script, stream, base, head, require_changes=False):
+    result = gates.run_check_ownership(
+        script, base, stream["write"], repo=stream["worktree"], head=head, require_changes=require_changes,
+    )
+    argv = ["bash", script, "--base", base, "--repo", stream["worktree"], "--head", head]
+    if require_changes:
+        argv.append("--require-changes")
+    argv.extend(["--", *stream["write"]])
+    observed = {"argv": argv, "rc": result["rc"], "summary": result["stdout"].partition("\n")[0]}
+    return result, observed
 
 
 def _process_felix_completion(doc, tstore, sid, attempt, session_id, status, result_text):
     s = doc["streams"][sid]
+    s.pop("ownership_evidence", None)
     base_sha = doc["base"]["sha"]
     if status != "completed":
         s["state"] = "failed"
@@ -452,7 +466,6 @@ def _process_felix_completion(doc, tstore, sid, attempt, session_id, status, res
         tstore.record_failure(sid, s["last_error"], ["invalid_worktree"], session_id=session_id, base_sha=base_sha)
         tstore.update_attempt(sid, attempt, "failed", detail=s["last_error"])
         return
-    prev_head = s.get("head")
     s["ref"] = info["ref"]
     s["head"] = info["head"]
     s["result_text"] = result_text
@@ -481,9 +494,8 @@ def _process_felix_completion(doc, tstore, sid, attempt, session_id, status, res
         tstore.update_attempt(sid, attempt, "failed", ref=info["ref"], detail=detail)
         return
 
-    own_res = gates.run_check_ownership(
-        own_script, base_sha, s["write"], repo=s["worktree"], head=info["head"], require_changes=True
-    )
+    own_res, observed = _check_committed_ownership(own_script, s, base_sha, info["head"], require_changes=True)
+    checks = [observed]
     if not own_res["ok"]:
         detail = "ownership check failed: %s" % (own_res["stderr"] or own_res["stdout"])
         s["state"] = "ownership_failed"
@@ -512,7 +524,7 @@ def _process_felix_completion(doc, tstore, sid, attempt, session_id, status, res
                 return
             csha, psha = parts
             if psha != base_sha or csha != info["head"]:
-                cres = gates.run_check_ownership(own_script, psha, s["write"], repo=s["worktree"], head=csha)
+                cres, observed = _check_committed_ownership(own_script, s, psha, csha)
                 if not cres["ok"]:
                     detail = "ownership check failed at commit %s: %s" % (csha[:12], cres["stderr"] or cres["stdout"])
                     s["state"] = "ownership_failed"
@@ -521,10 +533,12 @@ def _process_felix_completion(doc, tstore, sid, attempt, session_id, status, res
                                           ref=info["ref"], base_sha=base_sha)
                     tstore.update_attempt(sid, attempt, "failed", ref=info["ref"], detail=detail)
                     return
+                checks.append(observed)
 
+    s["ownership_evidence"] = {"ref": info["ref"], "base": base_sha, "checks": checks}
     tstore.update_attempt(sid, attempt, "completed", ref=info["ref"], detail="ownership PASS")
     s["last_error"] = None
-    _check_downstream_staleness(doc, tstore, sid, prev_head, info["head"])
+    _check_downstream_staleness(doc, tstore, sid)
 
     if not s["verify"]:
         s["state"] = "verified"
@@ -889,6 +903,7 @@ def _refresh_task_status(doc, scopes=None, auto_retry=False):
         doc["status"] = "blocked"
     else:
         doc["status"] = "failed"
+    doc["approval_required_for_target_merge"] = doc["status"] == "landed"
 
 
 def _save_summary(doc, tstore, auto_retry=False):
@@ -951,6 +966,7 @@ def attach_stream(store, tid, sid, stage="felix", cwd=None, ref=None, verdict=No
                                       "completed", result_text or "")
         tstore.bind_native_session(sid, act["attempt"], session_id)
         s["active_session"] = None
+        _reconcile_integration(doc, tstore)
         return _save_summary(doc, tstore)
 
 
@@ -978,15 +994,12 @@ def land_task(store, cfg, tid, integration_branch=None, combined_verdict_text=No
             _require_gate(_graph_gate(doc, tdir, "invalidate"), "invalidate")
 
         integration = doc["integration"]
-        inputs = {sid: doc["streams"][sid]["ref"] for sid in doc["order"]}
+        inputs = _integration_inputs(doc)
         if integration:
             if integration["branch"] != int_branch:
                 raise ValueError("integration already prepared on %s" % integration["branch"])
-            info = worktrees.check_stream_worktree(integration["worktree"], base, int_branch)
-            if info["ref"] != integration["ref"] or not info["clean"]:
-                if integration["status"] != "FAIL":
-                    _integration_failure(doc, tstore, "prepared checkout changed: %s" % integration["worktree"],
-                                         "stale_integration")
+            info = _check_integration_checkout(doc)
+            if info["ref"] != integration["ref"]:
                 raise RuntimeError("restore the recorded integration checkout before retrying: %s" % integration["ref"])
             sess = integration.get("session_id")
             if sess and integration["status"] != "prepared" and os.path.isfile(store.path(sess, "session.json")):
@@ -1018,21 +1031,34 @@ def land_task(store, cfg, tid, integration_branch=None, combined_verdict_text=No
         if integration["input_refs"] != inputs:
             if integration["status"] in ("PASS", "prepared"):
                 _integration_failure(doc, tstore, "assembly inputs changed", "stale_integration")
+            integration["assembly_inputs"] = inputs
+            tstore.save_task(tid, doc)
             entries = [_entry(doc, sid) for sid in doc["order"]]
             merged = worktrees.merge_streams(integration["worktree"], base["sha"], entries, integration["head"])
             if not merged["ok"]:
                 raise RuntimeError(merged["error"])
-            integration.update(head=merged["head"], ref=merged["ref"], input_refs=inputs, status="assembling")
-            tstore.save_task(tid, doc)
+            info = _check_integration_checkout(doc)
+            if info["ref"] != merged["ref"]:
+                raise RuntimeError("integration checkout changed during assembly: %s" % integration["worktree"])
+            _accept_assembly(doc, tstore, info)
 
         if not dag_mode:
+            attempt, _ = tstore.begin_recovery_attempt(
+                "integration", "recheck", "check integration ownership", role="felix", stage="combined",
+                ref=integration["ref"], base_sha=base["sha"],
+            )
+            integration["attempt"] = attempt
             s = doc["streams"][doc["order"][0]]
             script = gates.find_script("check-ownership.sh", project=doc["project"], quintet_root=doc["quintet_root"])
             result = gates.run_check_ownership(script, base["sha"], s["write"], repo=integration["worktree"],
                                                head=integration["head"], require_changes=True)
             if not result["ok"]:
-                raise RuntimeError("integration ownership failed: %s" % (result["stderr"] or result["stdout"]))
-            integration["status"] = "PASS"
+                detail = "integration ownership failed: %s" % (result["stderr"] or result["stdout"])
+                tstore.update_attempt("integration", attempt, "failed", detail=detail)
+                _integration_failure(doc, tstore, detail, "integration_ownership")
+                raise RuntimeError(detail)
+            tstore.finish_recovery_pass("integration", attempt, "integration ownership PASS", ref=integration["ref"])
+            integration.update(status="PASS", last_error=None)
             if cleanup:
                 s["cleaned_up"], s["cleanup_error"] = worktrees.remove_worktree(doc["repo"], s["worktree"])
         else:
@@ -1045,7 +1071,7 @@ def land_task(store, cfg, tid, integration_branch=None, combined_verdict_text=No
                 integration["attempt"] = attempt
                 integration.pop("session_id", None)
                 integration["snap_path"] = _snapshot(doc, tdir, "integration-%d" % attempt, integration["worktree"])
-                integration["status"] = "prepared"
+                integration.update(status="prepared", last_error=None)
                 _save_summary(doc, tstore)
             if combined_verify:
                 combined_verdict_text = _run_combined_vera(store, cfg, doc, tstore)
@@ -1053,8 +1079,62 @@ def land_task(store, cfg, tid, integration_branch=None, combined_verdict_text=No
                 return _save_summary(doc, tstore)
             _accept_combined(doc, tstore, tdir, combined_verdict_text)
 
-        doc["approval_required_for_target_merge"] = True
         return _save_summary(doc, tstore)
+
+
+def _integration_inputs(doc):
+    return {sid: doc["streams"][sid]["ref"] for sid in doc["order"]}
+
+
+def _check_integration_checkout(doc):
+    integration = doc["integration"]
+    cwd = integration["worktree"]
+    info = worktrees.check_stream_worktree(cwd, doc["base"], integration["branch"])
+    if not info["clean"]:
+        raise RuntimeError("integration checkout is dirty: %s" % cwd)
+    _, gitdir, _ = worktrees.git(cwd, "rev-parse", "--absolute-git-dir")
+    if any(os.path.lexists(os.path.join(gitdir.strip(), marker)) for marker in (
+        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer",
+    )):
+        raise RuntimeError("integration checkout has a Git operation in progress: %s" % cwd)
+    script = gates.find_script("check-ownership.sh", project=doc["project"], quintet_root=doc["quintet_root"])
+    result = gates.run_check_ownership(script, info["head"], (".",), worktree=cwd)
+    if not result["ok"]:
+        raise RuntimeError("integration checkout failed cleanliness check: %s" % (result["stderr"] or result["stdout"]))
+    return info
+
+
+def _accept_assembly(doc, tstore, info):
+    integration = doc["integration"]
+    inputs = integration["assembly_inputs"]
+    tips = [worktrees.parse_branch_ref(ref)[1] for ref in inputs.values()]
+    worktrees.check_integration_assembly(integration["worktree"], doc["base"]["sha"], info["head"], tips)
+    integration.update(head=info["head"], ref=info["ref"], input_refs=inputs, status="assembling", last_error=None)
+    del integration["assembly_inputs"]
+    tstore.save_task(doc["tid"], doc)
+
+
+def _reconcile_integration(doc, tstore):
+    integration = doc.get("integration")
+    if not integration or (integration["status"] == "FAIL" and not integration.get("assembly_inputs")):
+        return
+    try:
+        worktrees.pin_base(doc["repo"], doc["base"]["ref"])
+        info = _check_integration_checkout(doc)
+        inputs = _integration_inputs(doc)
+        if info["ref"] != integration["ref"]:
+            if integration.get("assembly_inputs") != inputs or any(
+                s["state"] != "verified" for s in doc["streams"].values()
+            ):
+                raise RuntimeError("integration ref changed (expected %s, current %s)" % (integration["ref"], info["ref"]))
+            if doc["mode"] == "dag":
+                _require_gate(_graph_gate(doc, tstore.task_dir, "invalidate"), "invalidate")
+            _accept_assembly(doc, tstore, info)
+        if integration["status"] in ("PASS", "prepared") and integration["input_refs"] != inputs:
+            raise RuntimeError("integration inputs changed")
+    except (RuntimeError, ValueError, OSError, policy.Blocked) as exc:
+        if integration["status"] != "FAIL":
+            _integration_failure(doc, tstore, str(exc), "stale_integration")
 
 
 def _require_gate(result, phase):
@@ -1064,11 +1144,10 @@ def _require_gate(result, phase):
 
 def _integration_failure(doc, tstore, detail, fingerprint):
     integration = doc["integration"]
-    integration.update(status="FAIL", last_error=detail)
-    doc["approval_required_for_target_merge"] = False
     tstore.record_failure("integration", detail, [fingerprint], ref=integration["ref"], base_sha=doc["base"]["sha"])
-    if integration.get("attempt"):
+    if integration["status"] == "prepared" and integration.get("attempt"):
         tstore.update_attempt("integration", integration["attempt"], "failed", detail=detail)
+    integration.update(status="FAIL", last_error=detail)
     _save_summary(doc, tstore)
 
 
@@ -1166,12 +1245,7 @@ def _reconcile_task(store, doc, tstore):
             detail = str(exc)
         s.update(state="stale", evidence_status="FAIL", needs_felix=True, last_error=detail)
         tstore.record_failure(s["id"], detail, ["stale_checkout"], ref=s["ref"], base_sha=doc["base"]["sha"])
-    if integration.get("status") in ("PASS", "prepared") and integration["input_refs"] != {
-        sid: s["ref"] for sid, s in doc["streams"].items()
-    }:
-        _integration_failure(doc, tstore, "assembly inputs changed", "stale_integration")
-    if any(s["state"] != "verified" for s in doc["streams"].values()):
-        doc["approval_required_for_target_merge"] = False
+    _reconcile_integration(doc, tstore)
     session_id = integration.get("session_id")
     if session_id and integration["status"] == "prepared":
         if not os.path.isfile(store.path(session_id, "session.json")):
@@ -1185,8 +1259,6 @@ def _reconcile_task(store, doc, tstore):
             except RuntimeError:
                 if integration["status"] != "FAIL":
                     raise
-            else:
-                doc["approval_required_for_target_merge"] = True
         elif status in events.TERMINAL:
             _integration_failure(doc, tstore, "combined review ended with status %s" % status, "combined_session_failed")
 

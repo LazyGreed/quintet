@@ -1,18 +1,21 @@
 """Unit and integration tests for event-driven AF_UNIX + selectors notification (Python 3.8+ stdlib)."""
+import fcntl
 import io
 import os
 import signal
+import socket
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import test_rt_core as core  # noqa: E402
-from quintet_rt import cli, events, notify, state, supervisor  # noqa: E402
+from quintet_rt import cli, events, notify, policy, state, supervisor  # noqa: E402
 
 
 class NotifyUnitTests(unittest.TestCase):
@@ -72,6 +75,64 @@ class NotifyIntegrationTests(core.Base):
         self.assertEqual(code, 1)
         self.assertEqual(data["sessions"][0]["status"], "crashed")
         self.assertLess(elapsed, 3.0)
+
+    @core.needs_bwrap
+    @core.needs_git
+    def test_writer_leases_released_before_terminal_publication(self):
+        wt = self.wt()
+        _, common, _ = policy.require_linked_worktree(wt)
+        st = state.Store(self.state)
+        gate_path = os.path.join(self.tmp, "publication.sock")
+        boot = f"""
+import socket, sys
+sys.path.insert(0, sys.argv[1])
+from quintet_rt import events, notify
+
+gate = socket.socket(socket.AF_UNIX)
+gate.settimeout(15)
+gate.connect({gate_path!r})
+write_event = events.EventWriter.write
+close_server = notify.Server.close
+
+def write(self, event):
+    write_event(self, event)
+    if event['type'] == 'session.finished':
+        gate.sendall(b'e')
+        gate.recv(1)
+
+def close(self):
+    gate.sendall(b's')
+    gate.recv(1)
+    close_server(self)
+
+events.EventWriter.write = write
+notify.Server.close = close
+""" + supervisor.BOOT
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(gate_path)
+            listener.listen(1)
+            listener.settimeout(15)
+            with mock.patch.object(supervisor, "BOOT", boot):
+                sid = self.dispatch("felix", "@fake result first", wt, "--stream", "lease-test")
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(15)
+                self.assertEqual(conn.recv(1), b"e")
+                self.assertEqual(self.evs(sid)[-1]["type"], "session.finished")
+                self.assertEqual(self.meta(sid)["status"], "running")
+                for lease in ("cwd-" + state.digest(wt), "stream-felix-" + state.digest("lease-test")):
+                    os.close(st.lease(lease, "test-probe"))
+                os.close(supervisor._worktree_lease(common, wt, "test-probe"))
+                with open(os.path.join(common, "quintet-rt", "dispatch.guard"), "rb") as guard:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                conn.sendall(b"e")
+                self.assertEqual(conn.recv(1), b"s")
+                self.assertEqual(self.rt("wait", sid, "--timeout", 1)[0], 0)
+                self.assertTrue(st.alive(self.meta(sid)))
+                next_sid = self.dispatch("felix", "@fake result second", wt, "--stream", "lease-test")
+                conn.sendall(b"s")
+        self.assertEqual(self.rt("wait", next_sid, "--timeout", 15)[0], 0)
 
     @core.needs_bwrap
     def test_events_follow_streams_and_exits_cleanly(self):

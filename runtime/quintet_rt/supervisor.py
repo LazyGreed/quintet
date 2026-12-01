@@ -21,7 +21,7 @@ from .policy import Blocked
 GRACE = float(os.environ.get("QUINTET_RT_GRACE", "5"))  # seconds between graceful, SIGTERM, SIGKILL
 BOOT = ("import sys; sys.path.insert(0, sys.argv[1]); "
         "from quintet_rt import supervisor; "
-        "supervisor.main(sys.argv[2], sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else None)")
+        "supervisor.main(sys.argv[2], sys.argv[3], *map(int, sys.argv[4:]))")
 TEXTS_CAP = 1 << 20     # chars of text kept as the fallback result_text
 RAW_CAP = 64 << 20      # bytes of raw provider output kept in raw.jsonl; the rest is dropped with a marker
 RT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -101,8 +101,7 @@ def _worktree_lease(common, cwd, sid):
 
 
 def claim_guard(common):
-    """Repository-wide guard for the overlap check + claim + session creation. Keyed by the git common dir (a
-    realpath), so dispatchers using different state dirs for one repository serialize."""
+    """Serialize writer dispatch and terminal publication across all state dirs for one repository."""
     try:
         os.makedirs(_claims_dir(common), mode=0o700, exist_ok=True)
     except OSError as e:
@@ -204,70 +203,62 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
     validate_spec(adapter, RunSpec(role=role, access=access, cwd=cwd, prompt=prompt, model=binding["model"],
                                    effort=binding["effort"], session_id=sid, resume_id=resume_id,
                                    scratch_home=policy.SCRATCH, owned_paths=tuple(owned), timeout=timeout), sid)
-    fds = []
-    srv_sock, sock_path = None, None
-    try:
-        # The overlap check and the session record are one critical section: two concurrent dispatches cannot both
-        # pass the check before either is visible to the other.
-        with (claim_guard(git["common"]) if access == "write" else contextlib.nullcontext()):
-            if access == "write":
-                fds.append(store.lease("cwd-" + state.digest(os.path.realpath(cwd)), sid))
-                fds.append(_worktree_lease(git["common"], cwd, sid))
-                if stream:
-                    fds.append(store.lease("stream-%s-%s" % (role, state.digest(stream)), sid))
-                _owned_conflict(store, sid, owned, git["common"])
-                claim_owned(git["common"], sid, store.root, owned)
-            sock_path, _ = notify.sock_path_for(store, sid)
-            try:
-                meta = {"id": sid, "role": role, "access": access, "stream": stream, "harness": binding["harness"],
-                        "model": binding["model"], "effort": binding["effort"], "account": acct, "accounts": acct_list,
-                        "cwd": cwd, "owned_paths": list(owned), "timeout": timeout, "resume_of": resume_of,
-                        "resume_id": resume_id, "native_session_id": resume_id, "supervisor": None,
-                        "child_pid": None, "status": "starting", "git": git, "notify_sock": sock_path,
-                        "created_at": events.now(), "started_at": None, "finished_at": None}
-                store.create(sid, meta, prompt)
-            except BaseException:
-                if git:
-                    release_claim(git["common"], sid)
-                raise
-        srv_sock = notify.bind_listener(sock_path)
-        pass_fds = list(fds) + [srv_sock.fileno()]
-        log = open(store.path(sid, "supervisor.log"), "ab")
+    guard = claim_guard(git["common"]) if git else contextlib.nullcontext()
+    # Close the dispatcher's copies before a fast supervisor can acquire the guard and finish.
+    with guard, contextlib.ExitStack() as launch:
+        lease_fds = []
+        if git:
+            lease_fds.append(store.lease("cwd-" + state.digest(os.path.realpath(cwd)), sid))
+            launch.callback(os.close, lease_fds[-1])
+            lease_fds.append(_worktree_lease(git["common"], cwd, sid))
+            launch.callback(os.close, lease_fds[-1])
+            if stream:
+                lease_fds.append(store.lease("stream-%s-%s" % (role, state.digest(stream)), sid))
+                launch.callback(os.close, lease_fds[-1])
+            _owned_conflict(store, sid, owned, git["common"])
+            claim_owned(git["common"], sid, store.root, owned)
+        sock_path, _ = notify.sock_path_for(store, sid)
+        try:
+            meta = {"id": sid, "role": role, "access": access, "stream": stream, "harness": binding["harness"],
+                    "model": binding["model"], "effort": binding["effort"], "account": acct, "accounts": acct_list,
+                    "cwd": cwd, "owned_paths": list(owned), "timeout": timeout, "resume_of": resume_of,
+                    "resume_id": resume_id, "native_session_id": resume_id, "supervisor": None,
+                    "child_pid": None, "status": "starting", "git": git, "notify_sock": sock_path,
+                    "created_at": events.now(), "started_at": None, "finished_at": None}
+            store.create(sid, meta, prompt)
+        except BaseException:
+            if git:
+                release_claim(git["common"], sid)
+            raise
+        srv_sock = launch.enter_context(notify.bind_listener(sock_path))
+        pass_fds = [srv_sock.fileno(), *lease_fds]
+        log = launch.enter_context(open(store.path(sid, "supervisor.log"), "ab"))
         try:
             proc = subprocess.Popen([sys.executable, "-I", "-B", "-c", BOOT, RT_DIR, store.root, sid,
-                                     str(srv_sock.fileno())],
+                                     *map(str, pass_fds)],
                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=store.root,
                                     start_new_session=True, pass_fds=pass_fds)
         except OSError as e:
+            launch.close()
             _terminate(store, sid, "failed", "unavailable", "cannot start supervisor: %s" % e)
             raise
-        finally:
-            log.close()
-        token = None
-        for _ in range(40):  # the identity token is mandatory: without it reconcile could never tell dead from alive
-            token = state.pid_token(proc.pid)
-            if token is not None or proc.poll() is not None:
-                break
-            time.sleep(0.05)
-        if token is None and proc.poll() is not None and store.read(sid)["status"] in events.TERMINAL:
-            return store.read(sid)  # the session was so quick it already finished and was reaped: nothing to identify
-        if token is None:
-            _killpg(proc, signal.SIGKILL)
-            try:
-                proc.wait(5)
-            except subprocess.TimeoutExpired:
-                pass
-            _terminate(store, sid, "crashed", "crash", "supervisor exited or could not be identified at startup")
-            raise Blocked("supervisor for session %s exited or could not be identified at startup" % sid)
-        store.update(sid, supervisor={"pid": proc.pid, "token": token})
-    finally:
-        if srv_sock is not None:
-            try:
-                srv_sock.close()
-            except OSError:
-                pass
-        for fd in fds:
-            os.close(fd)  # the supervisor now holds the leases
+    token = None
+    for _ in range(40):  # the identity token is mandatory: without it reconcile could never tell dead from alive
+        token = state.pid_token(proc.pid)
+        if token is not None or proc.poll() is not None:
+            break
+        time.sleep(0.05)
+    if token is None and proc.poll() is not None and store.read(sid)["status"] in events.TERMINAL:
+        return store.read(sid)  # the session was so quick it already finished and was reaped: nothing to identify
+    if token is None:
+        _killpg(proc, signal.SIGKILL)
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            pass
+        _terminate(store, sid, "crashed", "crash", "supervisor exited or could not be identified at startup")
+        raise Blocked("supervisor for session %s exited or could not be identified at startup" % sid)
+    store.update(sid, supervisor={"pid": proc.pid, "token": token})
     return store.read(sid)
 
 
@@ -334,7 +325,7 @@ class Emitter:
             self.on_write("e")
 
 
-def run(store, sid, notify_fd=None):
+def run(store, sid, notify_fd=None, lease_fds=()):
     meta = store.read(sid)
     sdir = store.sdir(sid)
     sock_path = meta.get("notify_sock") or notify.sock_path_for(store, sid)[0]
@@ -457,8 +448,13 @@ def run(store, sid, notify_fd=None):
             except Exception as e:
                 _err(emit, "unknown", "credential writeback failed: %s" % e)
         try:
-            _finish(store, sid, emit, writer, result, reason or ("cancelled" if stop.is_set() else None), failure, proc,
-                    violated)
+            guard = claim_guard(meta["git"]["common"]) if lease_fds else contextlib.nullcontext()
+            with guard:
+                # Keep ownership checks serialized until the terminal state is visible.
+                for fd in lease_fds:
+                    os.close(fd)
+                _finish(store, sid, emit, writer, result, reason or ("cancelled" if stop.is_set() else None),
+                        failure, proc, violated)
         finally:
             if srv is not None:
                 srv.close()
@@ -524,8 +520,8 @@ def _read(path):
         return f.read()
 
 
-def main(root, sid, notify_fd=None):
-    run(state.Store(root), sid, notify_fd=notify_fd)
+def main(root, sid, notify_fd=None, *lease_fds):
+    run(state.Store(root), sid, notify_fd=notify_fd, lease_fds=lease_fds)
 
 
 def _terminate(store, sid, status, cls, msg):

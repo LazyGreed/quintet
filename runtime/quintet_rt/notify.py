@@ -318,6 +318,7 @@ def build_handoff_brief(stream_id, base_ref, owned=(), read_paths=(), upstream_r
     parts = [base_brief.strip()] if base_brief and base_brief.strip() else []
     meta_lines = [
         "## Automated Handoff Context",
+        "WORKFLOW: v2",
         "STREAM: %s" % stream_id,
         "BASE: %s" % base_ref,
     ]
@@ -327,6 +328,8 @@ def build_handoff_brief(stream_id, base_ref, owned=(), read_paths=(), upstream_r
         meta_lines.append("READ_PATHS: %s" % ", ".join(read_paths))
     if integration_ref:
         meta_lines.append("INTEGRATION_REF: %s" % integration_ref)
+    if stage == "combined":
+        meta_lines.append("INPUT_REFS: %s" % ",".join("%s=%s" % (up["id"], up["ref"]) for up in upstream_records))
     if upstream_records:
         meta_lines.append("")
         meta_lines.append("### Upstream Inputs")
@@ -349,6 +352,11 @@ def build_handoff_brief(stream_id, base_ref, owned=(), read_paths=(), upstream_r
         )
     elif stage == "combined":
         meta_lines.append("")
+        meta_lines.append(
+            "Report the combined check commands, exit statuses, and observed results for INTEGRATION_REF, BASE, "
+            "and INPUT_REFS. Use JOIN for this review. The runtime runs check-graph.sh join against your "
+            "observed result and the existing stream verdicts after you report."
+        )
         meta_lines.append(
             "Respond with exact combined binding line: "
             "JOIN; VERDICT <PASS|FAIL|NOT RUN|BLOCKED>; INTEGRATION_REF <branch@sha>; BASE <sha>; INPUT_REFS <id=branch@sha,...>"
