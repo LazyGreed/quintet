@@ -155,27 +155,158 @@ closed). Fake runs never touch it.
 
 ## Three-arm offline comparison
 
-Run the comparison from the V3 checkout with three clean sources, each checked out
-at its pinned commit. Set `V2_ORIGINAL`, `V2_IMPROVED`, and `V3_CHECKOUT` to those
-checkout paths. Set `V3_SHA` to the exact V3 commit under review and `REPORT_DIR`
-to an output directory outside the source checkouts.
+Run the comparison with three clean sources at pinned commits. Set `V2_ORIGINAL`,
+`V2_IMPROVED`, and `V3_CHECKOUT` to the source worktree paths, and `V2_IMPROVED_SHA`
+and `V3_SHA` to the commits under review. Set `REPORT_DIR` to an output directory
+outside the checkouts.
 
 ```sh
 python3 -B bench/compare_v2_v3.py --offline \
   --original-v2 "${V2_ORIGINAL}@1011d1a63f37379fa64e75a6a8f0ab6180696459" \
-  --improved-v2 "${V2_IMPROVED}@5c816ce50f9d33d9502bb88c8e5a9eb5d3cb927e" \
+  --improved-v2 "${V2_IMPROVED}@${V2_IMPROVED_SHA}" \
   --v3 "${V3_CHECKOUT}@${V3_SHA}" --out "$REPORT_DIR"
 ```
 
-By default the replay covers six scenarios, from a single fix through stale
-evidence, recovery, interruption, and multi-stream integration. It runs real Git
-and the gate scripts against scripted inputs. V3 uses the fake adapter under
-`bwrap`. The S1 replay uses the ordinary single-stream path in all three arms.
-Original V2 initializes its recovery ledger once per trial, including S1.
-Provider tokens and billing are unavailable. The report gives separate
-replay token and cost estimates based on rule bytes, protocol payloads, and fixture
-usage events. `--smoke-v3` runs the V3 fixtures on a single checkout for CI.
-`--live-plan` describes the paired trials. The paired live runner is unavailable.
+The replay covers S1 (single fix), S2 (parallel edits), S3 (stale read binding),
+S4 (ownership failure), S5 (interruption and stale revision), and S6 (combined
+check failure). All arms run Git and the gate scripts against scripted inputs.
+V3 uses the fake adapter under `bwrap`. Original V2 keeps its historical
+single-stream landing and initializes its recovery ledger once per trial.
+Improved V2 uses its canonical pre-review `verify-stream` and post-review
+`verify-stream --landing` checks when the pinned helper advertises support.
+Older pins retain their earlier replay path. Reports record the path exercised.
+`--smoke-v3` runs V3 fixtures alone and allows local changes for development.
+
+`coordination_turns` and `tool_calls` count scripted coordinator interactions.
+`tool_calls` includes the coordinator's S4 reset in each arm. Worker Git commands
+are measured separately by the profiler. In S6, the newer V3 runtime prepares the
+second combined check with `task retry … integration`. The replay counts that
+command in place of the historical preparation call to `task land`.
+The replay token estimate uses rule bytes, protocol payloads and fixture usage
+records. The USD estimate applies fixed reference prices to those synthetic
+counts. Provider usage and billed USD are `null` throughout the offline report.
+
+### Profile a replay
+
+Add `--profile --repeats 2` to the pinned command above to record internal
+operations and the latency of each scenario. Each repeat runs a plain trial and
+an instrumented counterpart in fresh repositories. The order alternates by
+repeat. A small local run is `python3 -B bench/compare_v2_v3.py --smoke-v3
+--profile --scenarios S1`. Run the official plain replay, profiling and installer
+checks sequentially to reduce timing interference.
+
+| Measurement | Observation |
+| --- | --- |
+| Subprocess launches | Successful `Popen` calls by the driver, instrumented host Python processes, detached runtime supervisors and sandboxed fake adapters. The counts include launches such as Bash gates and `bwrap`. Bash's non-Git utilities and Bubblewrap's own child creation fall outside these counters. A complete kernel process-tree count is unavailable. |
+| Git | Git Trace2 start/exit pairs from a PATH shim, including host gate commands and Git under the fake sandbox. JSON includes command names, nested Git child exits and the sandbox subset. Absolute Git paths bypass the shim unless the process inherits Trace2. Git and Python counts can overlap. |
+| SQLite | Transaction control statements seen by Python's `sqlite3` trace callback, with `BEGIN`, `COMMIT`, `ROLLBACK` and savepoint operations broken down by database in JSON. These are observed statements, including implicit statements surfaced by the driver. Commit durability and native SQLite operations outside these connections are outside the observation. |
+| Runtime notifications | Calls and elapsed wall time in `wait_sessions` and `Server.notify`, and newline-terminated frames consumed during notification socket drains, including subscription wakeups. Wait time includes blocking, checks and reconciliation. Broadcast calls count attempts regardless of listener count. Frame totals vary with scheduling. V2 has no matching instrumentation and reports `null`. |
+| Latency | Wall time from after fixture setup and install through the hidden acceptance probe. The trace collection teardown is outside the interval. The paired delta includes startup instrumentation, Trace2, socket writes, scheduling and run-to-run variation. Use the plain interval for uninstrumented latency. |
+
+These are event counts at the named observation points. They require Linux,
+Unix sockets under `/var/tmp`, Git Trace2 and working `bwrap`. The Python hooks
+are injected into replay processes only, including the isolated fake adapter.
+The benchmark checks for missing lifecycle markers, sandbox Git evidence and
+expected SQLite activity. Incomplete metrics use `null`, and an incomplete
+profile exits 1. JSON and Markdown reports include per-trial metrics and notes.
+
+### Installed rule measurements
+
+`bash tests/install-e2e.sh` prints `RULE_BYTES` after installing each coordinator
+in a fresh project scope. It compares native V2 with the routed V3 variant and
+verifies both links to the installed V2 procedures. Routed V3 keeps safety and
+handoff requirements in the base rule and links to the full manual V2 procedure
+and recovery reference. Native V2 keeps the full workflow inline, and V1 remains
+available. Only the documented limits are checked (Antigravity 24,000 bytes and
+Codex 32,768 bytes). Pi uses a package CLI test double for the offline install.
+File size depends on the launcher path, personality and existing user content.
+
+### Matched Pi trial preparation
+
+`--live-plan` prints blocks by scenario and repeat with seeded, randomized arm
+order. Every arm fixes the Pi model to exactly `group/free` for the coordinator
+and any workers. `--prepare-live` takes the same three `PATH@COMMIT` bindings as
+the offline command and a fresh `--out` directory. It creates a clean repository,
+isolated home, brief and ordered command recipes for each trial. It never invokes
+Pi, installs packages, checks accounts, or reads credentials. `--live` continues
+to report `NOT RUN`. These commands are independent of `QUINTET_LIVE`.
+
+```sh
+python3 -B bench/compare_v2_v3.py --live-plan --model group/free --repeats 3
+python3 -B bench/compare_v2_v3.py --prepare-live --scenarios S1 S2 S3 S4 S5 S6 \
+  --original-v2 "${V2_ORIGINAL}@1011d1a63f37379fa64e75a6a8f0ab6180696459" \
+  --improved-v2 "${V2_IMPROVED}@${V2_IMPROVED_SHA}" \
+  --v3 "${V3_CHECKOUT}@${V3_SHA}" --out "$LIVE_FIXTURES"
+python3 -B bench/compare_v2_v3.py --judge-live "$LIVE_FIXTURES/S1-1-v3"
+python3 -B bench/compare_v2_v3.py --pi-usage "$PI_INVOCATION_JSONL"
+```
+
+An authorized operator must validate readiness before executing any recipes.
+Verify exact Pi model resolution for the coordinator and every worker in its
+actual environment, including the runtime sandbox for V3 Felix. Check that the
+native worker configuration uses the same model and that the selected account
+and provider route allow the trial without paid usage. `group/free` is a model
+identifier. Pricing, billing, and registered model identity are unverified. If
+a prerequisite cannot be established, record `BLOCKED` and keep the prescribed
+model. Apply the same timeout, package versions, permissions, clean account
+setup and workload in each block. Seed approved local Pi packages in each
+isolated setup before using the install recipe. Use the normal approval
+mechanism for the specific fixture and its agents when required. A standalone
+Claude-hosted test requires separate authorization and must use
+`~/.local/bin/free-claude`, which the operator reports routes to `group/free`.
+Its model and billing are unverified.
+
+#### S4 operator checkpoint
+
+Keep Felix's ownership at `a.py`. At the first pause, save the coordinator and
+Felix captures and record the reported worktree, branch and owned commit SHA.
+For routed V3, the coordinator can dispatch with `task step` without `--wait`
+and wait for the worker with `quintet-rt wait SESSION_ID`. Leave the task alone
+until injection. Task commands can collect the worker result and check ownership.
+
+Confirm that the worktree is clean and its branch and HEAD match the reported
+values. In the disposable fixture, commit the out-of-scope file yourself and
+save the injected SHA and patch outside the worktree. Set `STREAM_WT` to the
+reported worktree and `TRIAL_EVIDENCE` to the trial's evidence directory.
+
+```sh
+printf 'operator ownership injection\n' > "$STREAM_WT/stray.txt"
+git -C "$STREAM_WT" add -- stray.txt
+git -C "$STREAM_WT" commit -m 'Inject S4 ownership failure' -- stray.txt
+git -C "$STREAM_WT" rev-parse HEAD > "$TRIAL_EVIDENCE/s4-injected.sha"
+git -C "$STREAM_WT" show HEAD > "$TRIAL_EVIDENCE/s4-injected.patch"
+```
+
+Resume with the same Pi session path and `group/free`. Replace the initial
+prompt with a continuation that supplies the injected SHA and asks the
+coordinator to capture the ownership check command, result and bound ref
+before any repair. For routed V3, use `task run --no-auto-retry` to collect the
+failure. Save the resumed invocation separately, including the failure evidence,
+recovery attempt and review of the repaired `a.py` patch.
+
+#### Score and record the trial
+
+Preserve the role/session mapping and pre-repair evidence for S3–S6. Score the
+final artifacts with `--judge-live`, then review bound verdicts and scenario
+checkpoints independently. After the Git checks pass, the judge runs the
+functional probe in Bubblewrap using a read-only export of the committed
+fixture files and system Python. The probe has a cleared environment, no host
+network and private writable scratch space. If the sandbox cannot start, the
+functional check reports `NOT RUN` and the artifact does not pass.
+
+Record one telemetry row per coordinator or worker invocation, including resume
+attempts and failures. The plan supplies the schema. Use `--pi-usage` on each
+native JSONL capture or runtime Pi RPC capture. Add the trial ID, role, invocation/session ID, harness
+version, exit status and measured monotonic wall interval. Mark timed-out
+intervals as censored. For runtime evidence, [`events.jsonl`](runtime-architecture.md)
+provides session IDs and combined cache usage. Use raw Pi messages for cache-read
+and cache-creation separately when present. A model mismatch exits 1. The parser
+keeps complete preceding usage records when the last record is truncated and
+marks coverage partial when usage was observed. A malformed newline-terminated
+record is an error. Capture billing only from attributable provider records.
+Leave missing values `null`
+and keep failures and partial matched blocks in the dataset. Compare arms within
+complete blocks and report coverage for every metric.
 
 ## Benchmark
 
