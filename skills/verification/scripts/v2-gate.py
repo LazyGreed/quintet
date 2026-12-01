@@ -2,7 +2,7 @@
 """Consolidated v2 gate and auto-harvesting helper (Python >= 3.8 stdlib).
 
 Subcommands:
-  preflight       Verify clean isolated worktrees + disjoint write globs; optionally emit a plan file.
+  preflight       Check clean isolated worktrees and screen for write overlap. Optionally emit a plan.
   verify-stream   Run check-ownership.sh (and optional check-readonly.sh / check-graph.sh invalidate)
                   and harvest REF, worktree, BASE, and pre-filled Vera input bindings.
   record-verdict  Parse Vera's bound verdict line and atomically update a v2 evidence file.
@@ -500,7 +500,12 @@ def build_parser():
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     sub = p.add_subparsers(dest="command", required=True)
 
-    pf = sub.add_parser("preflight", help="verify clean isolated worktrees and disjoint write globs")
+    pf = sub.add_parser(
+        "preflight",
+        help="check clean isolated worktrees and screen for write overlap",
+        description="For independent streams, emit the plan with --plan and require a whole-plan "
+                    "check-graph.sh ready pass before dispatch.",
+    )
     pf.add_argument("--base", help="target base ref or SHA")
     pf.add_argument("--stream", action="append", help="ID:WORKTREE:WRITE1,WRITE2 or JSON object")
     pf.add_argument("--brief", action="append", help="worker brief file containing STREAM/CHECKOUT/WRITE OWNERSHIP")

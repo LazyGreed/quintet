@@ -91,10 +91,11 @@ A single isolated writer uses the **single-stream fast path** (no `plan`,
 `check-graph.sh`, integration branch, or recovery DB init, while keeping clean
 worktrees, `REF=branch@sha`, `BASE`, `check-ownership.sh`, and Vera review). Two
 or more disjoint independent streams use `skills/verification/scripts/v2-gate.py`
-(`preflight`, `verify-stream`, `record-verdict`). Run one whole-plan
-`check-graph.sh invalidate` before landing. Run combined checks and
-`check-graph.sh join` after assembly on the integration branch. Skip
-per-stream DAG gates and combined trials.
+(`preflight`, `verify-stream`, `record-verdict`). Run `preflight` once with
+`--plan`, then require a whole-plan `check-graph.sh ready` pass with empty
+evidence before dispatch. Run one whole-plan `check-graph.sh invalidate`
+before landing. Run combined checks and `check-graph.sh join` after assembly
+on the integration branch. Skip per-stream DAG gates and combined trials.
 Streams with `depends` or `read_depends` use the full DAG path (`ready`,
 `invalidate`, `join`). Edges point from provider or writer to dependent or
 reader. Give each path one writer per plan. Resolve overlapping writes by

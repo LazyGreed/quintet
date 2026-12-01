@@ -28,10 +28,11 @@ Original Workflow v2 incurred high coordination ceremony and static prompt size:
      `check-graph.sh`, integration branch, and recovery DB creation while keeping
      clean worktrees, `REF=branch@sha`, `BASE`, `check-ownership.sh`, and Vera review.
    - *Independent parallel path (`>=2` disjoint streams with no dependency edges):*
-     uses `v2-gate.py` (`preflight`, `verify-stream`, `record-verdict`). Run one
-     whole-plan `check-graph.sh invalidate` before landing, then combined checks
-     and `check-graph.sh join` on the integration branch. Skip per-stream DAG
-     gates and combined trials.
+     uses `v2-gate.py` (`preflight`, `verify-stream`, `record-verdict`). Run
+     `preflight` once and require a whole-plan `check-graph.sh ready` pass before
+     dispatch. Run one whole-plan `check-graph.sh invalidate` before landing,
+     then combined checks and `check-graph.sh join` on the integration branch.
+     Skip per-stream DAG gates and combined trials.
    - *Promoted DAG path:* uses the full `plan` and `check-graph.sh` (`ready`,
      `invalidate`, `join`) when `depends` or `read_depends` edges exist.
      `invalidate` preserves speculative reader `PASS` verdicts when `check_read_diff`
@@ -40,8 +41,10 @@ Original Workflow v2 incurred high coordination ceremony and static prompt size:
    Each plan assigns each path to one writer. Resolve overlapping writes by
    reassigning shared paths to one stream or serializing the work across plans.
 3. **Consolidated gate helper (`skills/verification/scripts/v2-gate.py`).** Combines
-   clean-worktree/disjoint-write preflight, stream ownership/readonly verification,
-   and atomic `evidence` updates. `record-verdict` takes observed `ref` from
+   worktree preflight, stream ownership/readonly verification, and atomic
+   `evidence` updates. Preflight accepts SHA-only bases and screens for write
+   overlap. `ready` applies the graph checker's ownership rules and checks the
+   pinned target branch. `record-verdict` takes observed `ref` from
    `--ref` or the existing stream record and parses verdict fields from Vera's
    bound verdict text.
 4. **Lazy recovery ledger (`check-recovery.py`).** SQLite creation is deferred until

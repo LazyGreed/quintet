@@ -588,12 +588,18 @@ run_check 1 'is not clean' "$v2_gate" preflight --base "$gate_base" \
   --stream "a:$gate_wt_a:a.txt" --stream "b:$gate_wt_b:b.txt"
 rm -- "$gate_wt_a/untracked.tmp"
 
-# Clean disjoint preflight emits a valid plan.
+# The whole-plan dispatch gate catches a spanning glob overlap that preflight misses.
 : > "$gate_ev"
-"$v2_gate" preflight --base "$gate_base" --plan "$gate_plan" \
-  --stream "a:$gate_wt_a:a.txt" --stream "b:$gate_wt_b:b.txt" > "$tmp/gate-pf.json"
-grep -Fq '"ok": true' "$tmp/gate-pf.json"
-"$checker" ready --plan "$gate_plan" --base-ref "main@$gate_base" --repo "$gate_repo" "$gate_ev" > /dev/null
+run_check 0 '"ok": true' "$v2_gate" preflight --base "$gate_base" --plan "$gate_plan" \
+  --stream "a:$gate_wt_a:src/**.py" --stream "b:$gate_wt_b:src/sub/file.py"
+run_check 1 'write/write overlap: a and b (src/**.py vs src/sub/file.py)' "$checker" ready \
+  --plan "$gate_plan" --base-ref "main@$gate_base" --repo "$gate_repo" "$gate_ev"
+
+# A clean, disjoint plan passes both checks before dispatch.
+run_check 0 '"ok": true' "$v2_gate" preflight --base "$gate_base" --plan "$gate_plan" \
+  --stream "a:$gate_wt_a:a.txt" --stream "b:$gate_wt_b:b.txt"
+run_check 0 'GRAPH READY PASS' "$checker" ready \
+  --plan "$gate_plan" --base-ref "main@$gate_base" --repo "$gate_repo" "$gate_ev"
 
 # Felix commits on wt/ga and wt/gb; verify-stream harvests bindings + checks ownership + readonly snapshot.
 printf 'a1\n' > "$gate_wt_a/a.txt"
