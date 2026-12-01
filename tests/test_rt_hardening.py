@@ -262,5 +262,54 @@ class WorktreeLeaseCrossStateDirTests(core.Base):
             self.assertEqual(self.rt("wait", data3["session"], "--timeout", 30)[0], 0)
 
 
+class DoctorStrictAndDispatchReadinessTests(core.Base):
+    """Fix 6: doctor --strict exits 3 when dispatch_ready is false while default doctor stays unchanged;
+    dispatch exits 3 (Blocked) when an adapter executable is missing."""
+
+    @core.needs_bwrap
+    def test_doctor_strict_exits_3_when_not_dispatch_ready_and_default_keeps_0(self):
+        self.default_config()
+        from quintet_rt import adapters
+        broken = {"binary": "/x/pi", "version": "1", "auth": "missing", "usable": False, "class": "auth",
+                  "reason": "not logged in"}
+        with mock.patch.object(adapters.fake.Adapter, "probe", return_value=broken):
+            self.assertEqual(self.rt("doctor")[0], 0)
+            self.assertEqual(self.rt("doctor", "--json")[0], 0)
+            code, data = self.rt("doctor", "--strict", "--json")
+            self.assertEqual(code, 3, data)
+            self.assertFalse(data["dispatch_ready"])
+            self.assertEqual(self.rt("doctor", "--strict")[0], 3)
+
+        # Config error also sets dispatch_ready=False: default exits 0 when sandbox works, --strict exits 3.
+        with open(os.path.join(self.project, ".quintet", "runtime.json"), "w") as f:
+            f.write('{"version": 1, "main": {"harness": "bogus"}}')
+        self.assertEqual(self.rt("doctor")[0], 0)
+        self.assertEqual(self.rt("doctor", "--strict")[0], 3)
+
+        # When dispatch_ready is True, --strict exits 0.
+        self.default_config()
+        usable = {"binary": "/x/pi", "version": "1", "auth": "ok", "usable": True}
+        with mock.patch.object(adapters.fake.Adapter, "probe", return_value=usable):
+            code, data = self.rt("doctor", "--strict", "--json")
+            self.assertEqual((code, data["dispatch_ready"]), (0, True))
+
+    @core.needs_bwrap
+    def test_dispatch_fails_fast_with_blocked_when_adapter_executable_missing(self):
+        os.environ.pop("QUINTET_RT_FAKE_ADAPTER")
+        bwrap_only = os.path.join(self.tmp, "bwrap-only")
+        os.makedirs(bwrap_only)
+        os.symlink(policy.find_bwrap(), os.path.join(bwrap_only, "bwrap"))
+        cwd = self.cwd()
+        with mock.patch.dict(os.environ, {"PATH": bwrap_only}):
+            for harness in ("claude", "pi", "codex", "agy"):
+                main_h = "pi" if harness != "pi" else "claude"
+                self.write_config(main_h, {"vera": {"harness": harness}})
+                code, data = self.rt("dispatch", "vera", "--cwd", cwd, "--brief", self.brief("hello"))
+                self.assertEqual(code, 3, (harness, data))
+                self.assertEqual(data["status"], "blocked", (harness, data))
+                self.assertIn("not found", data["reason"], (harness, data))
+        self.assertEqual(self.rt("status")[1]["sessions"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

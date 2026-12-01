@@ -1,7 +1,7 @@
 """quintet-rt command line. JSON on stdout (doctor: text unless --json).
 
 Exit codes: 0 ok, 1 session failed, 2 usage/config error, 3 BLOCKED (policy/capability; doctor: sandbox
-unavailable), 124 timeout.
+unavailable, or not dispatch_ready with --strict), 124 timeout.
 """
 import argparse
 import json
@@ -25,7 +25,7 @@ def _parser():
     p.add_argument("--project", help="project dir (default: current dir)")
     p.add_argument("--quintet-root", help="dir holding agents/<role>.md (default: parent of the runtime dir)")
     sub = p.add_subparsers(dest="cmd", required=True)
-    d = sub.add_parser("doctor"); d.add_argument("--json", action="store_true")
+    d = sub.add_parser("doctor"); d.add_argument("--json", action="store_true"); d.add_argument("--strict", action="store_true")
     pl = sub.add_parser("plan"); pl.add_argument("role", choices=config.ROLES)
     pl.add_argument("--cwd"); pl.add_argument("--json", action="store_true")
     for name in ("dispatch", "resume"):
@@ -211,7 +211,8 @@ def run(a, out):
         except config.ConfigError as e:
             cfg, srcs, err = None, [], str(e)
         r = _doctor(project, cfg, srcs, err)
-        return (r if a.json else _doctor_text(r)), 0 if r["sandbox"]["ok"] else 3  # 3 = BLOCKED, like dispatch
+        ok = r["dispatch_ready"] if a.strict else r["sandbox"]["ok"]
+        return (r if a.json else _doctor_text(r)), 0 if ok else 3  # 3 = BLOCKED, like dispatch
     cfg, _ = config.load(project)
     if a.cmd == "plan":
         return _plan(cfg, a.role, _cwd(a.cwd or os.getcwd()), state.state_dir(project)), 0

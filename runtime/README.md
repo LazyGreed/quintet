@@ -117,7 +117,7 @@ directory holding `agents/<role>.md`).
 
 | Command | What it does |
 | --- | --- |
-| `doctor [--json]` | Checks the sandbox (write-denial probe plus positive control), loads the config, probes each adapter (runs the harness binary with its own `--version`, checks for credentials), and prints the per-role matrix and `dispatch_ready`. No model call. |
+| `doctor [--json] [--strict]` | Checks the sandbox (write-denial probe plus positive control), loads the config, probes each adapter (runs the harness binary with its own `--version`, checks for credentials), and prints the per-role matrix and `dispatch_ready`. `--strict` exits 3 whenever `dispatch_ready` is false. No model call. |
 | `plan ROLE [--cwd DIR] [--json]` | Prints route, access, harness argv, env variable names and the `bwrap` argv for a role, without starting anything. A native role prints a note. |
 | `dispatch ROLE --cwd DIR --brief FILE [--stream ID] [--owned PATH ...] [--timeout SEC]` | Starts a session and returns at once with its id. `--brief -` reads stdin. `--owned` may repeat and takes path patterns. Felix needs at least one non-empty pattern (`**` claims the whole worktree). The paths go into the prompt and into an ownership claim that blocks an overlapping dispatch (see below). `--timeout` defaults to 3600 and must be positive and finite. |
 | `wait ID... [--any \| --all] [--timeout SEC]` | Blocks on local state until the sessions finish. The default is all. |
@@ -144,7 +144,7 @@ and `events` prints one JSON object per line. Errors are
 | 0 | Success. For `dispatch` this means the session started, not that it passed. |
 | 1 | `wait` saw a finished session that is not `completed`, or `result` was called on one. |
 | 2 | Usage or config error: a bad flag, an invalid or missing config, a native role, an unfinished session for `result`, an unreadable brief, or a `--timeout` that is not positive and finite. |
-| 3 | `BLOCKED`, a policy or capability refusal. Causes: no sandbox, the recursion guard (`dispatch`, `resume`, `cancel`, `reconcile`), a duplicate lease, an overlapping `--owned` claim, an empty `--owned` for a write role, an unsupported effort, an adapter error, or no resume support. `doctor` returns 3 only when the sandbox is unavailable. Other problems set `dispatch_ready` to false and still exit 0. There is no override. |
+| 3 | `BLOCKED`, a policy or capability refusal. Causes: no sandbox, the recursion guard (`dispatch`, `resume`, `cancel`, `reconcile`), a duplicate lease, an overlapping `--owned` claim, an empty `--owned` for a write role, an unsupported effort, an adapter error, a missing adapter executable, or no resume support. `doctor` returns 3 only when the sandbox is unavailable; `doctor --strict` returns 3 whenever `dispatch_ready` is false. Default `doctor` leaves other problems as `dispatch_ready: false` with exit 0 (`install.sh` expects this). There is no override. |
 | 124 | `wait` timed out with sessions still running. |
 
 ### Typical flow

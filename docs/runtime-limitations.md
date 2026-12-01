@@ -77,7 +77,10 @@ Priority is a judgment about operator impact, not a measurement.
    - `dispatch` with an absent binary is refused with `Blocked` (exit 3).
      `validate_spec` (`supervisor.py`) builds the adapter argv and refuses an
      executable that is not found, and the `codex` and `agy` `argv_env` raise
-     `Blocked` when the binary is not on `PATH`. This part was not run.
+     `Blocked` when the binary is not on `PATH` (verified offline in
+     `test_rt_hardening.py`).
+   - `doctor --strict` exits 3 whenever `dispatch_ready` is false (default
+     `doctor` keeps exit 0 when the sandbox works so `install.sh` is unaffected).
 
    `doctor` still reports `dispatch_ready` true for `claude`, `pi`, `codex` and
    `agy`. (`code-read`)
