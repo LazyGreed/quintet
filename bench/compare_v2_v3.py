@@ -208,20 +208,34 @@ def _probe_live(repo, head, scenario):
                 sandbox += ["--ro-bind", path, path]
         sandbox += ["--ro-bind", str(fixture), "/fixture", "--tmpfs", "/tmp", "--remount-ro", "/",
                     "--chdir", "/fixture", str(python), "-I", "-S", "-B", "-c"]
-        settings = {"cwd": tmp, "env": {}, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
-                    "stderr": subprocess.DEVNULL, "timeout": 10}
-        try:
-            if subprocess.run(sandbox + ["pass"], **settings).returncode:
+        # The private, per-run signals verify execution of benchmark fixtures.
+        # Deliberate tampering inside the probe interpreter is outside that trust model.
+        started, completed = os.urandom(16), os.urandom(16)
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb", buffering=0) as signals, os.fdopen(write_fd, "wb", buffering=0):
+            os.set_blocking(read_fd, False)
+            probe = (
+                "import os, sys\n"
+                f"os.set_inheritable({write_fd}, False)\n"
+                "signal = os.write\n"
+                f"signal({write_fd}, {started!r})\n"
+                "sys.path.insert(0, '/fixture')\n"
+                f"exec({HIDDEN_PROBES[scenario]!r}, {{}})\n"
+                f"signal({write_fd}, {completed!r})\n"
+            )
+            try:
+                result = subprocess.run(sandbox + [probe], cwd=tmp, env={}, pass_fds=(write_fd,),
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, timeout=10)
+                exited_cleanly = result.returncode == 0
+            except OSError:
                 return "NOT RUN"
-        except (OSError, subprocess.TimeoutExpired):
+            except subprocess.TimeoutExpired:
+                exited_cleanly = False
+            observed = signals.read(len(started) + len(completed) + 1) or b""
+        if not observed.startswith(started):
             return "NOT RUN"
-        try:
-            probe = "import sys; sys.path.insert(0, '/fixture'); " + HIDDEN_PROBES[scenario]
-            return subprocess.run(sandbox + [probe], **settings).returncode == 0
-        except OSError:
-            return "NOT RUN"
-        except subprocess.TimeoutExpired:
-            return False
+        return exited_cleanly and observed == started + completed
 
 
 class ReplayAccounting:

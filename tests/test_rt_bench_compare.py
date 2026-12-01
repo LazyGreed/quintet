@@ -200,6 +200,64 @@ def value(n):
                 self.skipTest("isolated judge requires working bwrap and system Python")
             self.assertIs(result, True)
 
+    def test_live_probe_requires_completed_assertions_in_one_launch(self):
+        compare = _load_compare()
+        real_run = subprocess.run
+        launches = []
+
+        def run(argv, **kwargs):
+            if argv[0] == "/usr/bin/bwrap":
+                launches.append(argv)
+                if exercise_timeout:
+                    kwargs["timeout"] = 1
+            return real_run(argv, **kwargs)
+
+        cases = (
+            ("valid", compare.ADD_ONE, True),
+            ("early exit", "import os\nos.write(1, b'PASS\\n')\nos._exit(0)\n", False),
+            ("failed assertion", "def value(n):\n    return n - 2\n", False),
+            ("hang after startup", "import time\ntime.sleep(30)\n", False),
+        )
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(subprocess, "run", side_effect=run):
+            repo = Path(tmp) / "repo"
+            compare.setup_scenario_repo(repo, "S1")
+            for description, fixture, expected in cases:
+                with self.subTest(description=description):
+                    exercise_timeout = description == "hang after startup"
+                    compare._put(repo, "a.py", fixture)
+                    head = compare._commit(repo, description)
+                    launches.clear()
+                    result = compare._probe_live(repo, head, "S1")
+                    if description == "valid" and result == "NOT RUN":
+                        self.skipTest("live probe requires working bwrap and system Python")
+                    self.assertEqual(len(launches), 1)
+                    self.assertIs(result, expected)
+
+    def test_live_probe_reports_not_run_when_python_does_not_start(self):
+        compare = _load_compare()
+        real_run = subprocess.run
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            compare.setup_scenario_repo(repo, "S1")
+            compare._put(repo, "a.py", compare.ADD_ONE)
+            head = compare._commit(repo, "valid fixture")
+            for failure in (1, 0, OSError("bwrap unavailable"), subprocess.TimeoutExpired("bwrap", 10)):
+                with self.subTest(failure=failure):
+                    sandbox = mock.Mock()
+                    if isinstance(failure, Exception):
+                        sandbox.side_effect = failure
+                    else:
+                        sandbox.return_value = subprocess.CompletedProcess([], failure)
+
+                    def run(argv, **kwargs):
+                        if argv[0] == "/usr/bin/bwrap":
+                            return sandbox(argv, **kwargs)
+                        return real_run(argv, **kwargs)
+
+                    with mock.patch.object(Path, "is_file", return_value=True), mock.patch.object(subprocess, "run", side_effect=run):
+                        self.assertEqual(compare._probe_live(repo, head, "S1"), "NOT RUN")
+                    sandbox.assert_called_once()
+
     def test_s4_counts_coordinator_reset_in_v2_and_v3(self):
         compare = _load_compare()
         with tempfile.TemporaryDirectory() as tmp:
