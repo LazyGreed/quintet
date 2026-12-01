@@ -311,5 +311,123 @@ class DoctorStrictAndDispatchReadinessTests(core.Base):
         self.assertEqual(self.rt("status")[1]["sessions"], [])
 
 
+class AccountIsolationTests(core.Base):
+    """Fix 4: project configs may only pick accounts registered globally, and sandbox_argv masks all account dirs."""
+
+    def _write_raw(self, path, doc):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(doc, f)
+
+    def _tmpfs_targets(self, argv):
+        return [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--tmpfs"]
+
+    def test_project_unlisted_account_and_project_allowlist_rejected_with_config_error(self):
+        from quintet_rt import config
+        acct_ok = os.path.join(self.tmp, "acct-ok")
+        acct_bad = os.path.join(self.tmp, "acct-bad")
+        os.makedirs(acct_ok)
+        os.makedirs(acct_bad)
+        gpath, ppath = config.config_paths(self.project)
+
+        # No global config: project account is rejected.
+        self._write_raw(ppath, {"version": 1, "main": {"harness": "claude"},
+                                "agents": {"vera": {"harness": "pi", "account": acct_bad}}})
+        with self.assertRaises(config.ConfigError):
+            config.load(self.project)
+        self.assertEqual(self.rt("dispatch", "vera", "--cwd", self.cwd(), "--brief", self.brief("x"))[0], 2)
+
+        # Global config lists acct_ok in bindings: project referencing acct_bad is still rejected, acct_ok passes.
+        self._write_raw(gpath, {"version": 1, "main": {"harness": "claude"},
+                                "agents": {"iris": {"harness": "codex", "account": acct_ok}}})
+        with self.assertRaises(config.ConfigError):
+            config.load(self.project)
+        self._write_raw(ppath, {"version": 1, "agents": {"vera": {"harness": "pi", "account": acct_ok}}})
+        cfg, _ = config.load(self.project)
+        self.assertEqual(cfg["agents"]["vera"]["account"], acct_ok)
+
+        # Global config uses `accounts` allow-list (keeping existing v1 globals valid too).
+        self._write_raw(gpath, {"version": 1, "accounts": [acct_ok]})
+        self._write_raw(ppath, {"version": 1, "main": {"harness": "claude"},
+                                "agents": {"vera": {"harness": "pi", "account": acct_ok}}})
+        cfg, _ = config.load(self.project)
+        self.assertEqual(cfg["agents"]["vera"]["account"], acct_ok)
+        self.assertEqual(cfg["accounts"], [acct_ok])
+
+        # Project config cannot declare its own `accounts` allow-list.
+        self._write_raw(ppath, {"version": 1, "main": {"harness": "claude"}, "accounts": [acct_bad],
+                                "agents": {"vera": {"harness": "pi", "account": acct_bad}}})
+        with self.assertRaises(config.ConfigError):
+            config.load(self.project)
+
+        # Existing global config without `accounts` validates identically to v1.
+        v1 = {"version": 1, "main": {"harness": "claude"}, "agents": {"vera": {"harness": "pi", "account": acct_ok}}}
+        self.assertEqual(config.validate(v1)["agents"]["vera"]["account"], acct_ok)
+
+        # Control characters in account path are rejected.
+        with self.assertRaises(config.ConfigError):
+            config.validate({"version": 1, "main": {"harness": "claude"},
+                             "agents": {"vera": {"harness": "pi", "account": "/tmp/a\nb"}}})
+
+    def test_sandbox_argv_masks_own_and_other_role_account_dirs_outside_home(self):
+        from quintet_rt import config
+        own = os.path.join(self.tmp, "acct-own")
+        other = os.path.join(self.tmp, "acct-other")
+        extra = os.path.join(self.tmp, "acct-extra")
+        inside_home = os.path.join(self.home, ".codex-alt")
+        for d in (own, other, extra, inside_home):
+            os.makedirs(d)
+        with open(os.path.join(own, "auth.json"), "w") as f:
+            f.write('{"own": "SECRET_OWN"}')
+        with open(os.path.join(other, "auth.json"), "w") as f:
+            f.write('{"other": "SECRET_OTHER"}')
+
+        gpath, _ = config.config_paths(self.project)
+        self._write_raw(gpath, {
+            "version": 1, "main": {"harness": "claude"}, "accounts": [extra],
+            "agents": {"vera": {"harness": "pi", "account": own},
+                       "iris": {"harness": "codex", "account": other},
+                       "nora": {"harness": "codex", "account": inside_home}},
+        })
+        code, plan = self.rt("plan", "vera", "--cwd", self.cwd(), "--json")
+        self.assertEqual(code, 0, plan)
+        if plan["sandbox_argv"] is not None:
+            masked = self._tmpfs_targets(plan["sandbox_argv"])
+            self.assertIn(os.path.realpath(own), masked)
+            self.assertIn(os.path.realpath(other), masked)
+            self.assertIn(os.path.realpath(extra), masked)
+            self.assertNotIn(os.path.realpath(inside_home), masked)  # already under masked HOME
+
+        argv = policy.sandbox_argv("read", self.cwd(), "bwrap", home=self.home,
+                                   accounts=[own, other, extra, inside_home])
+        masked = self._tmpfs_targets(argv)
+        for d in (own, other, extra):
+            self.assertIn(os.path.realpath(d), masked)
+        self.assertNotIn(os.path.realpath(inside_home), masked)
+
+    @core.needs_bwrap
+    def test_worker_cannot_read_other_or_own_account_dir_directly_only_scratch_home(self):
+        own = os.path.join(self.tmp, "acct-own")
+        other = os.path.join(self.tmp, "acct-other")
+        os.makedirs(own)
+        os.makedirs(other)
+        with open(os.path.join(own, "auth.json"), "w") as f:
+            f.write('{"own": "TOKEN_OWN"}')
+        with open(os.path.join(own, "extra.txt"), "w") as f:
+            f.write("not-allowlisted")
+        with open(os.path.join(other, "auth.json"), "w") as f:
+            f.write('{"other": "TOKEN_OTHER"}')
+        self.write_config("claude", {
+            "vera": {"harness": "pi", "account": own},
+            "iris": {"harness": "codex", "account": other},
+        }, where="global")
+        sid = self.run_to_end("vera", "@fake ls /tmp/qhome\n@fake ls %s\n@fake ls %s" % (own, other))
+        t = self.texts(sid)
+        self.assertIn("ls auth.json", t)   # seeded into /tmp/qhome
+        self.assertIn("ls ", t)            # both own and other account dirs appear empty (tmpfs-masked)
+        self.assertFalse(any("extra.txt" in x for x in t), t)
+        self.assertEqual(t.count("ls "), 2, t)
+
+
 if __name__ == "__main__":
     unittest.main()

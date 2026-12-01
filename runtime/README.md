@@ -71,10 +71,11 @@ Installer flags and rollback are in
 | `version` | Must be the integer `1`. |
 | `main` | The coordinator's harness binding. Required in the global or project file. |
 | `agents` | Optional bindings for `felix`, `vera`, `iris` and `nora`. Other keys are errors. |
+| `accounts` | Global config only: optional array of absolute directory paths (without `..` or control characters) that project configs are permitted to select via `account`. Rejected in project configs. |
 | `harness` | `pi`, `claude`, `codex` or `agy`. Required in every binding. |
 | `model` | Passed to the harness as its model. A string that does not start with `-` and has no whitespace. `null` or absent keeps the harness default. |
 | `effort` | `low`, `medium`, `high`, `xhigh`, `max` or `null`. A harness that cannot map it is `BLOCKED` at dispatch. |
-| `account` | An absolute directory without `..`. The harness's credential files are copied from here instead of the default directory (`~/.claude`, `~/.pi/agent`, `~/.codex`). It must exist at dispatch. `agy` copies no credential files. |
+| `account` | An absolute directory without `..` or control characters. The harness's credential files are copied from here instead of the default directory (`~/.claude`, `~/.pi/agent`, `~/.codex`). In a project `.quintet/runtime.json`, `account` is accepted only if the identical absolute path appears in the global config's bindings or global `accounts` allow-list. It must exist at dispatch. `agy` copies no credential files. All configured/allowed `account` dirs are masked (`tmpfs`) inside the sandbox so workers see only `/tmp/qhome`. |
 
 Unknown keys anywhere are rejected, and the config is read-only to workers.
 

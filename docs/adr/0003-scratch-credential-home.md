@@ -46,6 +46,12 @@ own-branch write-back or `HEAD` restore (which is reported as class `unknown`).
   destination's current hash against the seeded hash before replacing; a concurrent
   refresh raises a `refresh conflict` (`policy_violation` error event) without
   clobbering the newer destination.
+- **2026-12-01 hardening note (account isolation):** A project `.quintet/runtime.json`
+  may select an `account` path only if the identical absolute path appears in the
+  global config's bindings or global `accounts` allow-list (`accounts` itself is
+  global-only; control characters are rejected). Inside `bwrap`, every configured or
+  allow-listed `account` directory outside `$HOME`—including the session's own—is
+  masked with `tmpfs`, so credentials reach the worker only through `/tmp/qhome`.
 
 ## Alternatives considered
 

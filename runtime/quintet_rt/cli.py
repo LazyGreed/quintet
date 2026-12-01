@@ -120,7 +120,8 @@ def _plan(cfg, role, cwd, root):
             out["sandbox_argv"] = policy.sandbox_argv(
                 access, cwd, bw, root, "<scratch-home>", policy.git_dirs(cwd),
                 policy.exposure(argv, adapter.readonly_paths(), policy.masked_dirs(),
-                                policy.clean_env(cred, aenv).get("PATH")), private=private)
+                                policy.clean_env(cred, aenv).get("PATH")), private=private,
+                accounts=config.account_dirs(cfg))
         except Blocked as e:  # a plan explains the refusal instead of failing
             out["blocked"] = str(e)
     return out
@@ -195,7 +196,8 @@ def _launch(a, store, cfg, role, cwd, prompt, **kw):
     if config.route(cfg, role) == "native":
         raise UsageError("role %s routes native (same harness as main, no overrides); use the host's native subagent" % role)
     config.guard_cwd(os.path.realpath(a.project or os.getcwd()), cwd, config.ACCESS[role])
-    meta = supervisor.start_session(store, role, cfg["agents"][role], cwd, prompt, timeout=_timeout(a), **kw)
+    meta = supervisor.start_session(store, role, cfg["agents"][role], cwd, prompt, timeout=_timeout(a),
+                                    accounts=config.account_dirs(cfg), **kw)
     return {"session": meta["id"], "status": meta["status"], "role": role, "harness": meta["harness"],
             "route": "runtime"}
 

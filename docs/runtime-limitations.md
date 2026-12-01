@@ -116,13 +116,12 @@ Priority is a judgment about operator impact, not a measurement.
 15. **`harness.stderr` and `supervisor.log` are not redacted.** Redaction covers
     `events.jsonl` and `raw.jsonl` only. A harness that prints a token on stderr
     leaves it in the session directory, which the operator can read. (`code-read`)
-16. **`account` from a project config is unrestricted.** Validation accepts any
-    absolute path without `..` or NUL (`config.py`). It does not reject newlines or
-    other control characters. The allowlisted credential files in that directory are
-    copied into the scratch home, so a project that ships `.quintet/runtime.json` can
-    point a role at any readable directory. The installer's own `--account` check
-    rejects control characters, and the core does not. This needs a policy
-    (global-only `account`, or an allowlist). (`code-read`)
+16. **Fixed in hardening round (`code-read`, `observed` offline):** project-config
+    `account` allow-listing and control-character validation — moved to
+    [Status and evidence](status.md#hardening-round-reviewer-findings-fixed).
+    (Follow-up: `install.sh --scope project --account ...` without a global
+    `runtime.json` now triggers `ConfigError` in `doctor`, so `tests/install-e2e.sh`
+    awaits an integration update.)
 17. **Project config cannot serve a write role whose working directory contains it.**
     `guard_cwd` refuses it, also for the global config path. Use a separate worktree
     outside the project or a global install. This is intended. It is listed because

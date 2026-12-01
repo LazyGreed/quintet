@@ -60,6 +60,7 @@ instructions in the prompt. The sources are `policy.py`, `supervisor.py`,
 | Ownership | A write role needs a non-empty `--owned`. Overlap with another active write session on the same repository is `BLOCKED`. Claims live in `<git common dir>/quintet-rt/`, read-only in the sandbox. | `supervisor.start_session`, `_owned_conflict` |
 | Environment | Only `PATH`, `LANG`, `LC_ALL`, `TERM`, proxy variables (upper and lower case) and the adapter's API-key variables pass through. `HOME` and the harness config-dir variable point at the scratch home. | `policy.clean_env`, `ENV_ALLOW` |
 | Credentials in | A fresh `0700` scratch home per session, seeded only with the harness's allowlisted files (next section). | `seed_scratch` |
+| Account isolation | Project `.quintet/runtime.json` may only use an `account` path identical to one in the global config's bindings or global `accounts` allow-list (otherwise `ConfigError`). Inside the sandbox, every configured/allowed `account` directory outside the masked home (including the session's own) is hidden behind a `tmpfs`; credentials reach the worker only via `/tmp/qhome`. | `config.load`, `sandbox_argv` |
 | Credentials out | Change-only write-back with guards (next section). | `writeback` |
 | Working directory containing credentials | Refused with `BLOCKED` if the working directory is, or contains, `$HOME`, `/root` or `/run/user/*`. | `check_cwd` |
 | Config tampering | A write role's working directory must not contain a config path (global or project `runtime.json`), existing or not. | `config.guard_cwd` |
@@ -140,12 +141,12 @@ For `codex`, `network: false` is the harness's own policy inside a sandbox where
    is refused (`guard_cwd`), so Felix in the project root cannot be steered by a
    config it can edit. Read roles may run in that directory because it is mounted
    read-only.
-6. **`account` is an unrestricted directory.** The validator accepts any absolute
-   path without `..`. A project config can therefore point a role at any directory
-   the operator can read, and its allowlisted credential file is copied into the
-   scratch home. The project file is operator-owned, but a cloned repository that
-   ships `.quintet/runtime.json` would be trusted as such. Review it before you run
-   `dispatch` in an untrusted clone.
+6. **Project config `account` is allow-listed globally.** A project
+   `.quintet/runtime.json` can select an `account` directory only if the identical
+   absolute path appears in the global config's bindings or global `accounts`
+   allow-list (and control characters are rejected). An untrusted clone that ships
+   `.quintet/runtime.json` still selects harness, model, and effort for read-only
+   roles, so review it before running `dispatch`.
 7. **`agy` tool restriction is advisory.** Under the sandbox `agy` can use only
    `GEMINI_API_KEY`. The keyring login is deliberately unreachable
    ([ADR 0005](adr/0005-agy-api-key-only.md)).

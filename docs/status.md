@@ -10,9 +10,10 @@ claim and link here for the detail. Label meanings are in
 
 - No live harness session has run on the final code. Live agy is `BLOCKED`.
   Resume has no live evidence, and no real adapter supports it.
-- Offline checks passed on one Linux host on 2026-11-30: 254
-  runtime unit tests and the fake-mode runs of the live scripts. A fake pass is not
-  live evidence.
+- Offline checks passed on one Linux host on 2026-11-30 / 2026-12-01: 271
+  runtime unit tests (`dev/rt-hardening`) and the fake-mode runs of `live-rt-*`,
+  `tui-e2e.py`, and `graph-e2e.sh`. A fake pass is not live evidence. `install-e2e.sh`
+  exits 1 at the pre-existing `--scope project --account` case awaiting integration update.
 - The network is not enforced by the sandbox.
 
 ## Host and revisions
@@ -59,14 +60,24 @@ five streams still pass after landing is for the integration check.
 
 Six reviewer findings were fixed on branch `dev/rt-hardening` and confirmed by code
 read. Each has a regression test in `tests/test_rt_hardening.py` that fails on the
-previous code and passes on the new one (`observed`, offline: fake adapters and stub
-executables, no real harness, no network, 2026-11-30). None of this is live evidence;
-no live session ran on the fixed code.
+previous code (`a3314cb`) and passes on `dev/rt-hardening` (`observed`, offline: fake
+adapters and stub executables, no real harness, no network, 2026-12-01). None of this
+is live evidence; no live session ran on the fixed code.
 
 | Finding | Fix | Offline test |
 | --- | --- | --- |
 | Terminal-state precedence | `_finish` applies policy violation (`failed`) > `timeout` > `cancelled` > adapter verdict (`failed`, `completed`) > `crashed`, so a late `completed` no longer wins over a recorded timeout or cancel. | `TerminalPrecedenceTests`, `TerminalRaceTests` |
 | Cancel could wedge the supervisor | The in-band adapter cancel runs on a daemon thread that is never waited for, and the escalation clock starts at the request. SIGTERM and SIGKILL no longer depend on a write to a harness that stopped reading stdin. | `CancelNeverDependsOnProtocolIoTests` (real `claude` and `pi` adapters, stub executable that never reads stdin, prompt larger than the pipe buffer) |
+| Credential write-back lost update | `seed_scratch` and `writeback` serialize per account directory under an `flock` outside the account dir; `writeback` compare-and-swaps against the current destination hash and refuses concurrent updates as `refresh conflict` (`policy_violation` error event) without clobbering the newer file. | `WritebackCompareAndSwapTests` |
+| Worktree lease scoped to state dir | Added a repository-wide worktree `flock` under `<git common dir>/quintet-rt/leases/`, keyed by canonical git common dir plus worktree realpath, independent of `QUINTET_STATE_DIR` (keeping existing per-state-dir leases). | `WorktreeLeaseCrossStateDirTests` |
+| Account isolation | Project `.quintet/runtime.json` may only select an `account` path identical to one in the global config's bindings or global `accounts` allow-list (`accounts` is rejected in project config; control characters rejected). `sandbox_argv` masks every configured/allowed `account` directory outside `$HOME` (including the session's own) with `tmpfs`. | `AccountIsolationTests` |
+| Readiness reporting | Added opt-in `doctor --strict` (exits 3 when `dispatch_ready` is false) while keeping default `doctor` exit codes unchanged for `install.sh`; verified `dispatch` exits 3 (`Blocked`) when a harness executable is missing from `PATH`. | `DoctorStrictAndDispatchReadinessTests` |
+
+Offline hardening checks observed on `dev/rt-hardening`:
+
+- `python3 -B -m unittest discover -s tests -p 'test_rt_*.py'`: 271 tests, OK.
+- `python3 -B tests/live-rt-selftest.py`, `python3 -B tests/live-rt-smoke.py --fake`, `python3 -B tests/live-rt-cross.py --fake`, `python3 -B tests/tui-e2e.py`, `bash tests/graph-e2e.sh`: all exit 0.
+- `bash tests/install-e2e.sh`: exited 1 on the pre-existing `--scope project --account` case (`install.sh` writes project `account` without global allow-listing, triggering the new `ConfigError` in `doctor`; awaiting integration update to `install.sh` / `tests/install-e2e.sh`).
 
 ### Harness versions seen on the host
 

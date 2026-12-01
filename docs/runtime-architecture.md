@@ -42,6 +42,9 @@ Later commands only read files.
 
 - The project file (`<project>/.quintet/runtime.json`) overrides the global file
   (`$XDG_CONFIG_HOME/quintet/runtime.json`) per role, replacing a binding whole.
+  A project config cannot declare `accounts`, and may select an `account` path
+  only when the identical path appears in the global config's bindings or global
+  `accounts` allow-list.
 - Roles that no file lists default to `main`'s harness with null overrides.
 - A role routes through the runtime unless its harness equals `main`'s and its model,
   effort and account are all null ([ADR 0006](adr/0006-routing-rule-and-compatibility.md)).
@@ -52,7 +55,9 @@ Later commands only read files.
 Every worker runs under `bwrap --unshare-all --share-net`.
 
 - The root, `/dev` and `/proc` are read-only. `/tmp`, `/run`, `$HOME`, the passwd
-  home, `/root`, `/run/user/*` and the state directory are tmpfs.
+  home, `/root`, `/run/user/*`, the state directory, and any configured or
+  allow-listed `account` directories outside the masked home (including the
+  session's own) are tmpfs.
 - The working directory is re-bound (read-write for Felix only). The scratch home
   appears at `/tmp/qhome`. The harness's install tree is re-exposed read-only.
 - Git metadata gets role-specific binds. All roles get the common git directory

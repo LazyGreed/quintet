@@ -164,7 +164,7 @@ def _owned_conflict(store, sid, owned, common):
 
 
 def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, owned=(),
-                  resume_of=None, resume_id=None):
+                  resume_of=None, resume_id=None, accounts=()):
     """Gate (fail closed), take leases, record the session and spawn its detached supervisor."""
     access = config.ACCESS[role]
     owned = list(owned or ())
@@ -182,7 +182,10 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
     acct = binding["account"]
     if acct and not os.path.isdir(acct):
         raise config.ConfigError("account dir %s does not exist" % acct)
-    for p in (acct, store.root):
+    acct_list = [a for a in accounts or () if a]
+    if acct and acct not in acct_list:
+        acct_list.append(acct)
+    for p in acct_list + [store.root]:
         if p and policy.inside(p, cwd):
             raise Blocked("operator-owned path %s lies inside the worker cwd" % p)
     if policy.inside(cwd, store.root):
@@ -213,10 +216,11 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
                 claim_owned(git["common"], sid, store.root, owned)
             try:
                 meta = {"id": sid, "role": role, "access": access, "stream": stream, "harness": binding["harness"],
-                        "model": binding["model"], "effort": binding["effort"], "account": acct, "cwd": cwd,
-                        "owned_paths": list(owned), "timeout": timeout, "resume_of": resume_of, "resume_id": resume_id,
-                        "native_session_id": resume_id, "supervisor": None, "child_pid": None, "status": "starting",
-                        "git": git, "created_at": events.now(), "started_at": None, "finished_at": None}
+                        "model": binding["model"], "effort": binding["effort"], "account": acct, "accounts": acct_list,
+                        "cwd": cwd, "owned_paths": list(owned), "timeout": timeout, "resume_of": resume_of,
+                        "resume_id": resume_id, "native_session_id": resume_id, "supervisor": None,
+                        "child_pid": None, "status": "starting", "git": git, "created_at": events.now(),
+                        "started_at": None, "finished_at": None}
                 store.create(sid, meta, prompt)
             except BaseException:
                 if git:
@@ -346,8 +350,12 @@ def run(store, sid):
             gitdir, common, _ = policy.require_linked_worktree(meta["cwd"])
             priv = policy.PrivateGit(common, gitdir, sdir)
         expose = policy.exposure(argv, adapter.readonly_paths(), policy.masked_dirs(), env.get("PATH"))
+        hide_accts = list(meta.get("accounts") or ())
+        for a in (meta.get("account"), src):
+            if a and a not in hide_accts:
+                hide_accts.append(a)
         full = policy.sandbox_argv(meta["access"], meta["cwd"], bw, store.root, home, git, expose,
-                                   private=priv.binds if priv else None) + list(argv)
+                                   private=priv.binds if priv else None, accounts=hide_accts) + list(argv)
         errlog = open(store.path(sid, "harness.stderr"), "ab")
         try:
             proc = subprocess.Popen(full, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errlog,

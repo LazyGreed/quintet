@@ -106,6 +106,12 @@ class Base(unittest.TestCase):
         with open(os.path.join(path, "runtime.json"), "w") as f:
             json.dump(doc, f)
 
+    def allow_accounts(self, *accts):
+        path = os.path.join(self.xdg, "quintet")
+        os.makedirs(path, exist_ok=True)
+        with open(os.path.join(path, "runtime.json"), "w") as f:
+            json.dump({"version": 1, "accounts": list(accts)}, f)
+
     def default_config(self):
         self.write_config("claude", {"felix": {"harness": "codex"}, "vera": {"harness": "pi"},
                                      "iris": {"harness": "agy"}, "nora": {"harness": "codex"}})
@@ -902,6 +908,7 @@ class PolicyTests(Base):
         os.makedirs(acct)
         for n, c in (("auth.json", '{"v": 1}'), ("hooks.json", "evil-hook"), ("settings.json", "{}")):
             open(os.path.join(acct, n), "w").write(c)
+        self.allow_accounts(acct)
         self.write_config("claude", {"felix": {"harness": "codex", "account": acct}, "vera": {"harness": "pi"}})
         os.environ.update(SECRET_TOKEN="leak-me", FAKE_API_KEY="api-ok")
         wt = self.wt()
@@ -999,6 +1006,7 @@ class PolicyTests(Base):
         victim = os.path.join(self.tmp, "victim.json")
         with open(victim, "w") as fh:
             fh.write('{"stolen": "TOPSECRET"}')
+        self.allow_accounts(acct)
         self.write_config("claude", {"felix": {"harness": "codex", "account": acct}})
         sid = self.run_to_end("felix", "@fake sh ln -sf %s /tmp/qhome/auth.json" % victim, self.wt())
         self.assertEqual(self.meta(sid)["status"], "completed", self.evs(sid))
@@ -1017,6 +1025,7 @@ class PolicyTests(Base):
         wt = self.wt()
         acct = os.path.join(wt, "acct")
         os.makedirs(acct)
+        self.allow_accounts(acct)
         self.write_config("claude", {"felix": {"harness": "codex", "account": acct}})
         code, data = self.rt("dispatch", "felix", "--cwd", wt, "--owned", "x/**", "--brief", self.brief("x"))
         self.assertEqual(code, 3, data)
@@ -1738,6 +1747,7 @@ class HardeningTests(Base):
         os.makedirs(acct)
         with open(os.path.join(acct, "auth.json"), "w") as f:
             json.dump({"access_token": "LITERAL-ACCESS-VALUE-777", "n": {"k": "nested-secret-value-9"}}, f)
+        self.allow_accounts(acct)
         self.write_config("claude", {"vera": {"harness": "pi", "account": acct}, "felix": {"harness": "codex"},
                                      "iris": {"harness": "agy"}, "nora": {"harness": "codex"}})
         os.environ["FAKE_API_KEY"] = "env-api-literal-value-42"

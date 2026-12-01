@@ -427,12 +427,25 @@ def check_cwd(cwd, home=None):
     return masks
 
 
-def sandbox_argv(access, cwd, bwrap, state_root=None, scratch_real=None, git=None, expose=(), home=None, private=None):
+def sandbox_argv(access, cwd, bwrap, state_root=None, scratch_real=None, git=None, expose=(), home=None, private=None,
+                 accounts=()):
     """bwrap prefix. Mount order matters (later wins): ro root, tmpfs over /tmp and /run (host sockets), the
     resolver files, tmpfs over HOME,/root,/run/user/* and the state dir, read-only re-exposure of harness install
-    trees, the cwd (rw only for write access), scratch home, git binds."""
+    trees, tmpfs over configured account dirs outside the masked home, the cwd (rw only for write access), scratch
+    home, git binds."""
     cwd = os.path.realpath(cwd)
     masks = check_cwd(cwd, home)
+    acct_masks = []
+    for acct in accounts or ():
+        if not acct:
+            continue
+        d = os.path.realpath(acct)
+        if d == "/":
+            raise Blocked("refusing to mask '/' as an account directory")
+        if inside(d, cwd):
+            raise Blocked("operator-owned account path %s lies inside the worker cwd %s" % (d, cwd))
+        if not inside(d, RUN) and not any(inside(d, m) for m in masks) and os.path.isdir(d) and d not in acct_masks:
+            acct_masks.append(d)
     a = [bwrap, "--die-with-parent", "--unshare-all", "--share-net", "--ro-bind", "/", "/",
          "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", RUN]
     for p in resolver_paths():
@@ -444,6 +457,8 @@ def sandbox_argv(access, cwd, bwrap, state_root=None, scratch_real=None, git=Non
         a += ["--tmpfs", os.path.realpath(state_root)]  # hide other sessions' journals and credentials
     for d in expose:
         a += ["--ro-bind", d, d]
+    for d in acct_masks:
+        a += ["--tmpfs", d]
     a += ["--bind" if access == "write" else "--ro-bind", cwd, cwd]  # also re-exposes cwd under a tmpfs
     if scratch_real:
         a += ["--bind", scratch_real, SCRATCH]
