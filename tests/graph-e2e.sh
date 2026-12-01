@@ -4,6 +4,7 @@ set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 checker="$root/skills/verification/scripts/check-graph.sh"
 readonly_checker="$root/skills/verification/scripts/check-readonly.sh"
+v2_gate="$root/skills/verification/scripts/v2-gate.py"
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
 
@@ -136,6 +137,8 @@ write_evidence() {
 pass_record up "$up_ref" "$up" > "$evidence"
 run_check 0 'GRAPH READY PASS' check ready --stream reader
 run_check 0 'GRAPH INVALIDATE PASS' check invalidate --stream up
+run_check 0 'GRAPH INVALIDATE PASS' "$v2_gate" verify-stream --stream up --worktree "$up" \
+  --base "$base_ref" --plan "$plan" --evidence "$evidence" --invalidate
 run_check 1 'stream not PASS: reader' check ready --stream leaf
 printf 'id: up\nstatus: PASS\nref: %s\n' "$up_ref" > "$evidence"
 run_check 1 'worktree unavailable' check ready --stream reader
@@ -562,8 +565,7 @@ run_check 0 'GRAPH READY PASS' check ready --stream reader
 printf 'populated without an initialized worktree\n' > "$sub_parent/dependency/data"
 run_check 1 'populated or unreadable submodule path is unsupported: dependency' check ready --stream reader
 
-# Consolidated v2-gate.py helper: preflight, verify-stream (with readonly verify), and record-verdict -> check-graph join.
-v2_gate="$root/skills/verification/scripts/v2-gate.py"
+# Independent streams use the v2-gate.py helpers and whole-plan landing gates.
 gate_repo="$tmp/gate-repo"
 gate_wt_a="$tmp/gate-wt-a"
 gate_wt_b="$tmp/gate-wt-b"
@@ -612,16 +614,28 @@ assert "status:" not in d["vera_bindings"]
 PY
 "$v2_gate" verify-stream --stream b --worktree "$gate_wt_b" --base "$gate_base" --plan "$gate_plan" > "$tmp/gate-vs-b.json"
 
-# record-verdict rejects missing/malformed verdicts (exit 2) and writes valid evidence on PASS.
+# record-verdict requires a ref observed independently of Vera's verdict.
 run_check 2 'expected exactly one STREAM a verdict line' "$v2_gate" record-verdict \
   --evidence "$gate_ev" --stream a --worktree "$gate_wt_a" --verdict-text "looks good to me"
-"$v2_gate" record-verdict --evidence "$gate_ev" --stream a --worktree "$gate_wt_a" \
-  --verdict-text "PASS: ok
-STREAM a; VERDICT PASS; REF wt/ga@$ga_head; BASE $gate_base; VERIFIED_AGAINST none; ACCEPT ok" > /dev/null
 "$v2_gate" record-verdict --evidence "$gate_ev" --stream b --worktree "$gate_wt_b" \
+  --ref "wt/gb@$gb_head" \
   --verdict-text "STREAM b; VERDICT PASS; REF wt/gb@$gb_head; BASE $gate_base; VERIFIED_AGAINST none" > /dev/null
-"$v2_gate" verify-stream --stream a --worktree "$gate_wt_a" --base "main@$gate_base" --plan "$gate_plan" \
-  --evidence "$gate_ev" --invalidate > /dev/null
+gate_verdict_a="STREAM a; VERDICT PASS; REF wt/ga@$ga_head; BASE $gate_base; VERIFIED_AGAINST none; ACCEPT ok"
+cp -- "$gate_ev" "$tmp/gate-ev-before"
+run_check 2 'stream a has no --ref and no prior ref' "$v2_gate" record-verdict \
+  --evidence "$gate_ev" --stream a --worktree "$gate_wt_a" --verdict-text "$gate_verdict_a"
+cmp -s -- "$gate_ev" "$tmp/gate-ev-before" || fail 'missing observed ref modified evidence'
+"$v2_gate" record-verdict --evidence "$gate_ev" --stream a --worktree "$gate_wt_a" \
+  --ref "wt/ga@$ga_head" --verdict-text "PASS: ok
+$gate_verdict_a" > /dev/null
+
+# Reusing a recorded ref preserves the checkout binding when Vera's ref is stale.
+"$v2_gate" record-verdict --evidence "$gate_ev" --stream a \
+  --verdict-text "STREAM a; VERDICT PASS; REF wt/ga@$gate_base; BASE $gate_base; VERIFIED_AGAINST none" > /dev/null
+run_check 1 'stream a verdict REF mismatch' "$checker" invalidate \
+  --plan "$gate_plan" --base-ref "main@$gate_base" "$gate_ev"
+"$v2_gate" record-verdict --evidence "$gate_ev" --stream a --verdict-text "$gate_verdict_a" > /dev/null
+run_check 0 'GRAPH INVALIDATE PASS' "$checker" invalidate --plan "$gate_plan" --base-ref "main@$gate_base" "$gate_ev"
 
 # Join via check-graph.sh using record-verdict --combined.
 git -C "$gate_repo" worktree add -q -b integration/gate "$gate_int" "$gate_base"

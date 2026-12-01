@@ -91,13 +91,19 @@ A single isolated writer uses the **single-stream fast path** (no `plan`,
 `check-graph.sh`, integration branch, or recovery DB init, while keeping clean
 worktrees, `REF=branch@sha`, `BASE`, `check-ownership.sh`, and Vera review). Two
 or more disjoint independent streams use `skills/verification/scripts/v2-gate.py`
-(`preflight`, `verify-stream`, `record-verdict`) and a single `check-graph.sh join`.
-Streams with `depends`, `read_depends`, or overlapping writes promote to the full
-DAG path (`ready`, `invalidate`, `join`). Edges point from provider or writer to
-dependent or reader. The coordinator records the stream `REF` from the observed
-checkout (or via `v2-gate.py verify-stream`) and keeps the verdict binding
-separate (`record-verdict` parses Vera's output strictly and never guesses from
-`HEAD`). See the [v2 instructions](../workflows/v2.md).
+(`preflight`, `verify-stream`, `record-verdict`). Run one whole-plan
+`check-graph.sh invalidate` before landing. Run combined checks and
+`check-graph.sh join` after assembly on the integration branch. Skip
+per-stream DAG gates and combined trials.
+Streams with `depends` or `read_depends` use the full DAG path (`ready`,
+`invalidate`, `join`). Edges point from provider or writer to dependent or
+reader. Give each path one writer per plan. Resolve overlapping writes by
+reassigning shared paths to one stream or serializing the work across plans.
+
+The coordinator observes the stream `REF` from the checkout, for example
+with `v2-gate.py verify-stream`. Supply it to `record-verdict` via `--ref` or
+reuse the stream's previously recorded `ref`. The helper records Vera's
+`REF` separately as `verdict_ref`. See the [v2 instructions](../workflows/v2.md).
 
 An independent v2 stream needs no dependency or read fields. For example:
 

@@ -27,16 +27,23 @@ Original Workflow v2 incurred high coordination ceremony and static prompt size:
    - *Single-stream fast path:* 1 Felix on an isolated branch/worktree skips `plan`,
      `check-graph.sh`, integration branch, and recovery DB creation while keeping
      clean worktrees, `REF=branch@sha`, `BASE`, `check-ownership.sh`, and Vera review.
-   - *Independent parallel path (`>=2` disjoint streams):* uses `v2-gate.py`
-     (`preflight`, `verify-stream`, `record-verdict`) and a single `check-graph.sh join`.
-   - *Promoted DAG path:* escalates to full `plan` + `check-graph.sh` (`ready`,
-     `invalidate`, `join`) when `depends`, `read_depends`, or write overlap exist;
+   - *Independent parallel path (`>=2` disjoint streams with no dependency edges):*
+     uses `v2-gate.py` (`preflight`, `verify-stream`, `record-verdict`). Run one
+     whole-plan `check-graph.sh invalidate` before landing, then combined checks
+     and `check-graph.sh join` on the integration branch. Skip per-stream DAG
+     gates and combined trials.
+   - *Promoted DAG path:* uses the full `plan` and `check-graph.sh` (`ready`,
+     `invalidate`, `join`) when `depends` or `read_depends` edges exist.
      `invalidate` preserves speculative reader `PASS` verdicts when `check_read_diff`
      shows `READS` is disjoint.
+
+   Each plan assigns each path to one writer. Resolve overlapping writes by
+   reassigning shared paths to one stream or serializing the work across plans.
 3. **Consolidated gate helper (`skills/verification/scripts/v2-gate.py`).** Combines
    clean-worktree/disjoint-write preflight, stream ownership/readonly verification,
-   and atomic `evidence` updates by strictly parsing Vera's bound verdict text (never
-   guessing verdict fields from `HEAD`).
+   and atomic `evidence` updates. `record-verdict` takes observed `ref` from
+   `--ref` or the existing stream record and parses verdict fields from Vera's
+   bound verdict text.
 4. **Lazy recovery ledger (`check-recovery.py`).** SQLite creation is deferred until
    the first `baseline` (atomic `CREATE TABLE` under `BEGIN IMMEDIATE`). `status`
    on an absent ledger returns `initialized: false` without creating a file. `init`
@@ -59,7 +66,8 @@ Original Workflow v2 incurred high coordination ceremony and static prompt size:
 - **Drop `REF`/`BASE` provenance for single-stream v2.** Rejected: `S5` demonstrates
   that unpinned post-review mutations cause stale landings.
 - **Auto-fill Vera verdict bindings from current `HEAD`.** Rejected: self-certifying
-  from `HEAD` hides stale reviews; `v2-gate.py record-verdict` parses Vera's text only.
+  from `HEAD` hides stale reviews. `v2-gate.py record-verdict` takes verdict
+  bindings from Vera's text and keeps the observed `ref` separate.
 
 ## Related
 

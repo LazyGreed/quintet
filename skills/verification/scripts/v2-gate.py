@@ -464,7 +464,9 @@ def cmd_record_verdict(args):
     wt = args.worktree or next((v for k, v in existing if k == "worktree"), None)
     if not wt:
         raise GateError(f"stream {sid} has no --worktree and no prior worktree in {args.evidence}", code=2)
-    ref = args.ref or next((v for k, v in existing if k == "ref"), None) or vref
+    ref = args.ref or next((v for k, v in existing if k == "ref"), None)
+    if not ref:
+        raise GateError(f"stream {sid} has no --ref and no prior ref in {args.evidence}", code=2)
     rec = [
         ("id", sid),
         ("ref", ref),
@@ -524,7 +526,7 @@ def build_parser():
     rv.add_argument("--verdict-file")
     rv.add_argument("--verdict-text")
     rv.add_argument("--worktree")
-    rv.add_argument("--ref")
+    rv.add_argument("--ref", help="observed stream BRANCH@SHA, required unless already recorded in evidence")
     return p
 
 
