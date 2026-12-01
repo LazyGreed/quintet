@@ -1,6 +1,7 @@
 """Unit and E2E tests for V3 DAG/fast-path task orchestration (worktrees, gates, recovery, dag, cli task)."""
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -335,13 +336,28 @@ class OrchestratorE2ETests(core.Base):
             {"id": "a", "write": ["a.txt"], "brief": "Add a.txt"},
             {"id": "b", "write": ["b.txt"], "brief": "Add b.txt"},
         ])
+        tid = task["task_id"]
+        rc, pending = self.rt("task", "handoff", tid, "a", "--stage", "vera")
+        self.assertEqual(rc, 0, pending)
+        self.assertIn("Runtime ownership evidence is unavailable", pending["brief"])
+        self.assertNotIn("OWNERSHIP PASS", pending["brief"])
+
         verified = self._verify_native_task(task)
-        tid = verified["task_id"]
         rc, stream = self.rt("task", "handoff", tid, "a", "--stage", "vera")
         self.assertEqual(rc, 0, stream)
         self.assertIn("WORKFLOW: v2", stream["brief"])
-        self.assertIn("check-ownership.sh", stream["brief"])
+        self.assertIn("OWNERSHIP PASS: 1 path(s) verified", stream["brief"])
         self.assertIn(verified["streams"]["a"]["ref"], stream["brief"])
+
+        tstore = recovery.TaskStore(os.path.join(self.state, "tasks", tid))
+        doc = tstore.load_task(tid)
+        doc["streams"]["a"].pop("ownership_evidence")
+        tstore.save_task(tid, doc)
+        rc, legacy = self.rt("task", "handoff", tid, "a", "--stage", "vera")
+        self.assertEqual(rc, 0, legacy)
+        self.assertIn("Runtime ownership evidence is unavailable", legacy["brief"])
+        self.assertNotIn("check-ownership.sh", legacy["brief"])
+        self.assertNotIn("OWNERSHIP PASS", legacy["brief"])
         rc, prepared = self.rt("task", "land", tid)
         self.assertEqual(rc, 0, prepared)
         rc, combined = self.rt("task", "handoff", tid, "--stage", "combined")
@@ -353,6 +369,58 @@ class OrchestratorE2ETests(core.Base):
         self.assertIn(prepared["integration"]["ref"], brief)
         for sid, ref in prepared["integration"]["input_refs"].items():
             self.assertIn("%s=%s" % (sid, ref), brief)
+
+    @core.needs_bwrap
+    def test_routed_dependent_vera_receives_observed_ownership_without_access_to_source(self):
+        repo, base = self._init_project_repo()
+        consumer = worktrees.create_worktree(repo, self.home, "hidden", "consumer", base)["worktree"]
+        check = ("from pathlib import Path; assert not Path(%r).exists(); "
+                 "assert [Path(p).read_text() for p in ('api.txt', 'b.txt', 'c.txt')] == ['api', 'b', 'c']"
+                 % consumer)
+        task = self._submit_native_task(repo, base, [
+            {"id": "api", "write": ["api.txt"], "brief": "Implement API"},
+            {"id": "consumer", "depends": ["api"], "write": ["b.txt", "c.txt"], "worktree": consumer,
+             "route_vera": "runtime", "vera_brief": "@fake sh " + shlex.join([sys.executable, "-B", "-c", check])},
+        ])
+        self.write_config("claude", {"vera": {"harness": "pi"}})
+        tid = task["task_id"]
+        rc, step = self.rt("task", "step", tid)
+        self.assertEqual(rc, 0, step)
+        _commit(step["streams"]["api"]["worktree"], "api.txt", "api", "implement API")
+        rc, attached = self.rt("task", "attach", tid, "api")
+        self.assertEqual(rc, 0, attached)
+        rc, step = self.rt("task", "step", tid)
+        self.assertEqual(rc, 0, step)
+        rc, verified = self._attach_vera(tid, step, "api", "assert open('api.txt').read() == 'api'")
+        self.assertEqual(rc, 0, verified)
+        rc, step = self.rt("task", "step", tid)
+        self.assertEqual(rc, 0, step)
+        first = _commit(consumer, "b.txt", "b", "implement b")
+        head = _commit(consumer, "c.txt", "c", "implement c")
+        rc, attached = self.rt("task", "attach", tid, "consumer")
+        self.assertEqual(rc, 0, attached)
+        ref = attached["streams"]["consumer"]["ref"]
+        rc, routed = self.rt("task", "step", tid)
+        self.assertEqual(rc, 0, routed)
+        review = routed["streams"]["consumer"]["active_session"]
+        session = review["session_id"]
+        with open(os.path.join(self.state, "sessions", session, "prompt.txt")) as f:
+            brief = f.read().split("## Brief\n", 1)[1]
+        self.assertNotIn("Confirm mechanical ownership evidence", brief)
+        self.assertIn("Observed by the runtime", brief)
+        self.assertIn("REF %s and BASE %s" % (ref, base), brief)
+        self.assertIn("Run the acceptance checks in " + review["review_worktree"], brief)
+        self.assertIn(verified["streams"]["api"]["ref"], brief)
+        script = gates.find_script("check-ownership.sh", quintet_root=core.ROOT)
+        for parent, commit, required, paths in ((base, head, True, 2), (first, head, False, 1), (base, first, False, 1)):
+            argv = ["bash", script, "--base", parent, "--repo", consumer, "--head", commit]
+            if required:
+                argv.append("--require-changes")
+            argv.extend(["--", "b.txt", "c.txt"])
+            self.assertIn("    %s\n    Exit status 0\n    OWNERSHIP PASS: %d path(s) verified" % (shlex.join(argv), paths), brief)
+        rc, done = self.rt("wait", session, "--timeout", "15")
+        self.assertEqual(rc, 0, done)
+        self.assertEqual(self.tools(session).get("sh"), "ok")
 
     @core.needs_bwrap
     def test_single_stream_fast_path_and_approval_boundary(self):

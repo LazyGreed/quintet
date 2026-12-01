@@ -3,6 +3,7 @@ import math
 import os
 import re
 import shlex
+import textwrap
 import time
 
 from . import config, events, gates, notify, policy, recovery, state, supervisor, worktrees
@@ -380,11 +381,17 @@ def _build_handoff(doc, stream_id, stage):
         base_brief += ("\n\nRun the acceptance checks in %s and report commands and results. "
                        "Use the reviewed stream REF and bare BASE %s in your verdict."
                        % (active.get("review_worktree") or s["worktree"], doc["base"]["sha"]))
-        if head:
-            own_script = gates.find_script("check-ownership.sh", project=doc["project"], quintet_root=doc["quintet_root"])
-            command = ["bash", own_script, "--repo", s["worktree"], "--base", doc["base"]["sha"],
-                       "--head", head, "--require-changes", "--", *s["write"]]
-            base_brief += "\nConfirm mechanical ownership evidence for the reviewed commit with `%s`." % shlex.join(command)
+        ownership = s.get("ownership_evidence") or {}
+        base_sha = doc["base"]["sha"]
+        if ownership.get("ref") == reviewed_ref and ownership.get("base") == base_sha and ownership.get("checks"):
+            base_brief += ("\n\n### Mechanical Ownership Evidence\n"
+                           "Observed by the runtime for REF %s and BASE %s. Use these results for the ownership review."
+                           % (reviewed_ref, base_sha))
+            for check in ownership["checks"]:
+                transcript = "%s\nExit status %d\n%s" % (shlex.join(check["argv"]), check["rc"], check["summary"])
+                base_brief += "\n\n" + textwrap.indent(transcript, "    ")
+        else:
+            base_brief += "\n\nRuntime ownership evidence is unavailable for the reviewed REF and BASE."
         return notify.build_handoff_brief(
             stream_id, base_ref, owned=s["write"], read_paths=s["read"],
             upstream_records=self_rec + ups, base_brief=base_brief, stage="vera",
@@ -425,8 +432,21 @@ def _check_downstream_staleness(doc, tstore, updated_sid):
         tstore.record_failure(sid, detail, ["stale_upstream"], ref=ds["ref"], base_sha=base)
 
 
+def _check_committed_ownership(script, stream, base, head, require_changes=False):
+    result = gates.run_check_ownership(
+        script, base, stream["write"], repo=stream["worktree"], head=head, require_changes=require_changes,
+    )
+    argv = ["bash", script, "--base", base, "--repo", stream["worktree"], "--head", head]
+    if require_changes:
+        argv.append("--require-changes")
+    argv.extend(["--", *stream["write"]])
+    observed = {"argv": argv, "rc": result["rc"], "summary": result["stdout"].partition("\n")[0]}
+    return result, observed
+
+
 def _process_felix_completion(doc, tstore, sid, attempt, session_id, status, result_text):
     s = doc["streams"][sid]
+    s.pop("ownership_evidence", None)
     base_sha = doc["base"]["sha"]
     if status != "completed":
         s["state"] = "failed"
@@ -474,9 +494,8 @@ def _process_felix_completion(doc, tstore, sid, attempt, session_id, status, res
         tstore.update_attempt(sid, attempt, "failed", ref=info["ref"], detail=detail)
         return
 
-    own_res = gates.run_check_ownership(
-        own_script, base_sha, s["write"], repo=s["worktree"], head=info["head"], require_changes=True
-    )
+    own_res, observed = _check_committed_ownership(own_script, s, base_sha, info["head"], require_changes=True)
+    checks = [observed]
     if not own_res["ok"]:
         detail = "ownership check failed: %s" % (own_res["stderr"] or own_res["stdout"])
         s["state"] = "ownership_failed"
@@ -505,7 +524,7 @@ def _process_felix_completion(doc, tstore, sid, attempt, session_id, status, res
                 return
             csha, psha = parts
             if psha != base_sha or csha != info["head"]:
-                cres = gates.run_check_ownership(own_script, psha, s["write"], repo=s["worktree"], head=csha)
+                cres, observed = _check_committed_ownership(own_script, s, psha, csha)
                 if not cres["ok"]:
                     detail = "ownership check failed at commit %s: %s" % (csha[:12], cres["stderr"] or cres["stdout"])
                     s["state"] = "ownership_failed"
@@ -514,7 +533,9 @@ def _process_felix_completion(doc, tstore, sid, attempt, session_id, status, res
                                           ref=info["ref"], base_sha=base_sha)
                     tstore.update_attempt(sid, attempt, "failed", ref=info["ref"], detail=detail)
                     return
+                checks.append(observed)
 
+    s["ownership_evidence"] = {"ref": info["ref"], "base": base_sha, "checks": checks}
     tstore.update_attempt(sid, attempt, "completed", ref=info["ref"], detail="ownership PASS")
     s["last_error"] = None
     _check_downstream_staleness(doc, tstore, sid)
