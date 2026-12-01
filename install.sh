@@ -212,7 +212,10 @@ mkparent() {
   ((dry)) && return 0
   dir="$(dirname -- "$1")"
   note_missing_dirs "$dir"
-  mkdir -p -- "$dir" || return 1
+  if ! mkdir -p -- "$dir"; then
+    printf 'Cannot create install directory: %s\n' "$dir" >&2
+    return 1
+  fi
 }
 rollback_this_run() {
   local i status=0
