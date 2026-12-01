@@ -85,6 +85,19 @@ def release_claim(common, sid):
         pass
 
 
+def _worktree_lease(common, cwd, sid):
+    """Exclusive worktree flock in the git common dir, keyed by canonical common dir + realpath worktree."""
+    d = os.path.join(_claims_dir(common), "leases")
+    key = "wt-" + state.digest(common + "\0" + os.path.realpath(cwd))
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        return state.acquire_lease(os.path.join(d, key + ".lock"), key, sid)
+    except Blocked:
+        raise
+    except OSError as e:
+        raise Blocked("cannot acquire worktree lease in %s: %s" % (d, e))
+
+
 def claim_guard(common):
     """Repository-wide guard for the overlap check + claim + session creation. Keyed by the git common dir (a
     realpath), so dispatchers using different state dirs for one repository serialize."""
@@ -193,6 +206,7 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
         with (claim_guard(git["common"]) if access == "write" else contextlib.nullcontext()):
             if access == "write":
                 fds.append(store.lease("cwd-" + state.digest(os.path.realpath(cwd)), sid))
+                fds.append(_worktree_lease(git["common"], cwd, sid))
                 if stream:
                     fds.append(store.lease("stream-%s-%s" % (role, state.digest(stream)), sid))
                 _owned_conflict(store, sid, owned, git["common"])

@@ -124,10 +124,13 @@ mode 0700 and is owned by the current user.
                       home/         scratch credential home (bound at /tmp/qhome)
 ```
 
-Writes to `session.json` are atomic. A Felix session takes two exclusive leases, one
-on the working directory and one on role plus `--stream`. A second dispatch that hits
-a held lease exits 3. The supervisor inherits the lease file descriptors, so a dead
-supervisor releases them.
+Writes to `session.json` are atomic. A Felix session takes exclusive leases on
+the working directory (both per state directory and per repository under
+`<git common dir>/quintet-rt/leases/`, keyed by canonical git common dir plus
+worktree realpath, so different `QUINTET_STATE_DIR` values cannot bypass it) and
+on role plus `--stream`. A second dispatch that hits a held lease exits 3. The
+supervisor inherits the lease file descriptors, so a dead supervisor releases
+them.
 
 ### Ownership claims
 
@@ -137,6 +140,7 @@ repository, not per state directory.
 
 ```
 <git common dir>/quintet-rt/dispatch.guard       flock around check + claim + session creation
+<git common dir>/quintet-rt/leases/wt-<hash>.lock  worktree flock lease, independent of state dir
 <git common dir>/quintet-rt/claims/<sid>.json    {sid, store, owned, t}
 ```
 

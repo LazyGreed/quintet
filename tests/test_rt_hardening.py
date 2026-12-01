@@ -226,5 +226,41 @@ class WritebackCompareAndSwapTests(core.Base):
         self.assertTrue(any(e["class"] == "policy_violation" and "refresh conflict" in e["message"] for e in errs2), errs2)
 
 
+class WorktreeLeaseCrossStateDirTests(core.Base):
+    """Fix 3: the worktree lease lives in the git common dir and is independent of QUINTET_STATE_DIR."""
+
+    @core.needs_bwrap
+    @core.needs_git
+    def test_same_worktree_across_two_state_dirs_with_disjoint_owned_is_blocked(self):
+        self.default_config()
+        _, wt1, wt2 = self.git_worktrees()
+        wt1_link = os.path.join(self.tmp, "wt1-link")
+        os.symlink(wt1, wt1_link)
+        state2 = os.path.join(self.tmp, "state2")
+
+        sid1 = self.dispatch("felix", "@fake sleep 1.5\n@fake text first", wt1, "--owned", "dir-a/**")
+        core.until(lambda: self.meta(sid1)["status"] == "running" and self.meta(sid1).get("child_pid"), what="running")
+        with mock.patch.dict(os.environ, {"QUINTET_STATE_DIR": state2}):
+            code, data = self.rt("dispatch", "felix", "--cwd", wt1_link, "--owned", "dir-b/**",
+                                 "--brief", self.brief("@fake text second"))
+        self.assertEqual(code, 3, data)
+        self.assertEqual(data["status"], "blocked")
+        self.assertIn("duplicate dispatch", data["reason"])
+
+        # A different linked worktree of the same repository with disjoint --owned is still allowed across state dirs.
+        with mock.patch.dict(os.environ, {"QUINTET_STATE_DIR": state2}):
+            code2, data2 = self.rt("dispatch", "felix", "--cwd", wt2, "--owned", "dir-b/**",
+                                   "--brief", self.brief("@fake text other-wt"))
+        self.assertEqual(code2, 0, data2)
+        self.assertEqual(self.rt("wait", sid1, "--timeout", 30)[0], 0)
+        with mock.patch.dict(os.environ, {"QUINTET_STATE_DIR": state2}):
+            self.assertEqual(self.rt("wait", data2["session"], "--timeout", 30)[0], 0)
+            # Once session 1 has finished, wt1 can be dispatched again from state2.
+            code3, data3 = self.rt("dispatch", "felix", "--cwd", wt1, "--owned", "dir-b/**",
+                                   "--brief", self.brief("@fake text after-release"))
+            self.assertEqual(code3, 0, data3)
+            self.assertEqual(self.rt("wait", data3["session"], "--timeout", 30)[0], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

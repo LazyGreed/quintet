@@ -67,6 +67,20 @@ def file_guard(path):
         os.close(fd)
 
 
+def acquire_lease(path, label, sid):
+    """Exclusive non-blocking flock lease at path. The supervisor inherits the fd, so a dead supervisor frees it."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        holder = os.read(fd, 100).decode(errors="replace").strip() or "unknown"
+        os.close(fd)
+        raise Blocked("duplicate dispatch: lease %s is held by live session %s" % (label, holder))
+    os.ftruncate(fd, 0)
+    os.write(fd, sid.encode())
+    return fd
+
+
 class Store:
     def __init__(self, root):
         self.root = root
@@ -139,17 +153,7 @@ class Store:
 
     def lease(self, name, sid):
         """Exclusive flock lease. The supervisor inherits the fd, so a dead supervisor frees it."""
-        path = os.path.join(self.root, "leases", name + ".lock")
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            holder = os.read(fd, 100).decode(errors="replace").strip() or "unknown"
-            os.close(fd)
-            raise Blocked("duplicate dispatch: lease %s is held by live session %s" % (name, holder))
-        os.ftruncate(fd, 0)
-        os.write(fd, sid.encode())
-        return fd
+        return acquire_lease(os.path.join(self.root, "leases", name + ".lock"), name, sid)
 
 
 def is_terminal(meta):
