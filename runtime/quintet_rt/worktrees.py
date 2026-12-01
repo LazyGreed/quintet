@@ -171,12 +171,39 @@ def diff_stat(repo, base_sha, head_sha):
     return out.strip() if rc == 0 else ""
 
 
+def _tree_patch(repo, base_sha, head):
+    _, out, _ = git(repo, "-c", "core.quotePath=true", "diff", "--raw", "--no-abbrev", "--no-renames",
+                    "--no-relative", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+                    base_sha, head, "--")
+    return set(out.splitlines())
+
+
+def check_integration_assembly(repo, base_sha, head, tips):
+    """Require only reviewed histories and merges containing exactly their patches."""
+    checked = {base_sha: set()}
+    for tip in tips:
+        if not is_ancestor(repo, tip, head):
+            raise RuntimeError("assembly is missing reviewed input %s" % tip)
+        checked[tip] = _tree_patch(repo, base_sha, tip)
+
+    excluded = ["^" + parent for parent in checked]
+    _, history, _ = git(repo, "rev-list", "--parents", "--reverse", "--topo-order", head, *excluded, "--")
+    for line in history.splitlines():
+        commit, *parents = line.split()
+        if len(parents) < 2 or any(parent not in checked for parent in parents):
+            raise RuntimeError("assembly contains unreviewed ancestry at %s" % commit)
+        expected = set().union(*(checked[parent] for parent in parents))
+        if _tree_patch(repo, base_sha, commit) != expected:
+            raise RuntimeError("assembly tree differs from reviewed patches at %s" % commit)
+        checked[commit] = expected
+    if head not in checked or not is_ancestor(repo, base_sha, head):
+        raise RuntimeError("assembly does not descend from pinned inputs")
+
+
 def merge_streams(int_wt, base_sha, stream_entries, expected_head):
     """Assemble verified stream tips in the dedicated worktree at its recorded head.
 
-    For 1 stream without force_no_ff, fast-forwards to the stream tip (preserving linear ancestry).
-    For >=2 streams (or force_no_ff), uses octopus --no-ff (falling back to serial --no-ff) so every
-    integration merge commit satisfies check-graph.sh's check_integration_content.
+    Fast-forward a single stream. For multiple streams, try an octopus merge before serial merges.
     """
     info = checkout_info(int_wt)
     if not info["clean"] or info["head"] != expected_head:
@@ -185,11 +212,11 @@ def merge_streams(int_wt, base_sha, stream_entries, expected_head):
         return {"ok": False, "error": "no streams to merge", "conflicts": []}
 
     if info["head"] != base_sha:
-        git(int_wt, "reset", "--hard", base_sha)
+        git(int_wt, "reset", "--keep", base_sha)
 
     if len(stream_entries) == 1:
         tip = stream_entries[0]["head"]
-        rc, _, err = git(int_wt, "merge", "--ff-only", tip, check=False)
+        rc, _, err = git(int_wt, "merge", "--ff-only", "--no-overwrite-ignore", tip, check=False)
         if rc == 0:
             after = checkout_info(int_wt)
             return {"ok": True, "head": after["head"], "ref": after["ref"], "branch": after["branch"], "conflicts": []}
@@ -197,21 +224,22 @@ def merge_streams(int_wt, base_sha, stream_entries, expected_head):
 
     heads = [s["head"] for s in stream_entries]
     msg = "Integrate streams: %s" % ", ".join(s["id"] for s in stream_entries)
-    rc, _, _ = git(int_wt, "merge", "--no-ff", "-m", msg, *heads, check=False)
+    rc, _, _ = git(int_wt, "merge", "--no-ff", "--no-overwrite-ignore", "-m", msg, *heads, check=False)
     if rc == 0:
         after = checkout_info(int_wt)
         return {"ok": True, "head": after["head"], "ref": after["ref"], "branch": after["branch"], "conflicts": []}
 
     # Abort octopus attempt and try serial --no-ff merges.
     git(int_wt, "merge", "--abort", check=False)
-    git(int_wt, "reset", "--hard", base_sha)
+    git(int_wt, "reset", "--keep", base_sha)
     for s in stream_entries:
-        rc, out, err = git(int_wt, "merge", "--no-ff", "-m", "Integrate stream %s" % s["id"], s["head"], check=False)
+        rc, out, err = git(int_wt, "merge", "--no-ff", "--no-overwrite-ignore", "-m",
+                           "Integrate stream %s" % s["id"], s["head"], check=False)
         if rc != 0:
             _, cf_out, _ = git(int_wt, "diff", "--name-only", "--diff-filter=U", check=False)
             conflicts = [c.strip() for c in cf_out.splitlines() if c.strip()]
             git(int_wt, "merge", "--abort", check=False)
-            git(int_wt, "reset", "--hard", base_sha)
+            git(int_wt, "reset", "--keep", base_sha)
             return {
                 "ok": False,
                 "error": "merge conflict integrating stream %s: %s" % (s["id"], err.strip() or out.strip()),

@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -122,8 +123,8 @@ class OrchestratorE2ETests(core.Base):
         super().setUp()
         self.default_config()
 
-    def _init_project_repo(self, files=None):
-        repo = os.path.join(self.tmp, "proj-repo")
+    def _init_project_repo(self, files=None, name="proj-repo"):
+        repo = os.path.join(self.tmp, name)
         os.makedirs(repo, exist_ok=True)
         _git(repo, "init", "-q", "-b", "main")
         _git(repo, "config", "user.name", "t")
@@ -142,6 +143,216 @@ class OrchestratorE2ETests(core.Base):
             f.write("STREAM %s; VERDICT %s; REF %s; BASE %s; VERIFIED_AGAINST %s\n"
                     % (sid, verdict, review["ref"], review["base"], bindings))
         return self.rt("task", "attach", tid, sid, "--stage", "vera", "--verdict-file", path)
+
+    def _submit_native_task(self, repo, base, streams):
+        self.write_config("claude", {})
+        spec_path = os.path.join(self.tmp, "native-task.json")
+        with open(spec_path, "w") as f:
+            json.dump({"repo": repo, "base": "main@" + base, "streams": streams}, f)
+        rc, task = self.rt("task", "submit", "--spec", spec_path)
+        self.assertEqual(rc, 0, task)
+        return task
+
+    def _verify_native_task(self, task):
+        tid = task["task_id"]
+        for sid in task["order"]:
+            rc, step = self.rt("task", "step", tid)
+            self.assertEqual(rc, 0, step)
+            stream = step["streams"][sid]
+            rel = sid + ".txt"
+            _commit(stream["worktree"], rel, sid, "implement " + sid)
+            rc, attached = self.rt("task", "attach", tid, sid)
+            self.assertEqual(rc, 0, attached)
+            rc, step = self.rt("task", "step", tid)
+            self.assertEqual(rc, 0, step)
+            rc, task = self._attach_vera(tid, step, sid, "assert open(%r).read() == %r" % (rel, sid))
+            self.assertEqual(rc, 0, task)
+        self.assertEqual(task["status"], "verified")
+        return task
+
+    def _verified_native_pair(self, name):
+        repo, base = self._init_project_repo(name=name)
+        task = self._submit_native_task(repo, base, [
+            {"id": sid, "write": [sid + ".txt"], "brief": "Add " + sid + ".txt"} for sid in ("a", "b")
+        ])
+        return repo, base, self._verify_native_task(task)
+
+    def _attach_join(self, tid, integration, base):
+        cwd = integration["worktree"]
+        for sid in integration["input_refs"]:
+            with open(os.path.join(cwd, sid + ".txt")) as f:
+                self.assertEqual(f.read(), sid)
+        path = os.path.join(self.tmp, "join.txt")
+        inputs = ",".join("%s=%s" % item for item in sorted(integration["input_refs"].items()))
+        with open(path, "w") as f:
+            f.write("JOIN; VERDICT PASS; INTEGRATION_REF %s; BASE %s; INPUT_REFS %s\n"
+                    % (integration["ref"], base, inputs))
+        return self.rt("task", "land", tid, "--combined-verdict-file", path)
+
+    def test_cleanup_only_retry_invalidates_bound_dependents(self):
+        repo, base = self._init_project_repo()
+        task = self._submit_native_task(repo, base, [
+            {"id": "api", "write": ["api.txt", "internal.txt"], "brief": "Add API and internal files"},
+            {"id": "hard", "write": ["hard.txt"], "depends": ["api"], "brief": "Use the API"},
+            {"id": "reader", "write": ["reader.txt"], "read": ["api.txt"], "read_depends": ["api"],
+             "brief": "Read the API"},
+            {"id": "disjoint", "write": ["disjoint.txt"], "read": ["internal.txt"], "read_depends": ["api"],
+             "brief": "Read internal files"},
+        ])
+        verified = self._verify_native_task(task)
+        tid = verified["task_id"]
+        api = verified["streams"]["api"]
+        rc, updated = self.rt("task", "retry", tid, "api", "--evidence", "API contract changes")
+        self.assertEqual(rc, 0, updated)
+        rc, step = self.rt("task", "step", tid)
+        self.assertEqual(rc, 0, step)
+        head = _commit(api["worktree"], "api.txt", "new API", "update API")
+        dirty = os.path.join(api["worktree"], "dirty.txt")
+        with open(dirty, "w") as f:
+            f.write("temporary work")
+        rc, failed = self.rt("task", "attach", tid, "api")
+        self.assertEqual(rc, 1, failed)
+        self.assertEqual(failed["streams"]["api"]["state"], "ownership_failed")
+        self.assertEqual(failed["streams"]["api"]["head"], head)
+        rc, step = self.rt("task", "step", tid)
+        self.assertEqual(rc, 0, step)
+        os.unlink(dirty)
+        rc, updated = self.rt("task", "attach", tid, "api")
+        self.assertEqual(rc, 0, updated)
+        self.assertEqual(updated["streams"]["api"]["head"], head)
+        self.assertEqual(updated["streams"]["hard"]["state"], "stale")
+        self.assertEqual(updated["streams"]["reader"]["state"], "stale")
+        self.assertEqual(updated["streams"]["disjoint"]["state"], "verified")
+        for sid in ("hard", "reader", "disjoint"):
+            self.assertEqual(updated["streams"][sid]["verified_against"], {"api": api["ref"]})
+
+    def test_landed_bindings_revalidated_and_dirty_checkout_can_be_rechecked(self):
+        for change in ("dirty", "integration head", "target head"):
+            with self.subTest(change=change):
+                repo, base, verified = self._verified_native_pair(change)
+                tid = verified["task_id"]
+                rc, prepared = self.rt("task", "land", tid)
+                self.assertEqual(rc, 0, prepared)
+                integration = prepared["integration"]
+                rc, landed = self._attach_join(tid, integration, base)
+                self.assertEqual(rc, 0, landed)
+                self.assertEqual(landed["status"], "landed")
+                self.assertTrue(landed["approval_required_for_target_merge"])
+
+                cwd = integration["worktree"]
+                if change == "dirty":
+                    dirty = os.path.join(cwd, "dirty.txt")
+                    with open(dirty, "w") as f:
+                        f.write("keep this work")
+                elif change == "integration head":
+                    changed_head = _commit(cwd, "unreviewed.txt", "keep this commit", "unreviewed integration")
+                else:
+                    changed_head = _commit(repo, "target.txt", "new target", "move target")
+                commands = ("resume", "status") if change == "dirty" else ("status", "resume")
+                for command in commands:
+                    rc, stale = self.rt("task", command, tid)
+                    self.assertEqual(rc, 0, stale)
+                    self.assertEqual(stale["status"], "verified")
+                    self.assertFalse(stale["approval_required_for_target_merge"])
+                    self.assertEqual(stale["integration"]["status"], "FAIL")
+                    self.assertEqual(stale["integration"]["ref"], integration["ref"])
+                    self.assertEqual(stale["integration"]["verdict"], landed["integration"]["verdict"])
+                    self.assertEqual(stale["recovery"]["scopes"]["integration"]["state"], "ready")
+                tstore = recovery.TaskStore(os.path.join(self.state, "tasks", tid))
+                self.assertEqual(tstore.attempts("integration")[0]["status"], "completed")
+                if change == "dirty":
+                    with open(dirty) as f:
+                        self.assertEqual(f.read(), "keep this work")
+                    os.unlink(dirty)
+                    rc, recheck = self.rt("task", "land", tid)
+                    self.assertEqual(rc, 0, recheck)
+                    self.assertEqual(recheck["status"], "awaiting_combined")
+                    self.assertEqual(recheck["integration"]["ref"], integration["ref"])
+                    self.assertEqual(recheck["recovery"]["scopes"]["integration"]["state"], "in_flight")
+                    rc, recovered = self._attach_join(tid, integration, base)
+                    self.assertEqual(rc, 0, recovered)
+                    self.assertEqual(recovered["status"], "landed")
+                    self.assertEqual(recovered["recovery"]["scopes"]["integration"]["state"], "complete")
+                    self.assertEqual([a["status"] for a in tstore.attempts("integration")], ["completed", "completed"])
+                elif change == "integration head":
+                    self.assertEqual(_git(cwd, "rev-parse", "HEAD"), changed_head)
+                else:
+                    self.assertEqual(_git(repo, "rev-parse", "main"), changed_head)
+
+    def test_interrupted_assembly_resumes_only_with_reviewed_tree_and_ancestry(self):
+        for corruption in (None, "tree", "ancestry"):
+            with self.subTest(corruption=corruption):
+                _, base, verified = self._verified_native_pair(corruption or "clean restart")
+                tid = verified["task_id"]
+                real_merge = worktrees.merge_streams
+                observed = {}
+
+                def interrupt_after_merge(cwd, base_sha, entries, expected_head):
+                    merged = real_merge(cwd, base_sha, entries, expected_head)
+                    self.assertTrue(merged["ok"], merged)
+                    observed.update(merged, worktree=cwd)
+                    raise KeyboardInterrupt
+
+                with mock.patch.object(worktrees, "merge_streams", side_effect=interrupt_after_merge):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.rt("task", "land", tid)
+                cwd, assembled = observed["worktree"], observed["head"]
+                head = assembled
+                if corruption == "tree":
+                    with open(os.path.join(cwd, "unreviewed.txt"), "w") as f:
+                        f.write("should survive reconciliation")
+                    _git(cwd, "add", "unreviewed.txt")
+                    _git(cwd, "commit", "--amend", "--no-edit")
+                    head = _git(cwd, "rev-parse", "HEAD")
+                elif corruption == "ancestry":
+                    _git(cwd, "commit", "--allow-empty", "-m", "unreviewed commit")
+                    head = _git(cwd, "rev-parse", "HEAD")
+
+                rc, resumed = self.rt("task", "resume", tid)
+                self.assertEqual(rc, 0, resumed)
+                self.assertEqual(resumed["status"], "verified")
+                self.assertFalse(resumed["approval_required_for_target_merge"])
+                self.assertEqual(_git(cwd, "rev-parse", "HEAD"), head)
+                if corruption:
+                    self.assertEqual(resumed["integration"]["status"], "FAIL")
+                    self.assertEqual(resumed["integration"]["head"], base)
+                    self.assertEqual(resumed["recovery"]["scopes"]["integration"]["state"], "ready")
+                    rc, refused = self.rt("task", "land", tid)
+                    self.assertEqual(rc, 1, refused)
+                    self.assertEqual(_git(cwd, "rev-parse", "HEAD"), head)
+                else:
+                    self.assertEqual(resumed["integration"]["head"], assembled)
+                    rc, prepared = self.rt("task", "land", tid)
+                    self.assertEqual(rc, 0, prepared)
+                    self.assertEqual(prepared["integration"]["ref"], observed["ref"])
+                    rc, landed = self._attach_join(tid, prepared["integration"], base)
+                    self.assertEqual(rc, 0, landed)
+                    self.assertEqual(landed["status"], "landed")
+
+    def test_native_vera_and_join_handoffs_pin_v2_and_distinct_checks(self):
+        repo, base = self._init_project_repo()
+        task = self._submit_native_task(repo, base, [
+            {"id": "a", "write": ["a.txt"], "brief": "Add a.txt"},
+            {"id": "b", "write": ["b.txt"], "brief": "Add b.txt"},
+        ])
+        verified = self._verify_native_task(task)
+        tid = verified["task_id"]
+        rc, stream = self.rt("task", "handoff", tid, "a", "--stage", "vera")
+        self.assertEqual(rc, 0, stream)
+        self.assertIn("WORKFLOW: v2", stream["brief"])
+        self.assertIn("check-ownership.sh", stream["brief"])
+        self.assertIn(verified["streams"]["a"]["ref"], stream["brief"])
+        rc, prepared = self.rt("task", "land", tid)
+        self.assertEqual(rc, 0, prepared)
+        rc, combined = self.rt("task", "handoff", tid, "--stage", "combined")
+        self.assertEqual(rc, 0, combined)
+        brief = combined["brief"]
+        self.assertIn("WORKFLOW: v2", brief)
+        self.assertIn("separate combined checks", brief)
+        self.assertIn("check-graph.sh join", brief)
+        self.assertIn(prepared["integration"]["ref"], brief)
+        for sid, ref in prepared["integration"]["input_refs"].items():
+            self.assertIn("%s=%s" % (sid, ref), brief)
 
     @core.needs_bwrap
     def test_single_stream_fast_path_and_approval_boundary(self):
