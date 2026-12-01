@@ -41,6 +41,11 @@ own-branch write-back or `HEAD` restore (which is reported as class `unknown`).
   `quintet-rt resume` returns BLOCKED.
 - `account` is a path the operator trusts. Project config can set it; see
   [limitations](../runtime-limitations.md).
+- **2026-12-01 hardening note (writeback CAS):** `seed_scratch` and `writeback`
+  serialize per account directory under an `flock`, and `writeback` compares the
+  destination's current hash against the seeded hash before replacing; a concurrent
+  refresh raises a `refresh conflict` (`policy_violation` error event) without
+  clobbering the newer destination.
 
 ## Alternatives considered
 

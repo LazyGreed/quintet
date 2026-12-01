@@ -1,4 +1,6 @@
 """Fail-closed sandbox policy: bubblewrap argv, scratch credential home, env allowlist."""
+import contextlib
+import fcntl
 import fnmatch
 import glob
 import hashlib
@@ -488,6 +490,28 @@ def _sha(path):
         return hashlib.sha256(f.read()).hexdigest()
 
 
+def _account_lock_path(src):
+    """Per-account lock path outside the account dir, keyed by its canonical realpath."""
+    base = os.environ.get("XDG_STATE_HOME") or ""
+    if not os.path.isabs(base):
+        base = os.path.join(os.path.expanduser("~"), ".local", "state")
+    locks = os.path.join(base, "quintet", "locks")
+    os.makedirs(locks, mode=0o700, exist_ok=True)
+    key = hashlib.sha256(os.path.realpath(src).encode("utf-8")).hexdigest()[:24]
+    return os.path.join(locks, "acct-" + key + ".lock")
+
+
+@contextlib.contextmanager
+def _account_lock(src):
+    """Exclusive flock serializing credential reads and write-backs for one account directory."""
+    fd = os.open(_account_lock_path(src), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def seed_scratch(sdir, cred, account):
     """Fresh 0700 home holding only the adapter's allowlisted credential files."""
     home = os.path.join(sdir, "home")
@@ -498,14 +522,17 @@ def seed_scratch(sdir, cred, account):
     for name in cred.files:
         if "/" in name or name in ("", ".", ".."):
             raise Blocked("invalid credential file name %r" % name)
-        p = os.path.join(src, name) if src else ""
-        if p and os.path.isfile(p):
-            with open(p, "rb") as f:
-                data = f.read()
-            fd = os.open(os.path.join(home, name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-            seeded[name] = _sha(os.path.join(home, name))
+    if src and os.path.isdir(src):
+        with _account_lock(src):
+            for name in cred.files:
+                p = os.path.join(src, name)
+                if os.path.isfile(p):
+                    with open(p, "rb") as f:
+                        data = f.read()
+                    fd = os.open(os.path.join(home, name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(data)
+                    seeded[name] = hashlib.sha256(data).hexdigest()
     return home, src, seeded
 
 
@@ -536,12 +563,14 @@ def _read_regular(path):
 def writeback(home, src, cred, seeded, refused=None):
     """Copy credentials the harness refreshed back to the source dir. The scratch home is writable by the (untrusted)
     worker, so every file is lstat-checked (regular, one link, size cap), opened with O_NOFOLLOW, parsed when it is
-    JSON, and only written when its content changed. The destination is replaced atomically (temp file + rename) and
-    never when it is a symlink or not a regular file. Refusals are appended to `refused` as "name: reason"."""
+    JSON, and only written when its content changed. Under a per-account flock, compare-and-swap verifies the
+    destination has not changed since seeding; if it did, a refresh conflict is recorded and the newer destination is
+    kept. The destination is replaced atomically (temp file + rename) and never when it is a symlink or not a regular
+    file. Refusals are appended to `refused` as "name: reason"."""
     refused = [] if refused is None else refused
     if not src or not os.path.isdir(src):
         return []
-    changed = []
+    candidates = []
     for name in cred.files:
         if "/" in name or name in ("", ".", ".."):
             refused.append("%s: invalid credential file name" % name)
@@ -562,29 +591,44 @@ def writeback(home, src, cred, seeded, refused=None):
             except ValueError:
                 refused.append("%s: not valid JSON" % name)
                 continue
-        dest = os.path.join(src, name)
-        try:
-            dst = os.lstat(dest)
-        except FileNotFoundError:
-            dst = None
-        if dst is not None and not stat.S_ISREG(dst.st_mode):
-            refused.append("%s: destination is not a regular file (symlink or special file)" % name)
-            continue
-        fd, tmp = tempfile.mkstemp(dir=src, prefix=".%s.qrt-" % name)
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, dest)
-        except BaseException:
+        candidates.append((name, data))
+    if not candidates:
+        return []
+    changed = []
+    with _account_lock(src):
+        for name, data in candidates:
+            dest = os.path.join(src, name)
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-        changed.append(name)
+                cur = _read_regular(dest)
+                cur_sha = hashlib.sha256(cur).hexdigest()
+            except FileNotFoundError:
+                cur_sha = None
+            except ValueError as e:
+                msg = ("destination is not a regular file (symlink or special file)"
+                       if "not a regular file" in str(e) else "destination %s" % e)
+                refused.append("%s: %s" % (name, msg))
+                continue
+            except OSError as e:
+                refused.append("%s: destination unreadable: %s" % (name, e))
+                continue
+            if cur_sha != seeded.get(name):
+                refused.append("%s: refresh conflict (destination changed since seeding)" % name)
+                continue
+            fd, tmp = tempfile.mkstemp(dir=src, prefix=".%s.qrt-" % name)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, dest)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            changed.append(name)
     return changed
 
 

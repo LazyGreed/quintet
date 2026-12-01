@@ -85,10 +85,13 @@ Each session gets `sessions/<id>/home`, mounted as `/tmp/qhome`. Seeded files:
 Write-back (the harness may refresh a token) applies to the seeded files only and
 copies a file back when its content changed. A file is refused unless it is a
 regular file with one link, at most 1 MiB, opened with `O_NOFOLLOW`, and valid JSON
-for `*.json`. The destination is written by atomic rename, and a symlink or special
-file at the destination is refused. A refusal is recorded as a `policy_violation`
-error event. It does not by itself fail the session. See
-[ADR 0003](adr/0003-scratch-credential-home.md).
+for `*.json`. Under a per-account `flock`, compare-and-swap verifies the
+destination has not changed since seeding; if another session updated or removed
+it meanwhile, write-back refuses with a `refresh conflict` (`policy_violation`
+error event) and keeps the newer destination. The destination is written by atomic
+rename, and a symlink or special file at the destination is refused. A refusal is
+recorded as a `policy_violation` error event. It does not by itself fail the
+session. See [ADR 0003](adr/0003-scratch-credential-home.md).
 
 ## Advisory or harness-dependent restrictions
 

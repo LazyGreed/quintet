@@ -155,5 +155,76 @@ class CancelNeverDependsOnProtocolIoTests(core.Base):
         self.check("pi", "timeout", "timeout")
 
 
+class WritebackCompareAndSwapTests(core.Base):
+    """Fix 2: credential write-back uses compare-and-swap under a per-account flock and refuses refresh conflicts."""
+
+    def setUp(self):
+        super().setUp()
+        from quintet_rt import adapters
+        self.cred = adapters.base.CredSpec("X_HOME", None, ("auth.json",), ())
+        self.acct = os.path.join(self.tmp, "acct")
+        os.makedirs(self.acct)
+        with open(os.path.join(self.acct, "auth.json"), "w") as f:
+            f.write('{"token": "v1"}')
+
+    def test_second_refresh_from_same_seed_is_refused_and_keeps_newer_destination(self):
+        s1 = os.path.join(self.tmp, "s1")
+        s2 = os.path.join(self.tmp, "s2")
+        h1, src1, seed1 = policy.seed_scratch(s1, self.cred, self.acct)
+        h2, src2, seed2 = policy.seed_scratch(s2, self.cred, self.acct)
+        with open(os.path.join(h1, "auth.json"), "w") as f:
+            f.write('{"token": "v2"}')
+        with open(os.path.join(h2, "auth.json"), "w") as f:
+            f.write('{"token": "v3"}')
+        ref1, ref2 = [], []
+        self.assertEqual(policy.writeback(h1, src1, self.cred, seed1, ref1), ["auth.json"])
+        self.assertEqual(ref1, [])
+        self.assertEqual(policy.writeback(h2, src2, self.cred, seed2, ref2), [])
+        self.assertEqual(len(ref2), 1)
+        self.assertIn("refresh conflict", ref2[0])
+        with open(os.path.join(self.acct, "auth.json")) as f:
+            self.assertEqual(f.read(), '{"token": "v2"}')
+
+    def test_destination_created_or_deleted_after_seeding_is_refresh_conflict(self):
+        empty_acct = os.path.join(self.tmp, "empty-acct")
+        os.makedirs(empty_acct)
+        s1, s2 = os.path.join(self.tmp, "c1"), os.path.join(self.tmp, "c2")
+        h1, src1, seed1 = policy.seed_scratch(s1, self.cred, empty_acct)
+        h2, src2, seed2 = policy.seed_scratch(s2, self.cred, empty_acct)
+        with open(os.path.join(h1, "auth.json"), "w") as f:
+            f.write('{"token": "first"}')
+        with open(os.path.join(h2, "auth.json"), "w") as f:
+            f.write('{"token": "second"}')
+        self.assertEqual(policy.writeback(h1, src1, self.cred, seed1, []), ["auth.json"])
+        ref = []
+        self.assertEqual(policy.writeback(h2, src2, self.cred, seed2, ref), [])
+        self.assertIn("refresh conflict", ref[0])
+        with open(os.path.join(empty_acct, "auth.json")) as f:
+            self.assertEqual(f.read(), '{"token": "first"}')
+
+        # Deleting the seeded file externally also triggers a conflict instead of silently recreating it.
+        s3 = os.path.join(self.tmp, "d1")
+        h3, src3, seed3 = policy.seed_scratch(s3, self.cred, self.acct)
+        os.remove(os.path.join(self.acct, "auth.json"))
+        with open(os.path.join(h3, "auth.json"), "w") as f:
+            f.write('{"token": "v4"}')
+        ref3 = []
+        self.assertEqual(policy.writeback(h3, src3, self.cred, seed3, ref3), [])
+        self.assertIn("refresh conflict", ref3[0])
+        self.assertFalse(os.path.exists(os.path.join(self.acct, "auth.json")))
+
+    @core.needs_bwrap
+    def test_concurrent_sessions_surface_refresh_conflict_event_without_clobbering(self):
+        self.write_config("claude", {"vera": {"harness": "pi", "account": self.acct}}, where="global")
+        cwd = self.cwd()
+        sid1 = self.dispatch("vera", '@fake ignore 0.6\n@fake put /tmp/qhome/auth.json {"token": "from-s1"}', cwd)
+        sid2 = self.dispatch("vera", '@fake ignore 1.6\n@fake put /tmp/qhome/auth.json {"token": "from-s2"}', cwd)
+        self.assertEqual(self.rt("wait", sid1, sid2, "--timeout", 30)[0], 0)
+        with open(os.path.join(self.acct, "auth.json")) as f:
+            self.assertEqual(f.read(), '{"token": "from-s1"}')
+        errs2 = [e for e in self.evs(sid2) if e["type"] == "error"]
+        self.assertTrue(any(e["class"] == "policy_violation" and "refresh conflict" in e["message"] for e in errs2), errs2)
+
+
 if __name__ == "__main__":
     unittest.main()
