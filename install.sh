@@ -380,8 +380,8 @@ def fmt(b):
     return s
 
 def act_build(a):
-    src, coord, out = a[0], norm(a[1]), a[2]
-    v = a[3:]
+    src, coord, out, scope, proj = a[0], norm(a[1]), a[2], a[3], a[4]
+    v = a[5:]
     sys.path.insert(0, os.path.join(src, "runtime"))
     try:
         from quintet_rt import config
@@ -407,6 +407,33 @@ def act_build(a):
         cfg = config.merge(config.validate(doc, "runtime.json"))
     except config.ConfigError as e:
         die("Invalid runtime configuration: %s" % e)
+    if scope == "project":
+        needed = []
+        if doc["main"].get("account"):
+            needed.append(("main", doc["main"]["account"]))
+        for r, b in (doc.get("agents") or {}).items():
+            if b.get("account"):
+                needed.append(("agents.%s" % r, b["account"]))
+        if needed:
+            global_path = config.config_paths(proj)[0]
+            allowed = set()
+            if os.path.isfile(global_path):
+                try:
+                    with open(global_path, encoding="utf-8") as f:
+                        gp = config.validate(json.load(f), global_path, allow_accounts=True)
+                except (OSError, ValueError, config.ConfigError) as e:
+                    die("Invalid global runtime configuration %s: %s" % (global_path, e))
+                allowed.update(gp.get("accounts") or ())
+                if gp.get("main") and gp["main"].get("account"):
+                    allowed.add(gp["main"]["account"])
+                for gb in (gp.get("agents") or {}).values():
+                    if gb.get("account"):
+                        allowed.add(gb["account"])
+            for role_key, acct in needed:
+                if acct not in allowed:
+                    die("Project account %r for %s is not registered in global config %s; register it in global "
+                        "'accounts' or global bindings (or install with --scope global)."
+                        % (acct, role_key, global_path))
     print("COORDINATOR" + fmt(cfg["main"]) + " route=host")
     used = []
     n = 0
@@ -814,7 +841,7 @@ rt_resolve() {
     for k in h m e a; do var="rt_${k}_$r"; args+=("${!var}"); done
   done
   rt_json_file="$(mktemp)" || exit 1
-  rt_report="$(rt_py build "$source_dir" "$coord" "$rt_json_file" "${args[@]}")" || rc=$?
+  rt_report="$(rt_py build "$source_dir" "$coord" "$rt_json_file" "$scope" "${target:-$PWD}" "${args[@]}")" || rc=$?
   if ((rc)); then rm -f -- "$rt_json_file"; rt_json_file=''; exit "$rc"; fi
   rt_coord="$coord"
   rt_used="$(printf '%s\n' "$rt_report" | sed -n 's/^RUNTIME_HARNESSES //p')"

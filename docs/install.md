@@ -49,6 +49,9 @@ For scripts, pass flags. Omitting `--workflow` selects `v2`.
 
 Options for running roles on another harness are in
 [Runtime compatibility and installer](runtime-compatibility.md#installer).
+When `--scope project` sets `--account`, the identical absolute path must
+already be listed in the global `${XDG_CONFIG_HOME:-~/.config}/quintet/runtime.json`
+(`accounts` allow-list or a role binding).
 
 ### Where instructions are written
 

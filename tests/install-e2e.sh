@@ -1800,6 +1800,24 @@ if [[ "$(id -u)" -ne 0 ]]; then chmod 000 "$rt_account/auth.json"; fi  # an inst
 rt_args=(--harness claude,codex --scope project --target "$rt_proj" --coordinator claude
   --felix codex --model felix=gpt-x --effort felix=high --vera claude --model vera=opus
   --iris pi --account "iris=$rt_account")
+# Without global registration, --scope project --account fails (exit 2) and writes nothing (including dry-run / preview).
+snapshot_tree "$rt_proj" "$tmp/rt-unreg-before"
+for rt_extra in "" "--dry-run" "--routing-preview"; do
+  # shellcheck disable=SC2086
+  rt_inst "${rt_args[@]}" $rt_extra
+  [[ "$rt_rc" -eq 2 ]]
+  grep -Fq 'not registered in global config' "$tmp/rt-err"
+  snapshot_tree "$rt_proj" "$tmp/rt-unreg-after"
+  diff -u "$tmp/rt-unreg-before" "$tmp/rt-unreg-after"
+  [[ -z "$(find "$HOME" \( -name 'runtime.json' -o -name 'quintet-rt' \) | head -n1)" ]]
+done
+# Pre-register the account path in the global config allow-list so the project install is authorized.
+mkdir -p "$XDG_CONFIG_HOME/quintet"
+python3 -I -B - "$XDG_CONFIG_HOME/quintet/runtime.json" "$rt_account" <<'PY'
+import json, sys
+with open(sys.argv[1], "w") as f:
+    json.dump({"version": 1, "accounts": [sys.argv[2]]}, f)
+PY
 rt_inst "${rt_args[@]}"
 [[ "$rt_rc" -eq 0 ]]
 grep -Fqx 'DONE' "$tmp/rt-out"
@@ -2100,7 +2118,13 @@ for rt_c in "${rt_ctl_cases[@]}"; do
 done
 rt_inst --harness claude --scope project --target "$rt_proj" --felix codex --model "felix=$(printf 'x\ty')"
 grep -Fq 'control characters are not allowed' "$tmp/rt-err"
-# A value in the allowed shape still installs and the count is derived from the build output.
+# A value in the allowed shape still installs (when the project account is globally allow-listed) and the count is derived from the build output.
+mkdir -p "$XDG_CONFIG_HOME/quintet"
+python3 -I -B - "$XDG_CONFIG_HOME/quintet/runtime.json" "$tmp" <<'PY'
+import json, sys
+with open(sys.argv[1], "w") as f:
+    json.dump({"version": 1, "accounts": [sys.argv[2]]}, f)
+PY
 rt_inst --harness claude --scope project --target "$rt_proj" --felix codex --model 'felix=gpt-5.1-high' --account "felix=$tmp"
 [[ "$rt_rc" -eq 0 ]]
 grep -Fq 'ROUTING felix harness=codex model=gpt-5.1-high account='"$tmp"' route=runtime' "$tmp/rt-out"
