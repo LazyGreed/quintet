@@ -136,7 +136,7 @@ Source default is [v2](workflows/v2.md). <!-- QUINTET WORKFLOW -->
 
 <!-- QUINTET RUNTIME START -->
 ## Runtime
-`<launcher> plan <role>`; if `route: runtime`: `dispatch|wait|result`; never poll. Same authority.
+`<launcher> plan <role>`; route: runtime via `task submit|step|land|resume` or `dispatch|wait|result`; never poll. Same authority.
 <!-- QUINTET RUNTIME END -->
 
 ## Web research

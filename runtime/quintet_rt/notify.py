@@ -1,0 +1,357 @@
+"""Event-driven AF_UNIX + selectors notifications and cross-harness handoff formatting (Python 3.8+ stdlib)."""
+import json
+import os
+import selectors
+import socket
+import stat
+import threading
+import time
+
+from . import events, state
+
+SUN_PATH_LIMIT = 100
+
+
+def sock_path_for(store, sid):
+    """Return (sock_path, is_external) keeping sun_path safely under Linux's 108-byte limit."""
+    direct = store.path(sid, "notify.sock")
+    if len(direct.encode("utf-8")) <= SUN_PATH_LIMIT:
+        return direct, False
+    uid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
+    base = os.path.join("/tmp", "qrt-n-%d" % uid)
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    info = os.lstat(base)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+        raise OSError("notification socket directory must be private and owned by this user: %s" % base)
+    tag = state.digest(store.root + "\0" + sid)
+    return os.path.join(base, tag + ".sock"), True
+
+
+def bind_listener(sock_path):
+    """Create and bind a non-blocking AF_UNIX stream listener socket at sock_path."""
+    parent = os.path.dirname(sock_path)
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    try:
+        os.unlink(sock_path)
+    except FileNotFoundError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.setblocking(False)
+        srv.bind(sock_path)
+        os.chmod(sock_path, 0o600)
+        srv.listen(32)
+    except BaseException:
+        srv.close()
+        raise
+    return srv
+
+
+class Server:
+    """In-supervisor AF_UNIX notification server. Closing or SIGKILL delivers instant EOF/POLLHUP to waiters."""
+
+    def __init__(self, listener_sock, sock_path):
+        self.listener = listener_sock
+        self.sock_path = sock_path
+        self.listener.setblocking(False)
+        self._lock = threading.Lock()
+        self._clients = []
+        self._closed = False
+        self._wake_r, self._wake_w = socket.socketpair()
+        self._wake_r.setblocking(False)
+        self._wake_w.setblocking(False)
+        self._sel = selectors.DefaultSelector()
+        self._sel.register(self.listener, selectors.EVENT_READ, data="accept")
+        self._sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
+        self._thread = threading.Thread(target=self._loop, name="qrt-notify", daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        while not self._closed:
+            try:
+                ready = self._sel.select(timeout=None)
+            except (OSError, ValueError):
+                break
+            for key, _ in ready:
+                if key.data == "wake":
+                    try:
+                        self._wake_r.recv(1024)
+                    except OSError:
+                        pass
+                    if self._closed:
+                        return
+                elif key.data == "accept":
+                    while True:
+                        try:
+                            conn, _ = self.listener.accept()
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            return
+                        conn.setblocking(False)
+                        with self._lock:
+                            if self._closed:
+                                conn.close()
+                            else:
+                                try:
+                                    # Wake once on accept to cover events published while connect was queued.
+                                    conn.sendall(b"r\n")
+                                except OSError:
+                                    conn.close()
+                                else:
+                                    self._clients.append(conn)
+
+    def notify(self, kind="e"):
+        """Broadcast a lightweight wakeup byte to all connected waiters."""
+        msg = (kind + "\n").encode("ascii")
+        dead = []
+        with self._lock:
+            for c in self._clients:
+                try:
+                    c.sendall(msg)
+                except OSError:
+                    dead.append(c)
+            for c in dead:
+                self._clients.remove(c)
+                try:
+                    c.close()
+                except OSError:
+                    pass
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            clients = list(self._clients)
+            self._clients.clear()
+        try:
+            self._wake_w.send(b"x")
+        except OSError:
+            pass
+        self._thread.join(timeout=1.0)
+        for c in clients:
+            try:
+                c.close()
+            except OSError:
+                pass
+        for s in (self._sel, self.listener, self._wake_r, self._wake_w):
+            try:
+                s.close()
+            except OSError:
+                pass
+        try:
+            os.unlink(self.sock_path)
+        except OSError:
+            pass
+
+
+def _resolve_sock_path(store, sid, meta):
+    p = meta.get("notify_sock")
+    if isinstance(p, str) and p:
+        return p
+    return sock_path_for(store, sid)[0]
+
+
+def _connect(sock_path):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.setblocking(False)
+        try:
+            s.connect(sock_path)
+        except BlockingIOError:
+            pass
+        return s
+    except OSError:
+        s.close()
+        return None
+
+
+def _drain_sock(sock):
+    """Returns False on EOF/disconnect, True if still connected."""
+    while True:
+        try:
+            data = sock.recv(4096)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        if not data:
+            return False
+
+
+def wait_sessions(store, ids, any_mode=False, timeout=None, reconcile_fn=None):
+    """Block using selectors + AF_UNIX sockets until sessions terminate. Returns (done, pending)."""
+    end = time.monotonic() + timeout if timeout is not None else None
+    pending, done = list(dict.fromkeys(ids)), []
+    sel = selectors.DefaultSelector()
+    conns = {}  # sid -> socket
+
+    def _close_conn(sid):
+        sock = conns.pop(sid, None)
+        if sock is not None:
+            try:
+                sel.unregister(sock)
+            except (KeyError, ValueError):
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _check_all():
+        for sid in list(pending):
+            if reconcile_fn is not None:
+                reconcile_fn(store, sid)
+            meta = store.read(sid)
+            if meta["status"] in events.TERMINAL:
+                pending.remove(sid)
+                done.append(sid)
+                _close_conn(sid)
+
+    try:
+        while True:
+            _check_all()
+            if not pending or (any_mode and done):
+                return done, pending
+            now = time.monotonic()
+            if end is not None and now >= end:
+                return done, pending
+
+            # Subscribe before re-checking to prevent missed wakeups.
+            need_fallback_slice = False
+            for sid in pending:
+                if sid in conns:
+                    continue
+                meta = store.read(sid)
+                sock = _connect(_resolve_sock_path(store, sid, meta))
+                if sock is not None:
+                    conns[sid] = sock
+                    sel.register(sock, selectors.EVENT_READ, data=sid)
+                else:
+                    need_fallback_slice = True
+
+            _check_all()
+            if not pending or (any_mode and done):
+                return done, pending
+
+            left = (end - time.monotonic()) if end is not None else None
+            if left is not None and left <= 0:
+                return done, pending
+            wait_for = left
+            if need_fallback_slice:
+                # Only if a session lacks a notify socket (e.g., unit-test mock without supervisor).
+                wait_for = 0.05 if wait_for is None else min(wait_for, 0.05)
+
+            events_ready = sel.select(timeout=wait_for)
+            for key, _ in events_ready:
+                sid = key.data
+                if not _drain_sock(key.fileobj):
+                    _close_conn(sid)
+    finally:
+        for sid in list(conns):
+            _close_conn(sid)
+        sel.close()
+
+
+def follow_events(store, sid, after, out, reconcile_fn=None):
+    """Stream events from events.jsonl to out using AF_UNIX + selectors wakeups (no polling)."""
+    seq = after
+    ev_path = store.path(sid, "events.jsonl")
+    sel = selectors.DefaultSelector()
+    sock = None
+
+    def _flush_new():
+        nonlocal seq
+        for e in events.read_events(ev_path, seq):
+            out.write(json.dumps(e, separators=(",", ":")) + "\n")
+            seq = e["seq"]
+        out.flush()
+
+    def _drop_sock():
+        nonlocal sock
+        if sock is not None:
+            try:
+                sel.unregister(sock)
+            except (KeyError, ValueError):
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+            sock = None
+
+    try:
+        while True:
+            _flush_new()
+            if reconcile_fn is not None:
+                reconcile_fn(store, sid)
+            meta = store.read(sid)
+            if meta["status"] in events.TERMINAL:
+                _flush_new()
+                if not events.read_events(ev_path, seq):
+                    return 0
+                continue
+            if sock is None:
+                sock = _connect(_resolve_sock_path(store, sid, meta))
+                if sock is not None:
+                    sel.register(sock, selectors.EVENT_READ, data=sid)
+                    # Check-after-subscribe in case events arrived before connect.
+                    _flush_new()
+                    if reconcile_fn is not None:
+                        reconcile_fn(store, sid)
+                    if store.read(sid)["status"] in events.TERMINAL:
+                        continue
+            ready = sel.select(timeout=None if sock is not None else 0.05)
+            for key, _ in ready:
+                if not _drain_sock(key.fileobj):
+                    _drop_sock()
+    finally:
+        _drop_sock()
+        sel.close()
+
+
+def build_handoff_brief(stream_id, base_ref, owned=(), read_paths=(), upstream_records=(),
+                        base_brief="", stage="felix", integration_ref=None):
+    """Format a deterministic cross-harness handoff brief with pinned refs and upstream summaries."""
+    parts = [base_brief.strip()] if base_brief and base_brief.strip() else []
+    meta_lines = [
+        "## Automated Handoff Context",
+        "STREAM: %s" % stream_id,
+        "BASE: %s" % base_ref,
+    ]
+    if owned:
+        meta_lines.append("WRITE_OWNERSHIP: %s" % ", ".join(owned))
+    if read_paths:
+        meta_lines.append("READ_PATHS: %s" % ", ".join(read_paths))
+    if integration_ref:
+        meta_lines.append("INTEGRATION_REF: %s" % integration_ref)
+    if upstream_records:
+        meta_lines.append("")
+        meta_lines.append("### Upstream Inputs")
+        for up in upstream_records:
+            line = "- %s (%s): REF=%s" % (up["id"], up.get("edge", "depends"), up["ref"])
+            if up.get("verdict"):
+                line += " VERDICT=%s" % up["verdict"]
+            meta_lines.append(line)
+            if up.get("diff_stat"):
+                meta_lines.append("  diff_stat: %s" % up["diff_stat"].replace("\n", "; "))
+            if up.get("result_text"):
+                summary = " ".join(str(up["result_text"]).split())[:400]
+                meta_lines.append("  result: %s" % summary)
+    if stage == "vera":
+        meta_lines.append("")
+        meta_lines.append(
+            "Respond with exact binding line: "
+            "STREAM %s; VERDICT <PASS|FAIL|NOT RUN|BLOCKED>; REF <branch@sha>; BASE <sha>; VERIFIED_AGAINST <none|id=ref,...>"
+            % stream_id
+        )
+    elif stage == "combined":
+        meta_lines.append("")
+        meta_lines.append(
+            "Respond with exact combined binding line: "
+            "JOIN; VERDICT <PASS|FAIL|NOT RUN|BLOCKED>; INTEGRATION_REF <branch@sha>; BASE <sha>; INPUT_REFS <id=branch@sha,...>"
+        )
+    parts.append("\n".join(meta_lines))
+    return "\n\n".join(parts) + "\n"

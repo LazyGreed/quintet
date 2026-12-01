@@ -153,6 +153,30 @@ closed). Fake runs never touch it.
 > `2*N`. Paid usage needs your approval. `--keep` leaves the scratch directory in
 > place, and it then holds copied harness credentials. Delete it afterwards.
 
+## Three-arm offline comparison
+
+Run the comparison from the V3 checkout with three clean sources, each checked out
+at its pinned commit. Set `V2_ORIGINAL`, `V2_IMPROVED`, and `V3_CHECKOUT` to those
+checkout paths. Set `V3_SHA` to the exact V3 commit under review and `REPORT_DIR`
+to an output directory outside the source checkouts.
+
+```sh
+python3 -B bench/compare_v2_v3.py --offline \
+  --original-v2 "${V2_ORIGINAL}@1011d1a63f37379fa64e75a6a8f0ab6180696459" \
+  --improved-v2 "${V2_IMPROVED}@5c816ce50f9d33d9502bb88c8e5a9eb5d3cb927e" \
+  --v3 "${V3_CHECKOUT}@${V3_SHA}" --out "$REPORT_DIR"
+```
+
+By default the replay covers six scenarios, from a single fix through stale
+evidence, recovery, interruption, and multi-stream integration. It runs real Git
+and the gate scripts against scripted inputs. V3 uses the fake adapter under
+`bwrap`. The S1 replay uses the ordinary single-stream path in all three arms.
+Original V2 initializes its recovery ledger once per trial, including S1.
+Provider tokens and billing are unavailable. The report gives separate
+replay token and cost estimates based on rule bytes, protocol payloads, and fixture
+usage events. `--smoke-v3` runs the V3 fixtures on a single checkout for CI.
+`--live-plan` describes the paired trials. The paired live runner is unavailable.
+
 ## Benchmark
 
 `bench/run.py` compares one harness driven through `quintet-rt` with the same

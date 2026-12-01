@@ -140,17 +140,19 @@ def run_runtime(sbx, project, cwd, brief, fake, timeout):
         return {"mode": "runtime", "status": "FAIL", "detail": "dispatch exit %s: %s" % (rc, json.dumps(p)[:300])}
     sid = p["session"]
     sampler, meta = None, None
-    while time.monotonic() - t0 < timeout + 30:
-        meta = sbx.meta(sid)
-        sup = (meta.get("supervisor") or {}).get("pid")
-        if sampler is None and sup and meta["status"] not in TERMINAL:
-            sampler = Sampler(sup)
-            sampler.start()
-        if meta["status"] in TERMINAL:
-            break
-        time.sleep(0.05)
+    try:
+        while time.monotonic() - t0 < timeout + 30:
+            meta = sbx.meta(sid)
+            sup = (meta.get("supervisor") or {}).get("pid")
+            if sampler is None and sup and meta["status"] not in TERMINAL:
+                sampler = Sampler(sup)
+                sampler.start()
+            if meta["status"] in TERMINAL:
+                break
+            time.sleep(0.05)
+    finally:
+        s = sampler.finish() if sampler else {"self_cpu_s": None, "self_rss_mb": None, "tree_cpu_s": None, "tree_rss_mb": None}
     latency = time.monotonic() - t0
-    s = sampler.finish() if sampler else {"self_cpu_s": None, "self_rss_mb": None, "tree_cpu_s": None, "tree_rss_mb": None}
     meta, evs = sbx.meta(sid), sbx.events(sid)
     raw = sbx.raw_text(sid)
     cause = C.blocked_cause(evs)
@@ -300,12 +302,14 @@ def _run_direct(sbx, cwd, argv, env, msgs, fake, timeout):
             _kill_group(proc)
             proc.wait()
     finally:
-        _kill_group(proc)  # also reaps stragglers (children of the harness) that outlived it
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+        try:
+            _kill_group(proc)  # also reaps stragglers (children of the harness) that outlived it
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        finally:
+            s = sampler.finish()
     latency = time.monotonic() - t0
-    s = sampler.finish()
     exact_cpu = rusage_children() - c0
     cause = None
     if err:

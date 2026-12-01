@@ -8,9 +8,8 @@ import json
 import os
 import platform
 import sys
-import time
 
-from . import adapters, config, events, policy, state, supervisor
+from . import adapters, config, dag, events, notify, policy, recovery, state, supervisor
 from .policy import Blocked
 
 ROOT_DEFAULT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -45,6 +44,82 @@ def _parser():
     for name in ("result", "cancel"):
         sub.add_parser(name).add_argument("id")
     sub.add_parser("reconcile")
+
+    tk = sub.add_parser("task")
+    tsub = tk.add_subparsers(dest="task_cmd", required=True)
+
+    ts = tsub.add_parser("submit")
+    ts.add_argument("--spec", help="JSON task spec file ('-' = stdin)")
+    ts.add_argument("--id", default="a", help="stream id for single-stream CLI submit")
+    ts.add_argument("--brief", help="brief file ('-' = stdin) for single-stream CLI submit")
+    ts.add_argument("--owned", action="append", default=[], help="owned glob(s) for single-stream CLI submit")
+    ts.add_argument("--repo", help="git repository path (default: project)")
+    ts.add_argument("--base", help="pinned base branch or branch@sha")
+    ts.add_argument("--integration-branch", help="integration branch name")
+    ts.add_argument("--worktree-root", help="root directory for linked worktrees")
+    ts.add_argument("--tid", help="explicit task id")
+    ts.add_argument("--no-verify", action="store_true")
+    ts.add_argument("--force-dag", action="store_true")
+    ts.add_argument("--timeout", type=float, default=3600)
+
+    tst = tsub.add_parser("step")
+    tst.add_argument("tid")
+    tst.add_argument("--wait", action="store_true")
+    tst.add_argument("--timeout", type=float)
+    tst.add_argument("--no-auto-retry", action="store_true")
+
+    tr = tsub.add_parser("run")
+    tr.add_argument("tid")
+    tr.add_argument("--timeout", type=float, default=3600)
+    tr.add_argument("--land", action="store_true")
+    tr.add_argument("--no-auto-retry", action="store_true")
+    tr.add_argument("--cleanup", action="store_true")
+
+    tsub.add_parser("status").add_argument("tid")
+
+    th = tsub.add_parser("handoff")
+    th.add_argument("tid")
+    th.add_argument("stream", nargs="?")
+    th.add_argument("--stage", choices=("felix", "vera", "combined"), default="felix")
+
+    ta = tsub.add_parser("attach")
+    ta.add_argument("tid")
+    ta.add_argument("stream")
+    ta.add_argument("--stage", choices=("felix", "vera"), default="felix")
+    ta.add_argument("--cwd")
+    ta.add_argument("--ref")
+    ta.add_argument("--verdict", choices=("PASS", "FAIL", "NOT RUN", "BLOCKED"))
+    ta.add_argument("--verdict-file")
+    ta.add_argument("--result-text")
+    ta.add_argument("--session-id")
+
+    tl = tsub.add_parser("land")
+    tl.add_argument("tid")
+    tl.add_argument("--integration-branch")
+    tl.add_argument("--combined-verdict-file")
+    tl.add_argument("--combined-verify", action="store_true")
+    tl.add_argument("--cleanup", action="store_true")
+
+    tres = tsub.add_parser("resume")
+    tres.add_argument("tid")
+    tres.add_argument("--run", action="store_true")
+    tres.add_argument("--timeout", type=float, default=3600)
+
+    trtry = tsub.add_parser("retry")
+    trtry.add_argument("tid")
+    trtry.add_argument("stream")
+    trtry.add_argument("--evidence", required=True)
+    trtry.add_argument("--brief", help="updated Felix brief file ('-' = stdin)")
+
+    tstrat = tsub.add_parser("strategy")
+    tstrat.add_argument("tid")
+    tstrat.add_argument("stream")
+    tstrat.add_argument("--evidence", required=True)
+
+    trep = tsub.add_parser("replan")
+    trep.add_argument("tid")
+    trep.add_argument("stream")
+    trep.add_argument("--evidence", required=True)
     return p
 
 
@@ -271,24 +346,102 @@ def run(a, out):
     if a.cmd == "reconcile":
         _guard_worker()
         return {"crashed": supervisor.reconcile(store)}, 0
+    if a.cmd == "task":
+        return _run_task_cmd(a, store, cfg, project, root)
     raise UsageError("unknown command")
 
 
+def _run_task_cmd(a, store, cfg, project, root):
+    tc = a.task_cmd
+    if tc == "submit":
+        _guard_worker()
+        _timeout(a)
+        if a.spec:
+            spec = json.loads(_brief(a.spec))
+        else:
+            if not a.brief or not a.owned:
+                raise UsageError("task submit requires --spec or (--brief and --owned)")
+            spec = {
+                "streams": [{
+                    "id": a.id,
+                    "brief": _brief(a.brief),
+                    "write": list(a.owned),
+                }]
+            }
+        if a.repo:
+            spec["repo"] = a.repo
+        if a.base:
+            spec["base"] = a.base
+        if a.integration_branch:
+            spec["integration_branch"] = a.integration_branch
+        if a.worktree_root:
+            spec["worktree_root"] = a.worktree_root
+        if a.no_verify:
+            spec["verify"] = False
+        if "timeout" not in spec:
+            spec["timeout"] = a.timeout
+        return dag.submit_task(store, cfg, spec, project, root, tid=a.tid, force_dag=a.force_dag), 0
+    if tc == "step":
+        _guard_worker()
+        res = dag.step_task(store, cfg, a.tid, wait=a.wait, timeout=a.timeout, auto_retry=not a.no_auto_retry)
+        return res, 1 if res["status"] == "failed" else (3 if res["status"] == "blocked" else 0)
+    if tc == "run":
+        _guard_worker()
+        _timeout(a)
+        res = dag.run_task(store, cfg, a.tid, timeout=a.timeout, land=a.land,
+                           auto_retry=not a.no_auto_retry, cleanup=a.cleanup)
+        if res.get("timed_out"):
+            return res, 124
+        if res["status"] == "blocked":
+            return res, 3
+        if res["status"] == "failed":
+            return res, 1
+        return res, 0
+    if tc == "status":
+        return dag.status_task(store, a.tid), 0
+    if tc == "handoff":
+        text = dag.build_handoff(store, a.tid, a.stream, stage=a.stage)
+        return {"task_id": a.tid, "stream": a.stream, "stage": a.stage, "brief": text}, 0
+    if tc == "attach":
+        _guard_worker()
+        vtext = _brief(a.verdict_file) if a.verdict_file else None
+        res = dag.attach_stream(
+            store, a.tid, a.stream, stage=a.stage, cwd=a.cwd, ref=a.ref,
+            verdict=a.verdict, verdict_text=vtext, result_text=a.result_text, session_id=a.session_id,
+        )
+        stream_state = res["streams"][a.stream]["state"]
+        return res, 3 if stream_state == "blocked" else (1 if stream_state in ("failed", "ownership_failed", "stale") else 0)
+    if tc == "land":
+        _guard_worker()
+        cv_text = _brief(a.combined_verdict_file) if a.combined_verdict_file else None
+        res = dag.land_task(
+            store, cfg, a.tid, integration_branch=a.integration_branch,
+            combined_verdict_text=cv_text, combined_verify=a.combined_verify, cleanup=a.cleanup,
+        )
+        return res, 0
+    if tc == "resume":
+        _guard_worker()
+        if a.run:
+            _timeout(a)
+        res = dag.resume_task(store, cfg, a.tid, run=a.run, timeout=a.timeout)
+        if res.get("timed_out"):
+            return res, 124
+        return res, 1 if res["status"] == "failed" else (3 if res["status"] == "blocked" else 0)
+    if tc in ("retry", "strategy", "replan"):
+        _guard_worker()
+        brief_file = getattr(a, "brief", None)
+        brief = _brief(brief_file) if brief_file else None
+        return dag.retry_task(store, a.tid, a.stream, a.evidence, brief=brief, action=tc), 0
+    raise UsageError("unknown task command")
+
+
 def _events(store, a, out):
-    seq = a.after
-    while True:
-        for e in events.read_events(store.path(a.id, "events.jsonl"), seq):
+    if not a.follow:
+        for e in events.read_events(store.path(a.id, "events.jsonl"), a.after):
             out.write(json.dumps(e, separators=(",", ":")) + "\n")
-            seq = e["seq"]
         out.flush()
-        if not a.follow:
-            return 0
-        supervisor.reconcile_one(store, a.id)
-        if store.read(a.id)["status"] in events.TERMINAL:
-            if not events.read_events(store.path(a.id, "events.jsonl"), seq):
-                return 0
-            continue
-        time.sleep(0.1)
+        return 0
+    return notify.follow_events(store, a.id, a.after, out, reconcile_fn=supervisor.reconcile_one)
 
 
 def main(argv=None, out=None):
@@ -299,8 +452,10 @@ def main(argv=None, out=None):
         return e.code if isinstance(e.code, int) else 2
     try:
         payload, code = run(a, out)
-    except Blocked as e:
+    except (Blocked, recovery.RecoveryBlocked) as e:
         payload, code = {"status": "blocked", "reason": str(e)}, 3
+    except RuntimeError as e:
+        payload, code = {"status": "failed", "error": str(e)}, 1
     except (config.ConfigError, UsageError, ValueError, OSError) as e:
         payload, code = {"status": "error", "error": str(e)}, 2
     if payload is not None:

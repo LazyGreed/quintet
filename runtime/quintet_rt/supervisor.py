@@ -8,18 +8,20 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 
-from . import adapters, config, events, policy, state
+from . import adapters, config, events, notify, policy, state
 from .adapters.base import RunSpec
 from .policy import Blocked
 
 GRACE = float(os.environ.get("QUINTET_RT_GRACE", "5"))  # seconds between graceful, SIGTERM, SIGKILL
 BOOT = ("import sys; sys.path.insert(0, sys.argv[1]); "
-        "from quintet_rt import supervisor; supervisor.main(sys.argv[2], sys.argv[3])")
+        "from quintet_rt import supervisor; "
+        "supervisor.main(sys.argv[2], sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else None)")
 TEXTS_CAP = 1 << 20     # chars of text kept as the fallback result_text
 RAW_CAP = 64 << 20      # bytes of raw provider output kept in raw.jsonl; the rest is dropped with a marker
 RT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -164,7 +166,7 @@ def _owned_conflict(store, sid, owned, common):
 
 
 def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, owned=(),
-                  resume_of=None, resume_id=None, accounts=()):
+                  resume_of=None, resume_id=None, accounts=(), session_id=None):
     """Gate (fail closed), take leases, record the session and spawn its detached supervisor."""
     access = config.ACCESS[role]
     owned = list(owned or ())
@@ -198,11 +200,12 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
     chk = policy.check()
     if not chk["ok"]:
         raise Blocked("sandbox unavailable: %s" % chk["reason"])
-    sid = state.new_id()
+    sid = session_id or state.new_id()
     validate_spec(adapter, RunSpec(role=role, access=access, cwd=cwd, prompt=prompt, model=binding["model"],
                                    effort=binding["effort"], session_id=sid, resume_id=resume_id,
                                    scratch_home=policy.SCRATCH, owned_paths=tuple(owned), timeout=timeout), sid)
     fds = []
+    srv_sock, sock_path = None, None
     try:
         # The overlap check and the session record are one critical section: two concurrent dispatches cannot both
         # pass the check before either is visible to the other.
@@ -214,23 +217,27 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
                     fds.append(store.lease("stream-%s-%s" % (role, state.digest(stream)), sid))
                 _owned_conflict(store, sid, owned, git["common"])
                 claim_owned(git["common"], sid, store.root, owned)
+            sock_path, _ = notify.sock_path_for(store, sid)
             try:
                 meta = {"id": sid, "role": role, "access": access, "stream": stream, "harness": binding["harness"],
                         "model": binding["model"], "effort": binding["effort"], "account": acct, "accounts": acct_list,
                         "cwd": cwd, "owned_paths": list(owned), "timeout": timeout, "resume_of": resume_of,
                         "resume_id": resume_id, "native_session_id": resume_id, "supervisor": None,
-                        "child_pid": None, "status": "starting", "git": git, "created_at": events.now(),
-                        "started_at": None, "finished_at": None}
+                        "child_pid": None, "status": "starting", "git": git, "notify_sock": sock_path,
+                        "created_at": events.now(), "started_at": None, "finished_at": None}
                 store.create(sid, meta, prompt)
             except BaseException:
                 if git:
                     release_claim(git["common"], sid)
                 raise
+        srv_sock = notify.bind_listener(sock_path)
+        pass_fds = list(fds) + [srv_sock.fileno()]
         log = open(store.path(sid, "supervisor.log"), "ab")
         try:
-            proc = subprocess.Popen([sys.executable, "-I", "-B", "-c", BOOT, RT_DIR, store.root, sid],
+            proc = subprocess.Popen([sys.executable, "-I", "-B", "-c", BOOT, RT_DIR, store.root, sid,
+                                     str(srv_sock.fileno())],
                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=store.root,
-                                    start_new_session=True, pass_fds=fds)
+                                    start_new_session=True, pass_fds=pass_fds)
         except OSError as e:
             _terminate(store, sid, "failed", "unavailable", "cannot start supervisor: %s" % e)
             raise
@@ -254,6 +261,11 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
             raise Blocked("supervisor for session %s exited or could not be identified at startup" % sid)
         store.update(sid, supervisor={"pid": proc.pid, "token": token})
     finally:
+        if srv_sock is not None:
+            try:
+                srv_sock.close()
+            except OSError:
+                pass
         for fd in fds:
             os.close(fd)  # the supervisor now holds the leases
     return store.read(sid)
@@ -262,8 +274,9 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
 class Emitter:
     """Callable handed to adapters. Injects session.started first, tracks the native id, rejects bad events."""
 
-    def __init__(self, store, sid, harness, writer):
+    def __init__(self, store, sid, harness, writer, on_write=None):
         self.store, self.sid, self.harness, self.writer = store, sid, harness, writer
+        self.on_write = on_write
         self.native = store.read(sid).get("native_session_id")
         self.started, self.texts, self.lock = False, [], threading.Lock()
         self.text_len, self.text_cut = 0, False
@@ -317,13 +330,22 @@ class Emitter:
             if len(ev["text"]) > max(room, 0):
                 self.text_cut = True
         self.writer.write(ev)
+        if self.on_write is not None:
+            self.on_write("e")
 
 
-def run(store, sid):
+def run(store, sid, notify_fd=None):
     meta = store.read(sid)
     sdir = store.sdir(sid)
+    sock_path = meta.get("notify_sock") or notify.sock_path_for(store, sid)[0]
+    srv = None
+    try:
+        srv_sock = socket.socket(fileno=notify_fd) if notify_fd is not None else notify.bind_listener(sock_path)
+        srv = notify.Server(srv_sock, sock_path)
+    except OSError:
+        srv = None
     writer = events.EventWriter(store.path(sid, "events.jsonl"))
-    emit = Emitter(store, sid, meta["harness"], writer)
+    emit = Emitter(store, sid, meta["harness"], writer, on_write=(srv.notify if srv else None))
     stop = threading.Event()
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, lambda *_: stop.set())
@@ -434,8 +456,12 @@ def run(store, sid):
                     _err(emit, "policy_violation", "credential writeback refused: " + r)
             except Exception as e:
                 _err(emit, "unknown", "credential writeback failed: %s" % e)
-        _finish(store, sid, emit, writer, result, reason or ("cancelled" if stop.is_set() else None), failure, proc,
-                violated)
+        try:
+            _finish(store, sid, emit, writer, result, reason or ("cancelled" if stop.is_set() else None), failure, proc,
+                    violated)
+        finally:
+            if srv is not None:
+                srv.close()
 
 
 def _request_cancel(adapter, proc):
@@ -498,8 +524,8 @@ def _read(path):
         return f.read()
 
 
-def main(root, sid):
-    run(state.Store(root), sid)
+def main(root, sid, notify_fd=None):
+    run(state.Store(root), sid, notify_fd=notify_fd)
 
 
 def _terminate(store, sid, status, cls, msg):
@@ -521,6 +547,11 @@ def _terminate_locked(store, sid, status, cls, msg):
     finally:
         w.close()
     store.write(sid, dict(meta, status=status, finished_at=events.now()))
+    sock_path = meta.get("notify_sock") or notify.sock_path_for(store, sid)[0]
+    try:
+        os.unlink(sock_path)
+    except OSError:
+        pass
 
 
 def reconcile_one(store, sid):
@@ -565,17 +596,5 @@ def cancel(store, sid):
 
 
 def wait(store, ids, any_mode=False, timeout=None):
-    """Block on session state (local polling, <=0.1s, no model tokens). Returns (done, pending)."""
-    end = time.monotonic() + timeout if timeout is not None else None
-    pending, done = list(ids), []
-    while True:
-        for sid in list(pending):
-            reconcile_one(store, sid)
-            if store.read(sid)["status"] in events.TERMINAL:
-                pending.remove(sid)
-                done.append(sid)
-        if not pending or (any_mode and done):
-            return done, pending
-        if end is not None and time.monotonic() >= end:
-            return done, pending
-        time.sleep(0.1)
+    """Block on session state using event-driven AF_UNIX + selectors wakeups. Returns (done, pending)."""
+    return notify.wait_sessions(store, ids, any_mode=any_mode, timeout=timeout, reconcile_fn=reconcile_one)

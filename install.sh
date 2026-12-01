@@ -1049,8 +1049,22 @@ render_coordinator() {
 
 # Both global and project scopes install the full coordinator contract and personality.
 render_instructions() {
-  local with_rt=0
+  local with_rt=0 rendered limit bytes
+  local runtime_commands='route: runtime via `task submit|step|land|resume` or `dispatch|wait|result`; never poll. Same authority.'
+  local compact_runtime='route: runtime, `task` or `dispatch|wait|result`. Wait.'
   if ((rt_enabled)) && [[ "$1" == "$(rt_coordinator_file)" ]]; then with_rt=1; fi
+  if ((with_rt)); then
+    limit="$(instruction_byte_limit "$1")" || return 1
+    if [[ "$limit" -eq "$agy_rule_max_bytes" ]]; then
+      rendered="$(render_coordinator "$with_rt")" || return 1
+      bytes="$(printf '%s\n' "$managed_begin" "$rendered" "$managed_end" | wc -c | tr -d '[:space:]')"
+      if (( bytes > limit )); then
+        rendered="${rendered/"$runtime_commands"/"$compact_runtime"}"
+      fi
+      printf '%s\n' "$rendered"
+      return 0
+    fi
+  fi
   render_coordinator "$with_rt"
 }
 
