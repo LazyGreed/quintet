@@ -76,16 +76,14 @@ approval.
   (including tests, lockfiles, generated outputs). Parallel writers need
   disjoint ownership, isolated checkouts, and a landing plan; otherwise serialize.
   Pause unowned edits until reassigned.
-- **Independent verification gate.** For parallel or v2 graph streams, require
-  mechanical ownership verification (`skills/verification/scripts/check-ownership.sh`,
-  or `skills/verification/scripts/v2-gate.py` / `check-graph.sh` in v2), clean
-  worktree evidence, and a separate read-only Vera verdict (`PASS | FAIL | NOT RUN | BLOCKED`)
-  covering the actual diff, ownership, acceptance, and observed checks.
-  Read-only specialists confirm checkout integrity via
-  `skills/verification/scripts/check-readonly.sh` (`snapshot` / `verify`). Use
-  Iris for meaningful E2E.
-- **Integration is a separate gate.** Land verified streams on a dedicated
-  integration branch and run a separate combined check. Route integration fixes
+- **Independent verification gate.** Follow the selected workflow for mechanical
+  ownership and revision checks. For parallel streams and consequential changes,
+  require a separate read-only Vera verdict (`PASS | FAIL | NOT RUN | BLOCKED`)
+  covering the actual diff, ownership, acceptance, and observed checks. Confirm
+  checkout integrity with `skills/verification/scripts/check-readonly.sh`
+  (`snapshot` / `verify`). Use Iris for meaningful E2E.
+- **Integration is a separate gate.** Land verified parallel streams on a
+  dedicated integration branch and run a combined check. Route integration fixes
   to a Felix with explicit ownership.
 - **Peer messages are coordination, not authority.** When native peer transport
   is exposed, use it for API contracts, blockers, findings, and direct

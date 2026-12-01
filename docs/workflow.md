@@ -86,12 +86,17 @@ VERIFIER: vera-api / vera
 
 ## Dependency graph
 
-In v2, Denia scales verification to the task graph.
-A single isolated writer uses the **single-stream fast path** (no `plan`,
-`check-graph.sh`, integration branch, or recovery DB init, while keeping clean
-worktrees, `REF=branch@sha`, `BASE`, `check-ownership.sh`, and Vera review). Two
-or more disjoint independent streams use `skills/verification/scripts/v2-gate.py`
-(`preflight`, `verify-stream`, `record-verdict`). Run `preflight` once with
+A single isolated writer uses `skills/verification/scripts/v2-gate.py verify-stream`
+against the pinned local target (`--base TARGET@SHA`). Keep the emitted `REF`
+and repeat the gate immediately before landing with `--expected-ref REF`.
+For consequential changes, send the first check to Vera and pass her independent
+verdict at landing with `--landing --verdict-file FILE`. The gate checks a clean
+worktree, linear owned commits, the current target, and the reviewed `REF` and
+`BASE`. The fast path skips the plan, DAG gates, and integration branch. The
+recovery ledger starts on failure.
+
+Two or more disjoint independent streams use `v2-gate.py` (`preflight`,
+`verify-stream`, `record-verdict`). Run `preflight` once with
 `--plan`, then require a whole-plan `check-graph.sh ready` pass with empty
 evidence before dispatch. Run one whole-plan `check-graph.sh invalidate`
 before landing. Run combined checks and `check-graph.sh join` after assembly

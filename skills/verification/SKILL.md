@@ -20,9 +20,9 @@ Use this skill when debugging, implementing a user-facing feature, or changing c
 ## Evidence and reporting
 
 - Run the most discriminating check after the last edit. Never infer runtime success from inspection or dispatch acknowledgements.
-- Before landing parallel or v2 work, verify ownership mechanically (`scripts/check-ownership.sh`) and confirm Vera's independent verdict under the brief's `WORKFLOW`. In `v1`, confirm the verdict covers the diff and acceptance; in `v2`, also require a clean tree, branch/HEAD matching `REF`, current `BASE`, and fresh `VERIFIED_AGAINST` inputs.
-- Use `scripts/check-ownership.sh --help` (`--head` for committed diffs, `--worktree` for uncommitted changes). Vera requires the observed checker output.
-- The coordinator runs the v2 graph gates. `scripts/v2-gate.py` consolidates `preflight`, `verify-stream` (ownership + optional readonly verify + Vera bindings), and `record-verdict`. `scripts/check-graph.sh` (`ready`, `invalidate`, `join`) enforces full DAG invariants. See [dependency graph](../../docs/workflow.md#dependency-graph) and `scripts/check-graph.sh --help`.
+- In v1, check ownership with `scripts/check-ownership.sh` (`--head` for committed diffs, `--worktree` for uncommitted changes) and bind Vera's verdict to the actual diff and acceptance evidence.
+- For a single v2 stream, run `scripts/v2-gate.py verify-stream` against `--base TARGET@SHA` and keep the emitted `REF`. Repeat with `--expected-ref REF` immediately before landing. For consequential work, use `--landing --verdict-file FILE` to bind Vera's independent `PASS` to the reviewed `REF` and `BASE`.
+- The coordinator runs the v2 graph gates. For parallel streams, use `v2-gate.py` (`preflight`, `verify-stream`, `record-verdict`) and `check-graph.sh` (`ready`, `invalidate`, `join`) to check clean worktrees, ownership, current refs, and fresh `VERIFIED_AGAINST` inputs. See [dependency graph](../../docs/workflow.md#dependency-graph) and `scripts/check-graph.sh --help`.
 - The coordinator reserves v2 retries with `scripts/check-recovery.py` lazily on the first failure (`--help` for commands). See [v2 recovery](../../docs/workflow.md#v2-recovery).
 - Report exact commands and outcomes (absent = `NOT RUN` or `BLOCKED`); do not weaken tests or expand scope to get green output.
 

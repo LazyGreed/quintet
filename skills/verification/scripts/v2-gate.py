@@ -3,8 +3,8 @@
 
 Subcommands:
   preflight       Check clean isolated worktrees and screen for write overlap. Optionally emit a plan.
-  verify-stream   Run check-ownership.sh (and optional check-readonly.sh / check-graph.sh invalidate)
-                  and harvest REF, worktree, BASE, and pre-filled Vera input bindings.
+  verify-stream   Check a committed stream and emit Vera's review bindings.
+                  With --landing, recheck those bindings against Vera's PASS and current Git state.
   record-verdict  Parse Vera's bound verdict line and atomically update a v2 evidence file.
 """
 
@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,7 @@ GRAPH_CHECKER = SCRIPTS_DIR / "check-graph.sh"
 SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 STREAM_VERDICT_RE = re.compile(
     r"^\s*(?:[-*] )?`?STREAM ([\w-]+); VERDICT (PASS|FAIL|NOT RUN|BLOCKED); "
-    r"REF ([^@;\s]+@[0-9a-fA-F]{7,64}); BASE ([0-9a-fA-F]{7,64}); "
+    r"REF ([^;\s]+@[0-9a-fA-F]{7,64}); BASE ([0-9a-fA-F]{7,64}); "
     r"VERIFIED_AGAINST ([^;\n`]+)(?:;|`?$)",
     re.MULTILINE,
 )
@@ -58,8 +59,9 @@ def _clean_git_env():
     return env
 
 
-def _run(cmd, cwd=None):
-    return subprocess.run(cmd, cwd=cwd, env=_clean_git_env(), capture_output=True, text=True)
+def _run(cmd, cwd=None, *, text=True):
+    return subprocess.run(cmd, cwd=cwd, env=_clean_git_env(), capture_output=True, text=text,
+                          errors="surrogateescape" if text else None)
 
 
 def _git(repo, *args):
@@ -69,20 +71,74 @@ def _git(repo, *args):
     return p.stdout.strip()
 
 
+def _resolve_sha(repo, sha):
+    sha = sha.lower()
+    resolved = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{sha}^{{commit}}")
+    if not resolved.startswith(sha):
+        raise GateError(f"{sha} does not resolve to its commit")
+    return resolved
+
+
+def _parse_bound_ref(repo, ref):
+    branch, sep, sha = ref.rpartition("@")
+    if not sep or not SHA_RE.fullmatch(sha):
+        raise GateError(f"invalid branch@SHA: {ref!r}", code=2)
+    check_branch = _run(["git", "check-ref-format", f"refs/heads/{branch}"], cwd=repo)
+    if check_branch.returncode:
+        raise GateError(f"invalid branch in ref: {ref!r}", code=2)
+    return branch, _resolve_sha(repo, sha)
+
+
+def _check_target_tip(repo, branch, sha):
+    tip = _git(repo, "show-ref", "--verify", "--hash", f"refs/heads/{branch}")
+    if sha != tip:
+        raise GateError(f"base ref stale: expected {branch}@{sha} got {branch}@{tip}")
+
+
 def _resolve_base(repo, base_arg):
-    if "@" in base_arg:
-        branch, sha = base_arg.rsplit("@", 1)
-        if not SHA_RE.fullmatch(sha):
-            raise GateError(f"invalid base ref SHA in {base_arg!r}", code=2)
-        resolved = _git(repo, "rev-parse", "--verify", f"{sha}^{{commit}}")
-        return resolved, f"{branch}@{resolved}"
-    resolved = _git(repo, "rev-parse", "--verify", f"{base_arg}^{{commit}}")
-    return resolved, None
+    if "@" not in base_arg:
+        return _git(repo, "rev-parse", "--verify", "--end-of-options", f"{base_arg}^{{commit}}"), None
+    branch, sha = _parse_bound_ref(repo, base_arg)
+    _check_target_tip(repo, branch, sha)
+    return sha, f"{branch}@{sha}"
 
 
 def _is_ancestor(repo, anc, desc):
     p = _run(["git", "-C", str(repo), "merge-base", "--is-ancestor", anc, desc])
     return p.returncode == 0
+
+
+def _worktree_ref(worktree):
+    br = _run(["git", "-C", worktree, "symbolic-ref", "HEAD"])
+    branch_ref = br.stdout.strip()
+    if br.returncode != 0 or not branch_ref.startswith("refs/heads/"):
+        raise GateError(f"worktree {worktree} has no local branch")
+    return branch_ref[len("refs/heads/"):], _git(worktree, "rev-parse", "--verify", "HEAD")
+
+
+def _check_head_gitlinks(worktree, head):
+    tree = _run(["git", "-C", worktree, "ls-tree", "-r", "-z", head, "--"], text=False)
+    if tree.returncode or tree.stderr:
+        raise GateError(f"worktree {worktree} committed tree unreadable:\n{os.fsdecode(tree.stderr)}")
+    # A staged gitlink deletion can hide a populated directory from an index scan.
+    for entry in tree.stdout.split(b"\0"):
+        if not entry.startswith(b"160000 commit "):
+            continue
+        path = Path(worktree) / os.fsdecode(entry.split(b"\t", 1)[1])
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise GateError(f"unreadable submodule path: {path}") from error
+        try:
+            if stat.S_ISDIR(mode) and os.access(path, os.R_OK | os.X_OK):
+                with os.scandir(path) as entries:
+                    if next(entries, None) is None:
+                        continue
+        except OSError as error:
+            raise GateError(f"unreadable submodule path: {path}") from error
+        raise GateError(f"populated or unreadable submodule path is unsupported: {path}")
 
 
 def _check_clean_worktree(worktree):
@@ -93,15 +149,19 @@ def _check_clean_worktree(worktree):
     top = os.path.realpath(_git(real, "rev-parse", "--show-toplevel"))
     if top != real:
         raise GateError(f"worktree {worktree} is not a git worktree root (toplevel is {top})")
-    status = _git(real, "status", "--porcelain=v1", "--untracked-files=all")
+    branch, head = _worktree_ref(real)
+    _check_head_gitlinks(real, head)
+    # A literal dot cannot match a repository-relative path. Use the ownership
+    # scanner to reject every change and incomplete worktree scans.
+    scan = _run(["bash", str(OWNERSHIP_CHECKER), "--base", head, "--worktree", real, "--", "."])
+    if scan.returncode != 0:
+        raise GateError(f"worktree {real} is not clean:\n{scan.stderr or scan.stdout}")
+    status = _git(real, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "status",
+                  "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")
     if status:
         raise GateError(f"worktree {real} is not clean:\n{status}")
-    br = _run(["git", "-C", real, "symbolic-ref", "--short", "HEAD"])
-    if br.returncode != 0 or not br.stdout.strip():
-        raise GateError(f"worktree {real} is detached; v2 requires a branch")
-    head = _git(real, "rev-parse", "--verify", "HEAD")
     common = os.path.realpath(os.path.join(real, _git(real, "rev-parse", "--git-common-dir")))
-    return {"worktree": real, "branch": br.stdout.strip(), "head": head, "common_dir": common}
+    return {"worktree": real, "branch": branch, "head": head, "common_dir": common}
 
 
 def _comps(pattern):
@@ -341,10 +401,53 @@ def _writes_from_plan(plan_path, stream_id):
     raise GateError(f"stream {stream_id!r} not found in plan {plan_path}", code=2)
 
 
+def _read_verdict_file(path):
+    try:
+        return sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise GateError(f"cannot read verdict file {path!r}: {error}", code=2) from error
+
+
+def _stream_verdict(text, sid):
+    matches = [m for m in STREAM_VERDICT_RE.findall(text) if m[0] == sid]
+    if len(matches) != 1:
+        raise GateError(f"expected exactly one STREAM {sid} verdict line, found {len(matches)}", code=2)
+    return matches[0]
+
+
+def _check_landing_verdict(args, wt, observed, base_sha):
+    _, status, vref, base, upstreams = _stream_verdict(_read_verdict_file(args.verdict_file), args.stream)
+    if status != "PASS":
+        raise GateError(f"stream {args.stream} verdict is {status}; landing requires PASS")
+    if _parse_bound_ref(wt, vref) != observed:
+        raise GateError(f"stream {args.stream} verdict REF mismatch: expected {args.expected_ref} got {vref}")
+    if _resolve_sha(wt, base) != base_sha:
+        raise GateError(f"stream {args.stream} verdict BASE mismatch: expected {base_sha} got {base}")
+    if upstreams.strip().lower() != "none":
+        raise GateError(f"stream {args.stream} landing requires VERIFIED_AGAINST none")
+
+
 def cmd_verify_stream(args):
+    if args.landing and not (args.expected_ref and args.verdict_file):
+        raise GateError("--landing requires --base TARGET@SHA, --expected-ref and --verdict-file", code=2)
+    if args.verdict_file is not None and not args.landing:
+        raise GateError("--verdict-file requires --landing", code=2)
+    if args.expected_ref is not None:
+        if "@" not in args.base:
+            raise GateError("--expected-ref requires --base TARGET@SHA", code=2)
+        if args.plan or args.evidence or args.invalidate or args.upstream or args.allow_empty:
+            raise GateError("--expected-ref is for a single, nonempty stream with no graph inputs", code=2)
+
     info = _check_clean_worktree(args.worktree)
     wt = info["worktree"]
     base_sha, base_ref = _resolve_base(wt, args.base)
+    if args.expected_ref is not None:
+        observed = _parse_bound_ref(wt, args.expected_ref)
+        if observed != (info["branch"], info["head"]):
+            raise GateError(f"stream {args.stream} worktree REF mismatch: expected {args.expected_ref} "
+                            f"got {info['branch']}@{info['head']}")
+        if args.landing:
+            _check_landing_verdict(args, wt, observed, base_sha)
     if not _is_ancestor(wt, base_sha, info["head"]):
         raise GateError(f"stream {args.stream} HEAD {info['head']} does not descend from BASE {base_sha}")
     writes = list(args.write or ())
@@ -414,12 +517,19 @@ def cmd_verify_stream(args):
         f"WRITE OWNERSHIP: {', '.join(writes)}",
         f"OWNERSHIP: {own.stdout.strip().splitlines()[0] if own.stdout.strip() else 'OWNERSHIP PASS'}",
     ])
+    if base_ref is not None:
+        branch, head = _worktree_ref(wt)
+        if (branch, head) != (info["branch"], info["head"]):
+            raise GateError(f"stream {args.stream} worktree REF changed during checks: expected {ref} got {branch}@{head}")
+        _check_target_tip(wt, base_ref.rpartition("@")[0], base_sha)
     return {
         "ok": True,
         "id": args.stream,
         "ref": ref,
         "worktree": wt,
         "base": base_sha,
+        "base_ref": base_ref,
+        "landing": args.landing,
         "commits": [c for c, _ in commits],
         "diff_stat": diff_stat,
         "ownership": own.stdout.strip(),
@@ -431,7 +541,7 @@ def cmd_verify_stream(args):
 
 def cmd_record_verdict(args):
     if args.verdict_file is not None:
-        text = sys.stdin.read() if args.verdict_file == "-" else Path(args.verdict_file).read_text(encoding="utf-8")
+        text = _read_verdict_file(args.verdict_file)
     elif args.verdict_text is not None:
         text = args.verdict_text
     else:
@@ -456,10 +566,7 @@ def cmd_record_verdict(args):
 
     if not args.stream:
         raise GateError("record-verdict requires --stream unless --combined is set", code=2)
-    matches = [m for m in STREAM_VERDICT_RE.findall(text) if m[0] == args.stream]
-    if len(matches) != 1:
-        raise GateError(f"expected exactly one STREAM {args.stream} verdict line, found {len(matches)}", code=2)
-    sid, status, vref, base, va_raw = matches[0]
+    sid, status, vref, base, va_raw = _stream_verdict(text, args.stream)
     existing = next((b for b in blocks if any(k == "id" and v == sid for k, v in b)), [])
     wt = args.worktree or next((v for k, v in existing if k == "worktree"), None)
     if not wt:
@@ -511,11 +618,14 @@ def build_parser():
     pf.add_argument("--brief", action="append", help="worker brief file containing STREAM/CHECKOUT/WRITE OWNERSHIP")
     pf.add_argument("--plan", type=Path, help="optional output path for a check-graph.sh plan file")
 
-    vs = sub.add_parser("verify-stream", help="run ownership/readonly/invalidate gates and harvest Vera bindings")
+    vs = sub.add_parser("verify-stream", help="check a stream before review or revalidate it with --landing")
     vs.add_argument("--stream", required=True)
     vs.add_argument("--worktree", required=True)
-    vs.add_argument("--base", required=True, help="target base SHA or branch@sha")
+    vs.add_argument("--base", required=True, help="current local target branch@SHA (bare SHA for inspection)")
     vs.add_argument("--write", action="append", default=[], help="owned glob pattern (repeatable)")
+    vs.add_argument("--landing", action="store_true", help="require a bound Vera PASS before single-stream landing")
+    vs.add_argument("--expected-ref", help="recheck the stream branch@SHA recorded by the first check (required with --landing)")
+    vs.add_argument("--verdict-file", help="Vera's verdict file or - for stdin (required with --landing)")
     vs.add_argument("--plan", type=Path)
     vs.add_argument("--evidence", type=Path)
     vs.add_argument("--invalidate", action="store_true", help="also run check-graph.sh invalidate")

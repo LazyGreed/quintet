@@ -24,9 +24,12 @@ Original Workflow v2 incurred high coordination ceremony and static prompt size:
    details in `AGENTS.md` and `workflows/v2.md` are condensed while preserving all
    role rules, approval boundaries, and installer contract markers.
 2. **Adaptive v2 execution paths.**
-   - *Single-stream fast path:* 1 Felix on an isolated branch/worktree skips `plan`,
-     `check-graph.sh`, integration branch, and recovery DB creation while keeping
-     clean worktrees, `REF=branch@sha`, `BASE`, `check-ownership.sh`, and Vera review.
+   - *Single-stream fast path:* one Felix in an isolated worktree uses
+     `verify-stream` with the pinned local target before review and with
+     `--expected-ref` immediately before landing. Consequential landing also
+     uses `--landing --verdict-file` to require Vera's independent `PASS` for
+     the retained `REF` and target `BASE`. The fast path skips the plan, DAG
+     gates, and integration branch. Recovery starts on failure.
    - *Independent parallel path (`>=2` disjoint streams with no dependency edges):*
      uses `v2-gate.py` (`preflight`, `verify-stream`, `record-verdict`). Run
      `preflight` once and require a whole-plan `check-graph.sh ready` pass before
@@ -41,12 +44,11 @@ Original Workflow v2 incurred high coordination ceremony and static prompt size:
    Each plan assigns each path to one writer. Resolve overlapping writes by
    reassigning shared paths to one stream or serializing the work across plans.
 3. **Consolidated gate helper (`skills/verification/scripts/v2-gate.py`).** Combines
-   worktree preflight, stream ownership/readonly verification, and atomic
-   `evidence` updates. Preflight accepts SHA-only bases and screens for write
-   overlap. `ready` applies the graph checker's ownership rules and checks the
-   pinned target branch. `record-verdict` takes observed `ref` from
-   `--ref` or the existing stream record and parses verdict fields from Vera's
-   bound verdict text.
+   worktree preflight, stream ownership verification, and atomic `evidence`
+   updates. Preflight and `verify-stream` reuse the ownership checker's
+   worktree scan. A named base must match the current local target tip.
+   Stream revalidation rechecks the refs after scanning. `record-verdict`
+   keeps the observed `ref` separate from Vera's verdict bindings.
 4. **Lazy recovery ledger (`check-recovery.py`).** SQLite creation is deferred until
    the first `baseline` (atomic `CREATE TABLE` under `BEGIN IMMEDIATE`). `status`
    on an absent ledger returns `initialized: false` without creating a file. `init`

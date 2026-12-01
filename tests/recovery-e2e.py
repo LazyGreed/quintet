@@ -324,54 +324,47 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual((state["state"], state["used"]), ("change_strategy", 2))
         self.assertEqual(state["history"][2]["result"], "abandoned")
 
-    def test_lazy_init_happy_path_stagnation_and_resume_parity(self):
-        # Zero-DB happy path: status stays initialized=False and creates no SQLite file.
-        missing = self.ledger.parent / "nested" / "lazy.sqlite3"
-        cli = [str(CHECKER), "--ledger", str(missing)]
-        res = subprocess.run([*cli, "status"], capture_output=True, text=True, timeout=10)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(json.loads(res.stdout), {"limit": None, "stagnation_limit": 2, "scopes": {}, "initialized": False})
-        self.assertFalse(missing.exists())
-
-        # Invalid baseline does not leave behind an empty file.
-        bad = subprocess.run([*cli, "baseline", "api", "--evidence", "no failure"], capture_output=True, text=True, timeout=10)
-        self.assertEqual(bad.returncode, 1)
-        self.assertFalse(missing.exists())
-
-        # First real baseline lazily creates the ledger with pinned limit and preserves stagnation=2 + resume.
-        out = subprocess.run(
-            [*cli, "baseline", "api", "--limit", "4", "--failure", "f1", "--evidence", "Initial failure"],
-            capture_output=True, text=True, timeout=10,
+    def test_lazy_baseline_pins_limit_through_interruption_and_exhaustion(self):
+        self.ledger = self.ledger.parent / "nested" / "lazy.sqlite3"
+        self.cli = [str(CHECKER), "--ledger", str(self.ledger)]
+        self.assertEqual(
+            self.call("status"),
+            {"limit": None, "stagnation_limit": 2, "scopes": {}, "initialized": False},
         )
-        self.assertEqual(out.returncode, 0, out.stderr)
-        data = json.loads(out.stdout)
-        self.assertEqual((data["limit"], data["stagnation_limit"]), (4, 2))
-        self.assertTrue(missing.exists())
-        # Conflicting --limit on subsequent baseline is rejected.
-        dup_limit = subprocess.run(
-            [*cli, "baseline", "other", "--limit", "9", "--failure", "f2", "--evidence", "Other"],
-            capture_output=True, text=True, timeout=10,
-        )
-        self.assertEqual(dup_limit.returncode, 1)
+        self.assertFalse(self.ledger.exists())
+        self.scope("baseline", "--evidence", "No failure", code=1)
+        self.assertFalse(self.ledger.exists())
 
-        # Stagnation=2 and in-flight resume parity without ever calling `init`.
-        for attempt in (1, 2):
-            self.assertEqual(subprocess.run([*cli, "begin", "api", "--attempt", str(attempt), "--kind", "edit",
-                                             "--evidence", f"Try {attempt}"], capture_output=True).returncode, 0)
-            fin = subprocess.run([*cli, "finish", "api", "--attempt", str(attempt), "--result", "fail",
-                                  "--failure", "f1", "--evidence", f"Still {attempt}"],
-                                 capture_output=True, text=True, timeout=10)
-            self.assertEqual(fin.returncode, 0, fin.stderr)
-            st = json.loads(fin.stdout)["scopes"]["api"]
-        self.assertEqual((st["state"], st["stagnation"], st["used"]), ("change_strategy", 2, 2))
+        self.baseline("f1", extra=("--limit", "4"))
+        self.assertTrue(self.ledger.exists())
+        error = self.scope("baseline", "--limit", "9", "--failure", "f2", "--evidence", "Other check failed",
+                           name="other", code=1)
+        self.assertIn("pinned limit 4", error)
+        snapshot = self.call("status")
+        self.assertEqual((snapshot["limit"], snapshot["stagnation_limit"], set(snapshot["scopes"])), (4, 2, {"api"}))
 
-        self.assertEqual(subprocess.run([*cli, "strategy", "api", "--evidence", "Nora new tactic"],
-                                        capture_output=True).returncode, 0)
-        self.assertEqual(subprocess.run([*cli, "begin", "api", "--attempt", "3", "--kind", "edit",
-                                         "--evidence", "Interrupted mid-attempt"], capture_output=True).returncode, 0)
-        resumed = json.loads(subprocess.run([*cli, "status", "api"], capture_output=True, text=True, timeout=10).stdout)["scopes"]["api"]
+        self.begin(1, kind="edit")
+        self.assertEqual(self.finish(1, "f1")["stagnation"], 1)
+        self.begin(2, kind="edit")
+        stagnant = self.finish(2, "f1")
+        self.assertEqual((stagnant["state"], stagnant["stagnation"], stagnant["used"]), ("change_strategy", 2, 2))
+        self.begin(3, code=1)
+        self.scope("strategy", "--evidence", "Nora found a smaller reproduction")
+
+        self.begin(3, kind="edit")
+        resumed = self.scope("status")
         self.assertEqual((resumed["state"], resumed["pending_attempt"], resumed["used"], resumed["remaining"]),
                          ("in_flight", 3, 3, 1))
+        self.begin(4, code=1)
+        self.finish(4, "f1", code=1)
+        recovered = self.finish(3, result="abandoned", evidence="The native session ended without evidence")
+        self.assertEqual((recovered["next_attempt"], recovered["used"]), (4, 3))
+        self.begin(4)
+        exhausted = self.finish(4, "f1")
+        self.assertEqual((exhausted["state"], exhausted["reason"], exhausted["used"], exhausted["remaining"]),
+                         ("stopped", "limit_reached", 4, 0))
+        self.begin(5, code=1)
+        self.assertEqual(self.scope("status"), exhausted)
 
 
 if __name__ == "__main__":
