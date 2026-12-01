@@ -4,8 +4,9 @@
 Modes:
   --offline    Deterministic protocol-replay using real Git repos, real install.sh,
                real verification scripts, and real quintet-rt FakeAdapter inside bwrap.
-  --live-plan  Print paired randomized block live-trial plan and exit 0.
-  --live       Report the prerequisites for running a live comparison.
+  --live-plan     Print the matched trial protocol.
+  --prepare-live  Materialize matched fixtures and command recipes locally.
+  --live          Report the prerequisites for externally run provider trials.
 """
 import argparse
 import json
@@ -20,6 +21,9 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
+
+import matched_trials
+import replay_profile
 
 HERE = Path(__file__).resolve().parent
 V3_ROOT = HERE.parent
@@ -59,14 +63,18 @@ def _clean_env(extra=None):
 
 
 def _run(cmd, cwd, env=None, check=True):
+    env = env or _clean_env()
+    profile = replay_profile.active
     r = subprocess.run(
         cmd,
         cwd=str(cwd),
-        env=env or _clean_env(),
+        env=profile.env(env) if profile else env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         universal_newlines=True,
     )
+    if profile:
+        profile.driver_spawns += 1
     if check and r.returncode != 0:
         raise RuntimeError("command %s failed (rc=%d): %s" % (cmd, r.returncode, r.stderr.strip() or r.stdout.strip()))
     return r
@@ -228,12 +236,17 @@ class ReplayAccounting:
         }
 
 
+def supports_v2_landing(gate):
+    help_text = _run([sys.executable, "-B", str(gate), "verify-stream", "--help"], gate.parent).stdout
+    return all(flag in help_text for flag in ("--landing", "--expected-ref", "--verdict-file"))
+
+
 def _v2_worker_commit(wt, rel, content, msg):
     _put(wt, rel, content)
     return _commit(wt, msg)
 
 
-def run_v2_arm(arm_name, arm_dir, scenario, work_root):
+def run_v2_arm(arm_name, arm_dir, scenario, work_root, profile=None):
     """Execute V2 (Original or Improved) protocol replay against real Git + real verification scripts."""
     arm_path = Path(arm_dir)
     repo = Path(work_root) / "repo"
@@ -241,8 +254,7 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root):
     wt_root = Path(work_root) / "wts"
     wt_root.mkdir(parents=True, exist_ok=True)
 
-    base_sha = setup_scenario_repo(repo, scenario)
-    base_ref = "main@%s" % base_sha
+    setup_scenario_repo(repo, scenario)
     rule_bytes, _, env = install_arm(arm_path, repo, home, with_runtime=False)
     # Commit installed rules so repo stays clean as baseline (just like live-graph.py).
     base_sha = _commit(repo, "Install Quintet rules")
@@ -254,9 +266,15 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root):
     chk_graph = str(scripts_dir / "check-graph.sh")
     chk_rec = str(scripts_dir / "check-recovery.py")
     v2_gate = scripts_dir / "v2-gate.py"
-    is_improved_v2 = (arm_name == "v2_low" and v2_gate.is_file())
+    is_improved_v2 = arm_name == "v2_low" and v2_gate.is_file()
+    canonical_landing = is_improved_v2 and supports_v2_landing(v2_gate)
+    single_stream_reviews = {}
 
     acc = ReplayAccounting(rule_bytes)
+    if profile:
+        if not is_improved_v2 or scenario in ("S3", "S4", "S5", "S6"):
+            profile.expected_databases.add("recovery.sqlite3")
+        profile.start()
     t0 = time.monotonic()
     redundant = 0
     stale_ev = 0
@@ -302,11 +320,14 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root):
         head = run_cmd(["git", "-C", str(wt), "rev-parse", "HEAD"]).stdout.strip()
         return "%s@%s" % (branch, head)
 
+    def gate_args(sid, wt, paths):
+        return [sys.executable, "-B", str(v2_gate), "verify-stream", "--stream", sid,
+                "--base", base_ref if canonical_landing else base_sha, "--worktree", str(wt),
+                *[arg for path in paths for arg in ("--write", path)]]
+
     def review(sid, wt, paths, command, reviewed_dir=None, upstream=None):
         if is_improved_v2:
-            argv = [sys.executable, "-B", str(v2_gate), "verify-stream", "--stream", sid,
-                    "--base", base_sha, "--worktree", str(wt)]
-            verification = run_cmd(argv + [arg for path in paths for arg in ("--write", path)])
+            verification = run_cmd(gate_args(sid, wt, paths))
             ref = json.loads(verification.stdout)["ref"]
         else:
             ref = observe_ref(wt)
@@ -319,6 +340,10 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root):
         )
         acc.add_simulated_worker_turn(command, text)
         if not ev_file.exists():
+            if canonical_landing:
+                verdict_file = Path(work_root) / ("vera-" + sid + ".txt")
+                verdict_file.write_text(text + "\n", encoding="utf-8")
+                single_stream_reviews[sid] = (wt, paths, ref, verdict_file)
             return ref
         if is_improved_v2:
             run_cmd([sys.executable, "-B", str(v2_gate), "record-verdict", "--evidence", str(ev_file),
@@ -329,6 +354,17 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root):
             ) + "".join("verified_against: %s\n" % binding for binding in bindings)
             ev_file.write_text("\n".join(records.values()), encoding="utf-8")
         return ref
+
+    def land_single(sid, head):
+        if canonical_landing:
+            wt, paths, expected_ref, verdict_file = single_stream_reviews[sid]
+            result = json.loads(run_cmd(gate_args(sid, wt, paths) + [
+                "--landing", "--expected-ref", expected_ref, "--verdict-file", str(verdict_file),
+            ]).stdout)
+            if result.get("landing") is not True or result["ref"] != expected_ref:
+                raise RuntimeError("canonical single-stream landing did not authorize %s" % expected_ref)
+            head = result["ref"].rsplit("@", 1)[1]
+        run_cmd(["git", "-C", str(repo), "branch", int_branch, head])
 
     def combine(inputs, expected_pass=True):
         graph("invalidate")
@@ -364,7 +400,7 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root):
         acc.record_turn("Felix finished; run ownership + vera", "check-ownership + vera")
         review("a", wt_a, ["a.py"], HIDDEN_PROBES[scenario])
         acc.record_turn("Land S1", "fast-forward integration/task")
-        run_cmd(["git", "-C", str(repo), "branch", int_branch, head_a])
+        land_single("a", head_a)
         accepted = _probe_hidden(repo, int_branch, scenario)
 
     elif scenario == "S2":
@@ -459,7 +495,7 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root):
         review("a", wt_a, ["a.py"], HIDDEN_PROBES[scenario])
         run_cmd([sys.executable, "-B", chk_rec, "--ledger", str(ledger), "finish", "a",
                  "--attempt", "1", "--result", "pass", "--evidence", "clean PASS"])
-        run_cmd(["git", "-C", str(repo), "branch", int_branch, ha])
+        land_single("a", ha)
         accepted = _probe_hidden(repo, int_branch, scenario)
 
     elif scenario == "S5":
@@ -483,7 +519,7 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root):
         review("a", wt_a, ["a.py"], HIDDEN_PROBES[scenario])
         run_cmd([sys.executable, "-B", chk_rec, "--ledger", str(ledger), "finish", "a",
                  "--attempt", "1", "--result", "pass", "--evidence", "re-verified PASS"])
-        run_cmd(["git", "-C", str(repo), "branch", int_branch, ha2])
+        land_single("a", ha2)
         accepted = _probe_hidden(repo, int_branch, scenario)
 
     elif scenario == "S6":
@@ -522,6 +558,8 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root):
         "scenario": scenario,
         "mode": "offline",
         "token_source": "offline_protocol_replay",
+        "single_stream_landing": ("canonical_v2_gate" if canonical_landing else "historical_replay")
+                                 if scenario in ("S1", "S4", "S5") else None,
         "rule_bytes": rule_bytes,
         "accepted": 1.0 if accepted else 0.0,
         "wall_latency_seconds": round(latency, 4),
@@ -559,7 +597,7 @@ API_PREFIXED = "def encode(n):\n    return '#' + str(n)\n"
 DECODE = "def decode(s):\n    assert s.startswith('#')\n    return int(s[1:])\n"
 
 
-def run_v3_arm(arm_dir, scenario, work_root):
+def run_v3_arm(arm_dir, scenario, work_root, profile=None):
     """Execute Improved V3 using real quintet-rt task CLI + real FakeAdapter in bwrap + real Git/gates."""
     arm_path = Path(arm_dir)
     repo = Path(work_root) / "repo"
@@ -582,6 +620,8 @@ def run_v3_arm(arm_dir, scenario, work_root):
     })
 
     acc = ReplayAccounting(rule_bytes)
+    if profile:
+        profile.start()
     t0 = time.monotonic()
     redundant = 0
     stale_ev = 0
@@ -739,10 +779,16 @@ def run_v3_arm(arm_dir, scenario, work_root):
 
     accepted = _probe_hidden(repo, "integration/task", scenario)
     latency = time.monotonic() - t0
+    if profile:
+        profile.expected_sessions = len(seen_sessions)
+        profile.expected_databases.add("task.sqlite3")
+        if scenario in ("S3", "S4", "S5", "S6"):
+            profile.expected_databases.add("recovery.sqlite3")
     metrics = acc.summary()
     metrics.update({
         "arm": "v3",
         "arm_status": "ready",
+        "single_stream_landing": "v3_task" if scenario in ("S1", "S4", "S5") else None,
         "scenario": scenario,
         "mode": "offline",
         "token_source": "offline_protocol_replay+fake_adapter_events",
@@ -780,6 +826,10 @@ def summarize_arms(trials):
 
 def render_markdown(doc):
     arms = list(doc["summary"].keys())
+    landing = {}
+    for trial in doc["trials"]:
+        if trial["single_stream_landing"]:
+            landing.setdefault(trial["arm"], set()).add(trial["single_stream_landing"])
     lines = [
         "# Quintet %s" % ("V3 Smoke Replay" if doc["scope"] == "v3_smoke" else "Three-Arm Offline Evaluation"),
         "",
@@ -789,6 +839,7 @@ def render_markdown(doc):
         "",
         *["- `%s` at `%s`%s" % (name, source["head"], " (working tree edits included)" if source["dirty"] else "")
           for name, source in doc["sources"].items()],
+        *["- `%s` single-stream landing `%s`" % (arm, ", ".join(sorted(modes))) for arm, modes in landing.items()],
         "",
         "| Metric | " + " | ".join(arms) + " |",
         "| --- | " + " | ".join(["---"] * len(arms)) + " |",
@@ -797,14 +848,14 @@ def render_markdown(doc):
         ("Arm status", "arm_status", "%s"),
         ("Rule bytes (CLAUDE.md)", "rule_bytes", "%.0f"),
         ("Accepted completion rate", "accepted", "%.2f"),
-        ("Coordination turns (mean)", "coordination_turns", "%.2f"),
+        ("Scripted coordination turns (mean)", "coordination_turns", "%.2f"),
         ("Replay input tokens (mean)", "replay_input_tokens", "%.0f"),
         ("Replay output tokens (mean)", "replay_output_tokens", "%.0f"),
         ("Replay cache tokens (mean)", "replay_cache_tokens", "%.0f"),
         ("Replay estimated cost USD (mean)", "replay_estimated_cost_usd", "%.5f"),
         ("Provider billed cost USD", "billed_cost_usd", "%.5f"),
         ("Wall-clock latency s (mean)", "wall_latency_seconds", "%.3f"),
-        ("Tool calls (mean)", "tool_calls", "%.2f"),
+        ("Scripted coordinator-facing tool calls (mean)", "tool_calls", "%.2f"),
         ("Redundant dispatches (mean)", "redundant_dispatches", "%.2f"),
         ("Ownership violations (mean)", "ownership_violations", "%.2f"),
         ("Stale evidence (mean)", "stale_evidence", "%.2f"),
@@ -816,11 +867,36 @@ def render_markdown(doc):
             val = doc["summary"][a].get(key)
             cells.append("n/a" if val is None else (fmt % val if not isinstance(val, str) else val))
         lines.append("| %s | %s |" % (label, " | ".join(cells)))
+    if doc.get("profile"):
+        lines += ["", "## Observed operations by trial", "", doc["profile"], "",
+                  "| Arm | Scenario | Repeat | Plain s | Traced s | Δ s | Driver launches | Host Python launches | Supervisor launches | Fake launches | Git invocations (sandbox) | SQLite begin/commit/rollback | Wait calls (s) | Broadcast calls (s) | Frames received |",
+                  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+
+        def with_detail(count, detail):
+            return "%s (%.6f)" % (count, detail) if detail is not None else count
+
+        for trial in doc["trials"]:
+            profile = trial["observed_operations"]
+            spawns, git, db, notify = (profile[k] for k in ("python_subprocess_launches", "git", "sqlite", "notifications"))
+            sqlite = "/".join(str(db[k]) for k in ("begins", "commits", "rollbacks")) if db["begins"] is not None else None
+            git_count = git["invocations"]
+            if git["sandbox_invocations"] is not None:
+                git_count = "%s (%s)" % (git_count, git["sandbox_invocations"])
+            cells = [trial["arm"], trial["scenario"], trial["repeat"], trial["wall_latency_seconds"],
+                     profile["traced_latency_seconds"], profile["tracer_delta_seconds"], spawns["driver"],
+                     spawns["host_python"], spawns["runtime_supervisor"], spawns["sandbox_fake"], git_count, sqlite,
+                     with_detail(notify["wait_calls"], notify["wait_elapsed_seconds"]),
+                     with_detail(notify["broadcast_calls"], notify["broadcast_elapsed_seconds"]), notify["received_frames"]]
+            lines.append("| " + " | ".join("n/a" if c is None else str(c) for c in cells) + " |")
+        for trial in doc["trials"]:
+            notes = trial["observed_operations"]["notes"]
+            if notes:
+                lines.append("\n- %s %s repeat %s: %s" % (trial["arm"], trial["scenario"], trial["repeat"], ", ".join(notes)))
     return "\n".join(lines) + "\n"
 
 
 def live_plan(args):
-    rng = random.Random(42)
+    rng = random.Random(args.seed)
     arms = ["v2_orig", "v2_low", "v3"]
     blocks = []
     for s in args.scenarios:
@@ -830,8 +906,19 @@ def live_plan(args):
             blocks.append({"scenario": s, "repeat": rep, "arm_order": order})
     return {
         "mode": "live-plan",
-        "design": "paired randomized block design (identical model, budget, timeout, no-web across all 3 arms)",
+        "status": "NOT RUN",
+        "design": "matched three-arm blocks by scenario and repeat, randomized arm order within each block",
+        "seed": args.seed,
+        "controls": {
+            "harness": matched_trials.HARNESS, "model": matched_trials.MODEL,
+            "role_models": dict.fromkeys(matched_trials.ROLES, matched_trials.MODEL),
+            "model_identity": "UNVERIFIED", "provider_billing": "UNVERIFIED", "readiness": "NOT RUN",
+            "timeout_seconds_per_trial": args.timeout, "web": False, "fresh_repository_and_home_per_arm": True,
+            "max_paid_spend_usd": 0,
+        },
         "scenarios": list(args.scenarios),
+        "case_briefs": {s: matched_trials.SCENARIO_BRIEFS[s] for s in args.scenarios},
+        "provider_telemetry": matched_trials.telemetry_schema(),
         "repeats_per_scenario": args.repeats,
         "total_trials": len(blocks) * 3,
         "arms": {"v2_orig": args.v2_orig, "v2_low": args.v2_low, "v3": args.v3},
@@ -869,24 +956,58 @@ def source_tree(binding, arm, smoke=False):
     return {"path": str(path), "head": head, "dirty": dirty}
 
 
+def profile_trial(runner, arm_args, work_dir):
+    with replay_profile.TrialProfile() as profile:
+        row = runner(*arm_args, work_dir / "traced", profile=profile)
+    return profile.result(), row
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--offline", action="store_true", help="run deterministic offline protocol-replay suite")
     mode.add_argument("--live-plan", action="store_true", help="emit paired randomized block live trial plan")
-    mode.add_argument("--live", action="store_true", help="show prerequisites for live trials")
+    mode.add_argument("--live", action="store_true", help="show prerequisites for externally run provider trials")
+    mode.add_argument("--prepare-live", action="store_true", help="create matched fixtures and command recipes without provider calls")
+    mode.add_argument("--judge-live", type=Path, metavar="TRIAL_DIR", help="check local trial artifacts")
+    mode.add_argument("--pi-usage", type=Path, metavar="JSONL", help="read provider telemetry from one saved Pi invocation")
     mode.add_argument("--smoke-v3", action="store_true", help="run V3 fixtures only, including working tree edits")
     ap.add_argument("--original-v2", "--v2-orig", dest="v2_orig", metavar="PATH@COMMIT")
     ap.add_argument("--improved-v2", "--v2-low", dest="v2_low", metavar="PATH@COMMIT")
     ap.add_argument("--v3", metavar="PATH@COMMIT", help="V3 checkout path only when using --smoke-v3")
+    ap.add_argument("--profile", action="store_true", help="pair each offline trial with an instrumented replay")
     ap.add_argument("--scenarios", nargs="+", default=list(SCENARIOS), choices=list(SCENARIOS))
     ap.add_argument("--repeats", type=int, default=1)
-    ap.add_argument("--out", type=Path, default=HERE / "results")
+    ap.add_argument("--out", type=Path)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--seed", type=int, default=42, help="matched live plan arm-order seed")
+    ap.add_argument("--model", choices=[matched_trials.MODEL], default=matched_trials.MODEL,
+                    help="fixed Pi model for matched trials")
+    ap.add_argument("--timeout", type=int, default=600, help="wall limit per matched trial, including resumes")
     args = ap.parse_args(argv)
     if args.repeats < 1:
         ap.error("--repeats must be positive")
+    if args.profile and (args.live or args.live_plan or args.prepare_live or args.judge_live or args.pi_usage):
+        ap.error("--profile requires an offline replay")
+    if args.timeout < 1:
+        ap.error("--timeout must be positive")
+    if args.prepare_live and not args.out:
+        ap.error("--prepare-live requires --out")
+    if (args.live_plan or args.prepare_live) and len(set(args.scenarios)) != len(args.scenarios):
+        ap.error("matched trial scenarios must be distinct")
 
+    if args.pi_usage or args.judge_live:
+        try:
+            if args.pi_usage:
+                result = matched_trials.pi_usage(args.pi_usage)
+            else:
+                result = matched_trials.score(args.judge_live, _git, _run, _probe_hidden)
+        except (OSError, ValueError, RuntimeError) as exc:
+            ap.error(str(exc))
+        print(json.dumps(result, indent=2, sort_keys=True))
+        if args.judge_live:
+            return int(not result["artifact_checks_pass"])
+        return int(result["model_identity"] == "MISMATCH")
     if args.live_plan:
         plan = live_plan(args)
         print(json.dumps(plan, indent=2, sort_keys=True))
@@ -895,9 +1016,11 @@ def main(argv=None):
     if args.live:
         print(json.dumps({
             "suite": "compare_v2_v3", "status": "NOT RUN",
-            "reason": "The paired live runner is unavailable. Use --live-plan to inspect the trial design.",
-            "prerequisites": ["three pinned sources", "authenticated harnesses on a matched model",
-                              "matched budget and timeout", "explicit live spend authorization", "provider usage capture"],
+            "reason": "Provider calls require an external operator. Use --live-plan or --prepare-live for the local workflow.",
+            "harness": matched_trials.HARNESS, "model": matched_trials.MODEL,
+            "model_identity": "UNVERIFIED", "provider_billing": "UNVERIFIED",
+            "prerequisites": ["three pinned sources", "explicit authorization to check readiness and run the free trial",
+                              "verified Pi group/free resolution and zero billing for every role", "provider usage capture"],
         }, sort_keys=True))
         return 0
 
@@ -910,6 +1033,17 @@ def main(argv=None):
         ap.error(str(exc))
     if len({source["head"] for source in sources.values()}) != len(sources):
         ap.error("each comparison arm needs a distinct commit")
+    if args.prepare_live:
+        out = args.out.resolve()
+        for path in (V3_ROOT, *(Path(source["path"]) for source in sources.values())):
+            if out == path or path in out.parents:
+                ap.error("--prepare-live output must be outside all checkouts")
+        try:
+            manifest = matched_trials.prepare(live_plan(args), sources, out, setup_scenario_repo)
+        except (OSError, ValueError, RuntimeError) as exc:
+            ap.error(str(exc))
+        print(json.dumps(manifest, indent=2, sort_keys=True))
+        return 0
     trials = []
 
     with tempfile.TemporaryDirectory(prefix="qbench-") as tmp:
@@ -918,11 +1052,22 @@ def main(argv=None):
                 for arm_name, source in sources.items():
                     arm_dir = source["path"]
                     wdir = Path(tmp) / ("r%d-%s-%s" % (rep, s, arm_name))
-                    wdir.mkdir(parents=True, exist_ok=True)
-                    if arm_name == "v3":
-                        row = run_v3_arm(arm_dir, s, wdir)
-                    else:
-                        row = run_v2_arm(arm_name, arm_dir, s, wdir)
+                    runner = run_v3_arm if arm_name == "v3" else run_v2_arm
+                    arm_args = (arm_dir, s) if arm_name == "v3" else (arm_name, arm_dir, s)
+                    if args.profile and rep % 2:
+                        profile, traced = profile_trial(runner, arm_args, wdir)
+                    row = runner(*arm_args, wdir / "plain" if args.profile else wdir)
+                    if args.profile:
+                        if rep % 2 == 0:
+                            profile, traced = profile_trial(runner, arm_args, wdir)
+                        profile["traced_latency_seconds"] = traced["wall_latency_seconds"]
+                        profile["tracer_delta_seconds"] = round(traced["wall_latency_seconds"] - row["wall_latency_seconds"], 4)
+                        profile["traced_first"] = bool(rep % 2)
+                        for k in ("accepted", "coordination_turns", "tool_calls", "ownership_violations", "stale_evidence"):
+                            if row[k] != traced[k]:
+                                profile["status"] = "incomplete"
+                                profile["notes"].append("instrumented replay changed %s" % k)
+                        row["observed_operations"] = profile
                     row["repeat"] = rep + 1
                     trials.append(row)
 
@@ -947,8 +1092,13 @@ def main(argv=None):
         "summary": summary,
         "trials": trials,
     }
-    args.out.mkdir(parents=True, exist_ok=True)
-    base = args.out / ("compare-offline-%s" % stamp)
+    if args.profile:
+        doc["profile"] = ("Observer counts from a separate replay per trial. Python launches and Git events may overlap. "
+                          "Per-trial traced and plain durations include the same scenario steps. "
+                          "Their difference includes probe overhead and local timing variation.")
+    out = args.out or HERE / "results"
+    out.mkdir(parents=True, exist_ok=True)
+    base = out / ("compare-%s-%s" % ("profile" if args.profile else "offline", stamp))
     (base.with_suffix(".json")).write_text(json.dumps(doc, indent=2, sort_keys=True), encoding="utf-8")
     md = render_markdown(doc)
     (base.with_suffix(".md")).write_text(md, encoding="utf-8")
@@ -957,7 +1107,8 @@ def main(argv=None):
     else:
         print(md)
         print("wrote %s.{json,md}" % base)
-    all_ok = all(r["accepted"] == 1.0 for r in trials)
+    all_ok = all(r["accepted"] == 1.0 and (not args.profile or r["observed_operations"]["status"] == "observed")
+                 for r in trials)
     return 0 if all_ok else 1
 
 

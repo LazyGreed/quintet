@@ -185,6 +185,13 @@ The full list, with reasons, is in
 | CI with a real `bwrap` | `NOT RUN` |
 | Byte-for-byte compatibility of native-only Pi installs with the pre-runtime installer | `NOT RUN` |
 
+The three-arm provider trial is also `NOT RUN`. Pi `group/free` is the required
+model for every arm. Model identity in coordinator and worker environments, account
+readiness, and provider billing are unverified. In the offline profiler,
+subprocess totals cover the instrumented launch points. Shell descendants that do
+not run traced Git or Python remain outside the count. See the
+[measurement and trial protocol](runtime-testing-and-benchmarks.md#profile-a-replay).
+
 ## Related
 
 - [Evidence labels](evidence-labels.md)

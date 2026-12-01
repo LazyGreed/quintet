@@ -1716,6 +1716,19 @@ rt_inst() {
   "$root/install.sh" --no-tui --no-web "$@" > "$tmp/rt-out" 2> "$tmp/rt-err" || rt_rc=$?
 }
 rt_runtime_block_count() { grep -Fxc '## Runtime' "$1" || true; }
+assert_routed_workflow() {
+  local file="$1" refs="$2"
+  grep -Fqx '## Workflow v2' "$file"
+  grep -Fq "($refs/v2.md)" "$file"
+  grep -Fq "($refs/workflow.md)" "$file"
+  cmp -- "$root/workflows/v2.md" "${file%/*}/$refs/v2.md"
+  grep -Fqx '### v2 recovery' "${file%/*}/$refs/workflow.md"
+  for rule in 'task submit' 'task run' 'task attach' 'task retry' 'task resume' 'task land' \
+      'WRITE OWNERSHIP' 'VERIFIED_AGAINST' 'INTEGRATION_REF' 'INPUT_REFS' 'independent read-only Vera' 'native approval'; do
+    grep -Fq "$rule" "$file"
+  done
+  assert_absent 'QUINTET ROUTED WORKFLOW\|QUINTET WORKFLOW' "$file"
+}
 rt_data() { printf '%s' "$XDG_DATA_HOME/quintet"; }
 
 # Help documents every new option and variable.
@@ -2013,37 +2026,44 @@ for sc in project global; do
   grep -Fq 'ROUTING felix harness=pi route=runtime access=write' "$tmp/rt-out"
   grep -Fq 'ROUTING vera harness=claude route=runtime access=read-only' "$tmp/rt-out"
   [[ -x "$XDG_DATA_HOME/quintet/runtime/quintet-rt" ]]
-  # The base rules (no runtime) stay within the budget with room for the section: nothing was cut.
+  assert_routed_workflow "$rt_rules" ../skills/verification/references
   rt_fresh
   rt_scope_args=(--scope "$sc"); [[ "$sc" != project ]] || rt_scope_args+=(--target "$rt_proj")
   rt_inst --harness antigravity "${rt_scope_args[@]}"
   [[ "$rt_rc" -eq 0 ]]
   if [[ "$sc" == project ]]; then rt_plain="$rt_proj/.agents/rules/AGENTS.md"; else rt_plain="$HOME/.gemini/config/plugins/quintet/rules/AGENTS.md"; fi
   [[ "$(rt_runtime_block_count "$rt_plain")" -eq 0 ]]
-  [[ "$(wc -c < "$rt_rules")" -gt "$(wc -c < "$rt_plain")" ]]
-  # With the section removed, the routed file equals the plain one: the base text is unchanged.
-  awk '$0 == "## Runtime" { skip = 2; next } skip > 0 { skip--; next } { print }' "$rt_rules" | cmp -s - "$rt_plain" ||
-    { echo "runtime install changed base antigravity rules ($sc)" >&2; exit 1; }
+  assert_workflow v2 "$rt_plain"
+  [[ "$(wc -c < "$rt_rules")" -lt "$(wc -c < "$rt_plain")" ]]
 done
 # One case per coordinator harness: only its instruction file gets the section, within every budget.
 rt_cases=(
-  "pi|--harness pi --scope project|AGENTS.md|--felix claude --vera codex --iris agy"
-  "claude|--harness claude --scope project|CLAUDE.md|--felix codex --vera pi --nora agy"
-  "codex|--harness codex --scope project|AGENTS.md|--felix agy --vera claude --iris pi"
-  "agy|--harness antigravity --scope project|.agents/rules/AGENTS.md|--felix codex --vera pi --iris claude --nora codex"
+  "pi|pi|AGENTS.md|.pi/skills|--felix claude --vera codex --iris agy"
+  "claude|claude|CLAUDE.md|.claude/skills|--felix codex --vera pi --nora agy"
+  "codex|codex|AGENTS.md|.agents/skills|--felix agy --vera claude --iris pi"
+  "agy|antigravity|.agents/rules/AGENTS.md|../skills|--felix codex --vera pi --iris claude --nora codex"
 )
 for entry in "${rt_cases[@]}"; do
-  IFS='|' read -r coord base file extra <<< "$entry"
+  IFS='|' read -r coord harness file skills extra <<< "$entry"
   rt_fresh
   # shellcheck disable=SC2086
-  rt_inst $base --target "$rt_proj" --coordinator "$coord" $extra
+  rt_inst --harness "$harness" --scope project --target "$rt_proj" --coordinator "$coord" $extra
   [[ "$rt_rc" -eq 0 ]] || { cat "$tmp/rt-err" >&2; exit 1; }
   grep -Fqx 'DONE' "$tmp/rt-out"
   [[ "$(rt_runtime_block_count "$rt_proj/$file")" -eq 1 ]]
   grep -Fq 'route: runtime' "$rt_proj/$file"
   [[ "$(grep -rlFx '## Runtime' "$rt_proj" | wc -l)" -eq 1 ]]
-  case "$coord" in codex) [[ "$(wc -c < "$rt_proj/$file")" -le 32768 ]] ;; agy) [[ "$(wc -c < "$rt_proj/$file")" -le "$rt_agy_cap" ]] ;; esac
+  assert_routed_workflow "$rt_proj/$file" "$skills/verification/references"
+  routed_bytes="$(wc -c < "$rt_proj/$file")"
+  case "$coord" in codex) [[ "$routed_bytes" -le 32768 ]] ;; agy) [[ "$routed_bytes" -le "$rt_agy_cap" ]] ;; esac
   [[ -x "$XDG_DATA_HOME/quintet/runtime/quintet-rt" && "$(find "$rt_proj/.quintet" -type f | wc -l)" -eq 1 ]]
+  rt_fresh
+  rt_inst --harness "$harness" --scope project --target "$rt_proj" --workflow v2
+  [[ "$rt_rc" -eq 0 ]]
+  assert_workflow v2 "$rt_proj/$file"
+  plain_bytes="$(wc -c < "$rt_proj/$file")"
+  [[ "$routed_bytes" -lt "$plain_bytes" ]]
+  printf 'RULE_BYTES %s native_v2=%d routed_v3=%d\n' "$coord" "$plain_bytes" "$routed_bytes"
 done
 # Both scopes share one copy of the code: removing one scope keeps it, the last removal deletes it.
 rt_fresh
