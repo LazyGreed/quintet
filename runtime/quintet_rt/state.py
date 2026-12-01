@@ -1,5 +1,6 @@
 """Session store: per-project 0700 state dir, atomic session.json, flock leases, pid identity tokens."""
 import contextlib
+import contextvars
 import fcntl
 import hashlib
 import json
@@ -13,6 +14,7 @@ from .events import TERMINAL
 from .policy import Blocked
 
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
+ADVANCE_FDS = contextvars.ContextVar("advance_fds", default=())
 
 
 def digest(text):
@@ -62,9 +64,19 @@ def file_guard(path):
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        yield fd
     finally:
         os.close(fd)
+
+
+@contextlib.contextmanager
+def advance_guard(path):
+    with file_guard(path) as fd:
+        token = ADVANCE_FDS.set((fd,))
+        try:
+            yield
+        finally:
+            ADVANCE_FDS.reset(token)
 
 
 def acquire_lease(path, label, sid):
@@ -103,11 +115,26 @@ class Store:
 
     def create(self, sid, meta, prompt):
         d = self.sdir(sid)
-        os.mkdir(d, 0o700)
-        fd = os.open(os.path.join(d, "prompt.txt"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        if meta.get("operation"):
+            # The caller serializes creation and has already checked for committed metadata.
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        else:
+            os.mkdir(d, 0o700)
+        path = os.path.join(d, "prompt.txt")
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(prompt)
+        os.replace(tmp, path)
         self.write(sid, meta)
+
+    def launch_busy(self, sid):
+        try:
+            fd = self.lease("launch-" + sid, sid)
+        except Blocked:
+            return True
+        os.close(fd)
+        return False
 
     def read(self, sid):
         try:

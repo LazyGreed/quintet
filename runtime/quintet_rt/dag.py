@@ -268,7 +268,7 @@ def _task_lock(store, tid):
     tdir = _task_dir(store, tid)
     if not os.path.isfile(os.path.join(tdir, "task.sqlite3")):
         raise ValueError("unknown task %r" % tid)
-    return state.file_guard(os.path.join(tdir, "advance.lock"))
+    return state.advance_guard(os.path.join(tdir, "advance.lock"))
 
 
 def _sha_matches(expected, observed, repo=None):
@@ -338,7 +338,7 @@ def _build_handoff(doc, stream_id, stage):
     base_ref = doc["base"]["ref"]
     if stage == "combined":
         integration = doc.get("integration")
-        if not integration or not integration["input_refs"]:
+        if not integration or integration["status"] not in ("prepared", "PASS") or not integration["input_refs"]:
             raise ValueError("prepare the integration checkout with task land first")
         inputs = []
         for sid in doc["order"]:
@@ -444,6 +444,45 @@ def _check_committed_ownership(script, stream, base, head, require_changes=False
     return result, observed
 
 
+def _ownership_script(doc):
+    return gates.find_script("check-ownership.sh", project=doc["project"], quintet_root=doc["quintet_root"])
+
+
+def _check_stream_history(doc, stream, head):
+    base = doc["base"]["sha"]
+    script = _ownership_script(doc)
+    result, observed = _check_committed_ownership(script, stream, base, head, require_changes=True)
+    checks = [observed]
+    if not result["ok"]:
+        raise RuntimeError("ownership check failed: %s" % (result["stderr"] or result["stdout"]))
+    _, history, _ = worktrees.git(stream["worktree"], "rev-list", "--parents", "--topo-order", base + ".." + head, "--")
+    current = head
+    for row in history.splitlines():
+        parts = row.split()
+        if len(parts) != 2 or parts[0] != current:
+            raise RuntimeError("stream %s requires linear history without merge commits above BASE" % stream["id"])
+        commit, parent = parts
+        if (parent, commit) != (base, head):
+            result, observed = _check_committed_ownership(script, stream, parent, commit)
+            if not result["ok"]:
+                raise RuntimeError("ownership check failed at commit %s: %s" % (
+                    commit[:12], result["stderr"] or result["stdout"]))
+            checks.append(observed)
+        current = parent
+    if current != base:
+        raise RuntimeError("stream %s ownership history does not reach BASE" % stream["id"])
+    return checks
+
+
+def _bound_stream_checkout(doc, stream):
+    info = worktrees.check_stream_worktree(stream["worktree"], doc["base"], stream["branch"])
+    gates.require_clean_checkout(_ownership_script(doc), info)
+    if not _ref_matches(stream.get("ref"), info["branch"], info["head"], doc["repo"]):
+        raise RuntimeError("stream %s checkout changed (expected %s, current %s)" % (
+            stream["id"], stream.get("ref"), info["ref"]))
+    return info
+
+
 def _process_felix_completion(doc, tstore, sid, attempt, session_id, status, result_text):
     s = doc["streams"][sid]
     s.pop("ownership_evidence", None)
@@ -470,70 +509,19 @@ def _process_felix_completion(doc, tstore, sid, attempt, session_id, status, res
     s["head"] = info["head"]
     s["result_text"] = result_text
 
-    own_script = gates.find_script("check-ownership.sh", project=doc["project"], quintet_root=doc["quintet_root"])
-    if not info["clean"]:
-        # Still run check-ownership --worktree so exact violations are captured before failing.
-        own_wt = gates.run_check_ownership(own_script, base_sha, s["write"], worktree=s["worktree"])
-        detail = "worktree dirty after felix exit"
-        if not own_wt["ok"]:
-            detail += ": " + (own_wt["stderr"] or own_wt["stdout"])
-        s["state"] = "ownership_failed"
-        s["last_error"] = detail
-        tstore.record_failure(
-            sid, detail, ["dirty_worktree" if own_wt["ok"] else "ownership_violation"],
-            session_id=session_id, ref=info["ref"], base_sha=base_sha,
-        )
+    try:
+        worktrees.pin_base(doc["repo"], doc["base"]["ref"])
+        gates.require_clean_checkout(_ownership_script(doc), info)
+        if info["head"] == base_sha:
+            raise RuntimeError("no commits produced above BASE %s" % base_sha[:12])
+        checks = _check_stream_history(doc, s, info["head"])
+    except (RuntimeError, ValueError, OSError) as exc:
+        detail = str(exc)
+        s.update(state="ownership_failed", last_error=detail)
+        tstore.record_failure(sid, detail, ["ownership_violation"], session_id=session_id,
+                              ref=info["ref"], base_sha=base_sha)
         tstore.update_attempt(sid, attempt, "failed", ref=info["ref"], detail=detail)
         return
-
-    if info["head"] == base_sha:
-        detail = "no commits produced above BASE %s" % base_sha[:12]
-        s["state"] = "ownership_failed"
-        s["last_error"] = detail
-        tstore.record_failure(sid, detail, ["no_changes"], session_id=session_id, ref=info["ref"], base_sha=base_sha)
-        tstore.update_attempt(sid, attempt, "failed", ref=info["ref"], detail=detail)
-        return
-
-    own_res, observed = _check_committed_ownership(own_script, s, base_sha, info["head"], require_changes=True)
-    checks = [observed]
-    if not own_res["ok"]:
-        detail = "ownership check failed: %s" % (own_res["stderr"] or own_res["stdout"])
-        s["state"] = "ownership_failed"
-        s["last_error"] = detail
-        tstore.record_failure(
-            sid, detail, ["ownership_violation"], session_id=session_id, ref=info["ref"], base_sha=base_sha
-        )
-        tstore.update_attempt(sid, attempt, "failed", ref=info["ref"], detail=detail)
-        return
-
-    # Also verify each commit in range in DAG mode (matching check-graph.sh check_owned_patch).
-    rc, rev_out, _ = worktrees.git(s["worktree"], "rev-list", "--parents", "--topo-order",
-                                   "%s..%s" % (base_sha, info["head"]), check=False)
-    if rc != 0:
-        raise RuntimeError("cannot list commits above BASE for %s" % sid)
-    else:
-        for row in rev_out.splitlines():
-            parts = row.split()
-            if len(parts) != 2:
-                detail = "merge commits above BASE are disallowed in stream %s" % sid
-                s["state"] = "ownership_failed"
-                s["last_error"] = detail
-                tstore.record_failure(sid, detail, ["merge_commit_disallowed"], session_id=session_id,
-                                      ref=info["ref"], base_sha=base_sha)
-                tstore.update_attempt(sid, attempt, "failed", ref=info["ref"], detail=detail)
-                return
-            csha, psha = parts
-            if psha != base_sha or csha != info["head"]:
-                cres, observed = _check_committed_ownership(own_script, s, psha, csha)
-                if not cres["ok"]:
-                    detail = "ownership check failed at commit %s: %s" % (csha[:12], cres["stderr"] or cres["stdout"])
-                    s["state"] = "ownership_failed"
-                    s["last_error"] = detail
-                    tstore.record_failure(sid, detail, ["ownership_violation"], session_id=session_id,
-                                          ref=info["ref"], base_sha=base_sha)
-                    tstore.update_attempt(sid, attempt, "failed", ref=info["ref"], detail=detail)
-                    return
-                checks.append(observed)
 
     s["ownership_evidence"] = {"ref": info["ref"], "base": base_sha, "checks": checks}
     tstore.update_attempt(sid, attempt, "completed", ref=info["ref"], detail="ownership PASS")
@@ -558,12 +546,15 @@ def _process_vera_completion(doc, tstore, sid, attempt, session_id, status, resu
     s = doc["streams"][sid]
     base_sha = doc["base"]["sha"]
 
-    if not snap_path or not os.path.isfile(snap_path):
-        raise RuntimeError("missing read-only snapshot for Vera on %s" % sid)
-    ro_script = gates.find_script("check-readonly.sh", project=doc["project"], quintet_root=doc["quintet_root"])
-    ro_res = gates.run_readonly_verify(ro_script, snap_path, review_worktree or s["worktree"])
-    if not ro_res["ok"]:
-        detail = "readonly violation during vera: %s" % (ro_res["stderr"] or ro_res["stdout"])
+    try:
+        if not snap_path or not os.path.isfile(snap_path):
+            raise RuntimeError("missing read-only snapshot for Vera on %s" % sid)
+        ro_script = gates.find_script("check-readonly.sh", project=doc["project"], quintet_root=doc["quintet_root"])
+        ro_res = gates.run_readonly_verify(ro_script, snap_path, review_worktree or s["worktree"])
+        if not ro_res["ok"]:
+            raise RuntimeError(ro_res["stderr"] or ro_res["stdout"])
+    except (RuntimeError, OSError) as exc:
+        detail = "readonly verification failed during Vera: %s" % exc
         s["state"] = "failed"
         s["evidence_status"] = "FAIL"
         s["last_error"] = detail
@@ -582,17 +573,18 @@ def _process_vera_completion(doc, tstore, sid, attempt, session_id, status, resu
         tstore.update_attempt(sid, attempt, "failed", ref=s.get("ref"), detail=detail)
         return
 
-    info = worktrees.checkout_info(s["worktree"])
-    if not info["clean"] or info["ref"] != s.get("ref"):
-        detail = "stream %s checkout mutated during or after vera (expected %s, got %s)" % (
-            sid, s.get("ref"), info["ref"]
-        )
-        s["state"] = "failed"
-        s["evidence_status"] = "FAIL"
-        s["last_error"] = detail
+    try:
+        worktrees.pin_base(doc["repo"], doc["base"]["ref"])
+        info = _bound_stream_checkout(doc, s)
+        _check_stream_history(doc, s, info["head"])
+        if review_worktree and review_worktree != s["worktree"]:
+            gates.require_clean_checkout(_ownership_script(doc), worktrees.checkout_info(review_worktree))
+    except (RuntimeError, ValueError, OSError, policy.Blocked) as exc:
+        detail = str(exc)
+        s.update(state="failed", evidence_status="FAIL", last_error=detail)
         tstore.record_failure(sid, detail, ["stale_checkout"], session_id=session_id,
-                              ref=info["ref"], base_sha=base_sha)
-        tstore.update_attempt(sid, attempt, "failed", ref=info["ref"], detail=detail)
+                              ref=s["ref"], base_sha=base_sha)
+        tstore.update_attempt(sid, attempt, "failed", ref=s["ref"], detail=detail)
         return
 
     parsed = gates.parse_stream_verdict(result_text, expected_stream=sid)
@@ -682,15 +674,11 @@ def _reconcile_active_sessions(store, doc, tstore):
     for sid in doc["order"]:
         s = doc["streams"][sid]
         act = s.get("active_session")
-        if not act or not act.get("session_id"):
+        if not act or not act.get("session_id") or act.get("dispatch_pending"):
             continue
         sess_id = act["session_id"]
         if not os.path.isfile(store.path(sess_id, "session.json")):
-            s["active_session"] = None
-            s["state"] = "stale" if act["stage"] == "vera" else "failed"
-            s["last_error"] = "interrupted before starting session %s" % sess_id
-            tstore.abandon_recovery_attempt(sid, s["last_error"])
-            tstore.update_attempt(sid, act["attempt"], "abandoned", detail=s["last_error"])
+            _fail_dispatch(doc, tstore, s, act, "missing session %s after dispatch" % sess_id, "session_missing")
             changed = True
             continue
         supervisor.reconcile_one(store, sess_id)
@@ -698,18 +686,30 @@ def _reconcile_active_sessions(store, doc, tstore):
         if meta["status"] not in events.TERMINAL:
             continue
         evs = events.read_events(store.path(sess_id, "events.jsonl"))
-        fins = [e for e in evs if e["type"] == "session.finished"]
-        rtext = fins[-1]["result_text"] if fins else ""
-        s["active_session"] = None
-        if act["stage"] == "felix":
-            _process_felix_completion(doc, tstore, sid, act["attempt"], sess_id, meta["status"], rtext)
-        else:
-            _process_vera_completion(
-                doc, tstore, sid, act["attempt"], sess_id, meta["status"], rtext,
-                snap_path=act.get("snap_path"), review_worktree=act.get("review_worktree"),
-            )
+        fin = evs[-1] if evs and evs[-1]["type"] == "session.finished" else None
+        status = meta["status"] if fin and fin["status"] == meta["status"] else "crashed"
+        rtext = fin["result_text"] if fin else ""
+        with tstore.publish(doc) as outcome:
+            s["active_session"] = None
+            if act["stage"] == "felix":
+                _process_felix_completion(doc, outcome, sid, act["attempt"], sess_id, status, rtext)
+            else:
+                _process_vera_completion(
+                    doc, outcome, sid, act["attempt"], sess_id, status, rtext,
+                    snap_path=act.get("snap_path"), review_worktree=act.get("review_worktree"),
+                )
         changed = True
     return changed
+
+
+def _publish_dispatch(doc, tstore, stream):
+    act = stream["active_session"]
+    del act["dispatch_pending"]
+    if act["session_id"]:
+        stream["sessions"].append(act["session_id"])
+    else:
+        stream["state"] = act["stage"] + "_awaiting_native"
+    tstore.save_task(doc["tid"], doc)
 
 
 def _upstream_ids(doc, stream):
@@ -740,46 +740,73 @@ def _dispatch_stage(store, cfg, doc, tstore, tdir, sid, stage):
     if not native and config.route(cfg, stage) != "runtime":
         raise policy.Blocked("role %s has no runtime binding" % stage)
     sess_id = None if native else state.new_id()
-    att, _ = tstore.begin_recovery_attempt(
-        sid, "edit" if stage == "felix" else "recheck", "%s dispatch" % stage,
-        session_id=sess_id, role=stage, stage=stage, ref=s.get("ref"), base_sha=doc["base"]["sha"],
-    )
-    act = {"session_id": sess_id, "role": stage, "stage": stage, "attempt": att,
-           "snap_path": None, "review_worktree": None}
+    att = tstore.next_binding_attempt(sid)
+    s["active_session"] = {"session_id": sess_id, "role": stage, "stage": stage, "attempt": att,
+                           "snap_path": None, "review_worktree": None, "dispatch_pending": True,
+                           "timestamp": int(time.time())}
+    s["state"] = stage + "_running"
     if stage == "vera":
-        try:
-            s["pending_verified_against"] = _verified_against_snapshot(doc, s)
+        s["pending_verified_against"] = _verified_against_snapshot(doc, s)
+    tstore.save_task(doc["tid"], doc)
+    return _continue_dispatch(store, cfg, doc, tstore, tdir, sid)
+
+
+def _continue_dispatch(store, cfg, doc, tstore, tdir, sid):
+    s = doc["streams"][sid]
+    act = s["active_session"]
+    stage, att, sess_id = act["stage"], act["attempt"], act["session_id"]
+    try:
+        tstore.reserve_attempt(sid, att, "edit" if stage == "felix" else "recheck", "%s dispatch" % stage,
+                               sess_id, stage, stage, s.get("ref"), doc["base"]["sha"])
+    except recovery.RecoveryBlocked as exc:
+        s.update(active_session=None, state="blocked", last_error=str(exc))
+        tstore.save_task(doc["tid"], doc)
+        return None
+    failure = "review_preparation"
+    try:
+        if stage == "vera" and act["snap_path"] is None:
+            worktrees.pin_base(doc["repo"], doc["base"]["ref"])
+            info = _bound_stream_checkout(doc, s)
+            _check_stream_history(doc, s, info["head"])
             upstream = _upstream_ids(doc, s)
             cwd = s["worktree"]
             if upstream:
+                _require_gate(_graph_gate(doc, tdir, "ready", sid=sid), "ready")
                 entries = [_entry(doc, k) for k in doc["order"] if k in upstream or k == sid]
-                cwd = worktrees.create_review_trial(
-                    doc["repo"], doc["worktree_root"], doc["tid"], sid, att, doc["base"]["sha"], entries,
-                )
+                if not _ref_maps_match(s["pending_verified_against"], _verified_against_snapshot(doc, s), doc["repo"]):
+                    raise RuntimeError("upstream refs changed before preparing review trial")
+                if not act.get("review_candidate"):
+                    act["review_candidate"] = worktrees.integration_candidate(
+                        doc["repo"], doc["base"]["sha"], entries, "%s/%s/%d" % (doc["tid"], sid, att), act["timestamp"],
+                    )
+                    worktrees.check_integration_assembly(doc["repo"], doc["base"]["sha"],
+                                                         act["review_candidate"], [e["head"] for e in entries])
+                    tstore.save_task(doc["tid"], doc)
+                info = worktrees.create_review_trial(doc["base"], doc["worktree_root"], doc["tid"], sid, att,
+                                                     act["review_candidate"])
+                cwd = info["worktree"]
+            gates.require_clean_checkout(_ownership_script(doc), info)
             act["review_worktree"] = cwd
             act["snap_path"] = _snapshot(doc, tdir, "%s-%d" % (sid, att), cwd)
-        except (ValueError, RuntimeError, OSError) as exc:
-            _fail_dispatch(doc, tstore, s, act, str(exc), "review_preparation")
-            return None
-    s["active_session"] = act
-    s["state"] = stage + ("_awaiting_native" if native else "_running")
-    if sess_id:
-        s["sessions"].append(sess_id)
-    tstore.save_task(doc["tid"], doc)
-    if native:
-        return None
-
-    owned = s["write"] if stage == "felix" else ()
-    brief = _build_handoff(doc, sid, stage)
-    prompt = supervisor_prompt(doc["quintet_root"], stage, config.ACCESS[stage], sid, owned, brief)
-    try:
-        supervisor.start_session(
-            store, stage, cfg["agents"][stage], act["review_worktree"] or s["worktree"], prompt,
-            stream=sid, timeout=doc["timeout"], owned=owned, accounts=config.account_dirs(cfg), session_id=sess_id,
-        )
+            tstore.save_task(doc["tid"], doc)
+        if sess_id:
+            failure = "dispatch_failed"
+            cwd = act["review_worktree"] or s["worktree"]
+            operation = "%s/%s/%d" % (doc["tid"], sid, att)
+            if not supervisor.adopt_session(store, sess_id, operation, stage, cwd, sid):
+                if config.route(cfg, stage) != "runtime":
+                    raise policy.Blocked("role %s has no runtime binding" % stage)
+                owned = s["write"] if stage == "felix" else ()
+                prompt = supervisor_prompt(doc["quintet_root"], stage, config.ACCESS[stage], sid, owned,
+                                           _build_handoff(doc, sid, stage))
+                supervisor.start_session(
+                    store, stage, cfg["agents"][stage], cwd, prompt, stream=sid, timeout=doc["timeout"],
+                    owned=owned, accounts=config.account_dirs(cfg), session_id=sess_id, operation=operation,
+                )
     except (policy.Blocked, config.ConfigError, OSError, ValueError, RuntimeError) as exc:
-        _fail_dispatch(doc, tstore, s, act, str(exc), "dispatch_failed")
+        _fail_dispatch(doc, tstore, s, act, str(exc), failure)
         return None
+    _publish_dispatch(doc, tstore, s)
     return sess_id
 
 
@@ -793,15 +820,11 @@ def _snapshot(doc, tdir, label, cwd):
 
 
 def _fail_dispatch(doc, tstore, stream, act, detail, failure):
-    stream["active_session"] = None
-    stream["state"] = "blocked"
-    stream["last_error"] = detail
-    if act["session_id"] in stream["sessions"]:
-        stream["sessions"].remove(act["session_id"])
-    tstore.record_failure(stream["id"], detail, [failure], session_id=act["session_id"],
-                          ref=stream["ref"], base_sha=doc["base"]["sha"])
-    tstore.update_attempt(stream["id"], act["attempt"], "failed", detail=detail)
-    tstore.save_task(doc["tid"], doc)
+    with tstore.publish(doc) as outcome:
+        stream.update(active_session=None, state="blocked", last_error=detail)
+        outcome.record_failure(stream["id"], detail, [failure], session_id=act["session_id"],
+                               ref=stream["ref"], base_sha=doc["base"]["sha"])
+        outcome.update_attempt(stream["id"], act["attempt"], "failed", detail=detail)
 
 
 def supervisor_prompt(root, role, access, stream, owned, brief):
@@ -839,7 +862,7 @@ def _native_handoffs(doc):
     for sid in doc["order"]:
         s = doc["streams"][sid]
         act = s.get("active_session")
-        if not act or act["session_id"]:
+        if not act or act["session_id"] or act.get("dispatch_pending"):
             continue
         stage = act["stage"]
         handoffs.append({
@@ -856,7 +879,7 @@ def step_task(store, cfg, tid, wait=False, timeout=None, auto_retry=True):
     dispatched = []
     with _task_lock(store, tid):
         doc, tstore, tdir = _load(store, tid)
-        _reconcile_task(store, doc, tstore)
+        dispatched.extend(_reconcile_task(store, doc, tstore, cfg=cfg, continue_dispatch=True))
         scopes = tstore.recovery_status()["scopes"]
         for sid in doc["order"]:
             s = doc["streams"][sid]
@@ -879,7 +902,7 @@ def step_task(store, cfg, tid, wait=False, timeout=None, auto_retry=True):
                 dispatched.append({"stream": sid, "stage": stage, "session": sess})
         out = _save_summary(doc, tstore, auto_retry=auto_retry)
         active_ids = [act["session_id"] for s in doc["streams"].values()
-                      for act in [s.get("active_session")] if act and act["session_id"]]
+                      for act in [s.get("active_session")] if act and act["session_id"] and not act.get("dispatch_pending")]
     if wait and active_ids:
         notify.wait_sessions(store, active_ids, any_mode=True, timeout=timeout, reconcile_fn=supervisor.reconcile_one)
         out = status_task(store, tid, auto_retry=auto_retry)
@@ -890,9 +913,14 @@ def step_task(store, cfg, tid, wait=False, timeout=None, auto_retry=True):
 def _refresh_task_status(doc, scopes=None, auto_retry=False):
     streams = list(doc["streams"].values())
     states = {s["state"] for s in streams}
+    integration = doc.get("integration") or {}
     if states == {"verified"}:
-        integration = doc.get("integration") or {}
-        doc["status"] = {"PASS": "landed", "prepared": "awaiting_combined"}.get(integration.get("status"), "verified")
+        if integration.get("status") == "FAIL":
+            ledger = (scopes or {}).get("integration", {})
+            doc["status"] = "failed" if ledger.get("state") == "ready" else "blocked"
+        else:
+            doc["status"] = {"PASS": "landed", "prepared": "awaiting_combined",
+                             "assembling": "assembling"}.get(integration.get("status"), "verified")
     elif states & {"felix_running", "vera_running"} or any(
         _next_stage(doc, s, scopes or {}, auto_retry) for s in streams
     ):
@@ -926,9 +954,9 @@ def run_task(store, cfg, tid, timeout=None, land=False, auto_retry=True, cleanup
             res["timed_out"] = True
             return res
         res = step_task(store, cfg, tid, wait=True, timeout=left, auto_retry=auto_retry)
+        if land and res["status"] in ("verified", "assembling"):
+            return land_task(store, cfg, tid, cleanup=cleanup)
         if res["status"] == "verified":
-            if land:
-                return land_task(store, cfg, tid, cleanup=cleanup)
             return res
         if res["status"] != "running":
             return res
@@ -948,26 +976,51 @@ def attach_stream(store, tid, sid, stage="felix", cwd=None, ref=None, verdict=No
         expected_cwd = act.get("review_worktree") or s["worktree"]
         if cwd and os.path.realpath(cwd) != expected_cwd:
             raise ValueError("native %s was prepared for %s" % (stage, expected_cwd))
+        tstore.flush_outbox(doc)
         if stage == "vera":
             if verdict or ref or not gates.parse_stream_verdict(verdict_text, expected_stream=sid):
                 raise ValueError("attach native Vera's complete STREAM verdict with --verdict-file")
-            _process_vera_completion(
-                doc, tstore, sid, act["attempt"], session_id, "completed", verdict_text,
-                snap_path=act["snap_path"], review_worktree=expected_cwd,
-            )
+            observed_ref = s["ref"]
+            result_text = verdict_text
         else:
             if verdict or verdict_text:
                 raise ValueError("attach a verdict only for Vera")
-            if ref:
-                info = worktrees.checkout_info(expected_cwd)
-                if not _ref_matches(ref, info["branch"], info["head"], doc["repo"]):
-                    raise ValueError("native Felix REF does not match prepared checkout")
-            _process_felix_completion(doc, tstore, sid, act["attempt"], session_id or ("native-" + sid),
-                                      "completed", result_text or "")
-        tstore.bind_native_session(sid, act["attempt"], session_id)
-        s["active_session"] = None
+            info = worktrees.checkout_info(expected_cwd)
+            if ref and not _ref_matches(ref, info["branch"], info["head"], doc["repo"]):
+                raise ValueError("native Felix REF does not match prepared worktree")
+            observed_ref = info["ref"]
+        attachment = {"session": session_id, "text": result_text or "", "ref": observed_ref}
+        if act.get("attachment", attachment) != attachment:
+            raise ValueError("a different native result is already being recorded for %s" % sid)
+        act["attachment"] = attachment
+        tstore.save_task(doc["tid"], doc)
+        _accept_native_attachment(doc, tstore, s)
         _reconcile_integration(doc, tstore)
         return _save_summary(doc, tstore)
+
+
+def _accept_native_attachment(doc, tstore, stream):
+    act = stream["active_session"]
+    attachment = act["attachment"]
+    sid, attempt, session_id = stream["id"], act["attempt"], attachment["session"]
+    with tstore.publish(doc) as outcome:
+        if act["stage"] == "vera":
+            _process_vera_completion(doc, outcome, sid, attempt, session_id, "completed", attachment["text"],
+                                     snap_path=act["snap_path"], review_worktree=act.get("review_worktree"))
+        else:
+            try:
+                info = worktrees.checkout_info(stream["worktree"])
+                if info["ref"] != attachment["ref"]:
+                    raise RuntimeError("native Felix checkout changed after attachment")
+            except (RuntimeError, OSError) as exc:
+                stream.update(state="ownership_failed", last_error=str(exc))
+                outcome.record_failure(sid, str(exc), ["stale_checkout"], session_id=session_id, ref=attachment["ref"])
+                outcome.update_attempt(sid, attempt, "failed", detail=str(exc))
+            else:
+                _process_felix_completion(doc, outcome, sid, attempt, session_id or ("native-" + sid),
+                                          "completed", attachment["text"])
+        outcome.bind_native_session(sid, attempt, session_id)
+        stream["active_session"] = None
 
 
 def land_task(store, cfg, tid, integration_branch=None, combined_verdict_text=None,
@@ -978,163 +1031,240 @@ def land_task(store, cfg, tid, integration_branch=None, combined_verdict_text=No
     with _task_lock(store, tid):
         doc, tstore, tdir = _load(store, tid)
         _reconcile_task(store, doc, tstore)
-        base = doc["base"]
-        _save_summary(doc, tstore)
-        worktrees.pin_base(doc["repo"], base["ref"])
-        for s in doc["streams"].values():
-            if s["state"] != "verified":
-                raise RuntimeError("cannot land: %s is %s" % (s["id"], s["state"]))
-        int_branch = integration_branch or doc["integration_branch"]
-        if int_branch in {base["branch"]} | {s["branch"] for s in doc["streams"].values()}:
-            raise ValueError("integration branch must differ from target and stream branches")
-        dag_mode = doc["mode"] == "dag"
-        if not dag_mode and (combined_verify or combined_verdict_text is not None):
-            raise ValueError("combined verification is for DAG tasks")
-        if dag_mode:
-            _require_gate(_graph_gate(doc, tdir, "invalidate"), "invalidate")
+        return _land_locked(store, cfg, doc, tstore, tdir, integration_branch, combined_verdict_text,
+                            combined_verify, cleanup)
 
-        integration = doc["integration"]
-        inputs = _integration_inputs(doc)
-        if integration:
-            if integration["branch"] != int_branch:
-                raise ValueError("integration already prepared on %s" % integration["branch"])
-            info = _check_integration_checkout(doc)
-            if info["ref"] != integration["ref"]:
-                raise RuntimeError("restore the recorded integration checkout before retrying: %s" % integration["ref"])
-            sess = integration.get("session_id")
-            if sess and integration["status"] != "prepared" and os.path.isfile(store.path(sess, "session.json")):
-                supervisor.reconcile_one(store, sess)
-                if store.read(sess)["status"] not in events.TERMINAL:
-                    raise policy.Blocked("previous combined reviewer still active: %s" % sess)
-            if integration["status"] == "PASS" and integration["input_refs"] == inputs and combined_verdict_text is None:
-                if dag_mode:
-                    try:
-                        _require_gate(_graph_gate(doc, tdir, "join", verdict=integration["verdict"]), "join")
-                    except RuntimeError as exc:
-                        _integration_failure(doc, tstore, str(exc), "join")
-                        raise
-                return _save_summary(doc, tstore)
-        if combined_verdict_text is not None and (
-            not integration or integration["status"] != "prepared" or integration["input_refs"] != inputs
-            or integration.get("session_id")
-        ):
-            raise ValueError("prepare the current integration checkout with task land before providing a verdict")
 
-        if not integration:
-            integration = worktrees.create_integration_worktree(
-                doc["repo"], doc["worktree_root"], tid, base["sha"], int_branch,
-            )
-            integration.update(status="assembling", input_refs={})
-            doc["integration_branch"] = int_branch
-            doc["integration"] = integration
-            tstore.save_task(tid, doc)
-        if integration["input_refs"] != inputs:
-            if integration["status"] in ("PASS", "prepared"):
-                _integration_failure(doc, tstore, "assembly inputs changed", "stale_integration")
-            integration["assembly_inputs"] = inputs
-            tstore.save_task(tid, doc)
-            entries = [_entry(doc, sid) for sid in doc["order"]]
-            merged = worktrees.merge_streams(integration["worktree"], base["sha"], entries, integration["head"])
-            if not merged["ok"]:
-                raise RuntimeError(merged["error"])
-            info = _check_integration_checkout(doc)
-            if info["ref"] != merged["ref"]:
-                raise RuntimeError("integration checkout changed during assembly: %s" % integration["worktree"])
-            _accept_assembly(doc, tstore, info)
-
-        if not dag_mode:
-            attempt, _ = tstore.begin_recovery_attempt(
-                "integration", "recheck", "check integration ownership", role="felix", stage="combined",
-                ref=integration["ref"], base_sha=base["sha"],
-            )
-            integration["attempt"] = attempt
-            s = doc["streams"][doc["order"][0]]
-            script = gates.find_script("check-ownership.sh", project=doc["project"], quintet_root=doc["quintet_root"])
-            result = gates.run_check_ownership(script, base["sha"], s["write"], repo=integration["worktree"],
-                                               head=integration["head"], require_changes=True)
-            if not result["ok"]:
-                detail = "integration ownership failed: %s" % (result["stderr"] or result["stdout"])
-                tstore.update_attempt("integration", attempt, "failed", detail=detail)
-                _integration_failure(doc, tstore, detail, "integration_ownership")
-                raise RuntimeError(detail)
-            tstore.finish_recovery_pass("integration", attempt, "integration ownership PASS", ref=integration["ref"])
-            integration.update(status="PASS", last_error=None)
-            if cleanup:
-                s["cleaned_up"], s["cleanup_error"] = worktrees.remove_worktree(doc["repo"], s["worktree"])
-        else:
-            if integration["status"] != "prepared":
-                # Reserve a recovery recheck before handing the checkout to the combined reviewer.
-                attempt, _ = tstore.begin_recovery_attempt(
-                    "integration", "recheck", "prepare combined check", role="vera", stage="combined",
-                    ref=integration["ref"], base_sha=base["sha"],
-                )
-                integration["attempt"] = attempt
-                integration.pop("session_id", None)
-                integration["snap_path"] = _snapshot(doc, tdir, "integration-%d" % attempt, integration["worktree"])
-                integration.update(status="prepared", last_error=None)
-                _save_summary(doc, tstore)
-            if combined_verify:
-                combined_verdict_text = _run_combined_vera(store, cfg, doc, tstore)
-            if combined_verdict_text is None:
-                return _save_summary(doc, tstore)
-            _accept_combined(doc, tstore, tdir, combined_verdict_text)
-
+def _land_locked(store, cfg, doc, tstore, tdir, integration_branch=None, verdict=None,
+                 combined_verify=False, cleanup=False, retry_evidence=None):
+    base = doc["base"]
+    int_branch = integration_branch or doc["integration_branch"]
+    if int_branch in {base["branch"]} | {s["branch"] for s in doc["streams"].values()}:
+        raise ValueError("integration branch must differ from target and stream branches")
+    dag_mode = doc["mode"] == "dag"
+    if not dag_mode and (combined_verify or verdict is not None):
+        raise ValueError("combined verification is for DAG tasks")
+    if combined_verify and config.route(cfg, "vera") != "runtime":
+        raise ValueError("Vera is native. Use task handoff and provide --combined-verdict-file")
+    integration = doc.get("integration")
+    inputs = _integration_inputs(doc)
+    if integration and integration["branch"] != int_branch:
+        raise ValueError("integration already prepared on %s" % integration["branch"])
+    if verdict is not None and (not integration or integration["status"] != "prepared"
+                                or integration["input_refs"] != inputs or integration.get("session_id")):
+        if (integration and integration["status"] == "PASS" and integration.get("verdict")
+                and gates.parse_join_verdict(verdict) == integration["verdict"]):
+            return _save_summary(doc, tstore)
+        raise ValueError("prepare the current integration worktree with task land before providing a verdict")
+    if not all(s["state"] == "verified" for s in doc["streams"].values()):
+        if integration and integration["status"] == "FAIL":
+            return dict(_save_summary(doc, tstore), status="blocked", reason="landing requires verified streams")
+        raise RuntimeError("cannot land until every stream is verified")
+    if integration and integration["status"] == "PASS":
+        if cleanup and not dag_mode:
+            _cleanup_fast_stream(doc)
         return _save_summary(doc, tstore)
+    if not integration:
+        integration = {"branch": int_branch, "worktree": os.path.join(doc["worktree_root"], doc["tid"], "_integration"),
+                       "head": None, "ref": None, "input_refs": {}, "status": "assembling",
+                       "create_operation": doc["tid"]}
+        doc.update(integration=integration, integration_branch=int_branch)
+    sess = integration.get("session_id")
+    if sess and integration["status"] == "FAIL" and os.path.isfile(store.path(sess, "session.json")):
+        supervisor.reconcile_one(store, sess)
+        if store.read(sess)["status"] not in events.TERMINAL:
+            raise policy.Blocked("previous combined reviewer still active: %s" % sess)
+    if integration["status"] != "prepared":
+        if not integration.get("assembly"):
+            attempt = tstore.next_binding_attempt("integration")
+            integration.update(attempt=attempt, status="assembling")
+            integration.pop("session_id", None)
+            integration.pop("dispatch_pending", None)
+            integration["assembly"] = {"inputs": inputs, "operation": "%s/integration/%d" % (doc["tid"], attempt),
+                                       "timestamp": int(time.time()), "from_head": integration["head"],
+                                       "evidence": retry_evidence or "assemble and verify integration"}
+            tstore.save_task(doc["tid"], doc)
+        attempt = integration["attempt"]
+        try:
+            tstore.reserve_attempt("integration", attempt, "recheck",
+                                   integration["assembly"].get("evidence", "assemble and verify integration"),
+                                   None, "vera" if dag_mode else "felix", "combined",
+                                   integration["ref"], base["sha"])
+        except recovery.RecoveryBlocked as exc:
+            integration["status"] = "FAIL"
+            if not integration.get("last_error"):
+                integration["last_error"] = str(exc)
+            integration.pop("assembly", None)
+            return _save_summary(doc, tstore)
+        fingerprint = "invalidate"
+        try:
+            _validate_landing_inputs(doc, tstore)
+            fingerprint = "assembly"
+            _assemble_integration(doc, tstore)
+            fingerprint = "integration_verification"
+            _check_integration_binding(doc)
+            _validate_landing_inputs(doc, tstore)
+            if dag_mode:
+                snap = _snapshot(doc, tdir, "integration-%d" % attempt, integration["worktree"])
+                integration.update(status="prepared", snap_path=snap, last_error=None)
+                integration.pop("assembly", None)
+                _save_summary(doc, tstore)
+            else:
+                with tstore.publish(doc) as outcome:
+                    integration.update(status="PASS", last_error=None)
+                    integration.pop("assembly", None)
+                    outcome.finish_recovery_pass("integration", attempt, "integration ownership PASS",
+                                                 ref=integration["ref"])
+                if cleanup:
+                    _cleanup_fast_stream(doc)
+        except (RuntimeError, ValueError, OSError, policy.Blocked) as exc:
+            _integration_failure(doc, tstore, str(exc), fingerprint)
+            return _save_summary(doc, tstore)
+    if combined_verify:
+        verdict = _run_combined_vera(store, cfg, doc, tstore)
+    elif verdict is not None:
+        integration["pending_verdict"] = verdict
+        tstore.save_task(doc["tid"], doc)
+    if verdict is not None:
+        _accept_combined(doc, tstore, tdir, verdict)
+    return _save_summary(doc, tstore)
+
+
+def _cleanup_fast_stream(doc):
+    s = doc["streams"][doc["order"][0]]
+    if s.get("cleaned_up"):
+        return
+    s["cleaned_up"], s["cleanup_error"] = worktrees.remove_worktree(doc["repo"], s["worktree"])
 
 
 def _integration_inputs(doc):
     return {sid: doc["streams"][sid]["ref"] for sid in doc["order"]}
 
 
+def _validate_landing_inputs(doc, tstore):
+    worktrees.pin_base(doc["repo"], doc["base"]["ref"])
+    if doc["mode"] == "dag":
+        _require_gate(_graph_gate(doc, tstore.task_dir, "invalidate"), "invalidate")
+        return
+    s = doc["streams"][doc["order"][0]]
+    if s.get("cleaned_up"):
+        # Cleanup removes the source worktree. The branch and reviewed commit still bind the result.
+        _, head, _ = worktrees.git(doc["repo"], "show-ref", "--hash", "--verify", "refs/heads/" + s["branch"])
+        info = {"branch": s["branch"], "head": head.strip()}
+        source = dict(s, worktree=doc["repo"])
+    else:
+        info = _bound_stream_checkout(doc, s)
+        source = s
+    if (s["state"] != "verified" or s["evidence_status"] != "PASS"
+            or not _ref_matches(s["ref"], info["branch"], info["head"], doc["repo"])
+            or not _ref_matches(s["verdict_ref"], info["branch"], info["head"], doc["repo"])
+            or not _sha_matches(s["verdict_base"], doc["base"]["sha"], doc["repo"])
+            or s["verified_against"]):
+        raise RuntimeError("stream %s has stale or missing review bindings" % s["id"])
+    _check_stream_history(doc, source, info["head"])
+
+
 def _check_integration_checkout(doc):
     integration = doc["integration"]
     cwd = integration["worktree"]
     info = worktrees.check_stream_worktree(cwd, doc["base"], integration["branch"])
-    if not info["clean"]:
-        raise RuntimeError("integration checkout is dirty: %s" % cwd)
-    _, gitdir, _ = worktrees.git(cwd, "rev-parse", "--absolute-git-dir")
-    if any(os.path.lexists(os.path.join(gitdir.strip(), marker)) for marker in (
-        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer",
-    )):
-        raise RuntimeError("integration checkout has a Git operation in progress: %s" % cwd)
-    script = gates.find_script("check-ownership.sh", project=doc["project"], quintet_root=doc["quintet_root"])
-    result = gates.run_check_ownership(script, info["head"], (".",), worktree=cwd)
-    if not result["ok"]:
-        raise RuntimeError("integration checkout failed cleanliness check: %s" % (result["stderr"] or result["stdout"]))
+    if info["worktree"] != cwd:
+        raise RuntimeError("integration path changed: %s" % cwd)
+    gates.require_clean_checkout(_ownership_script(doc), info)
     return info
 
 
-def _accept_assembly(doc, tstore, info):
+def _check_integration_binding(doc):
     integration = doc["integration"]
-    inputs = integration["assembly_inputs"]
-    tips = [worktrees.parse_branch_ref(ref)[1] for ref in inputs.values()]
-    worktrees.check_integration_assembly(integration["worktree"], doc["base"]["sha"], info["head"], tips)
-    integration.update(head=info["head"], ref=info["ref"], input_refs=inputs, status="assembling", last_error=None)
-    del integration["assembly_inputs"]
+    info = _check_integration_checkout(doc)
+    if info["ref"] != integration["ref"]:
+        raise RuntimeError("integration ref changed (expected %s, current %s)" % (integration["ref"], info["ref"]))
+    if integration["input_refs"] != _integration_inputs(doc):
+        raise RuntimeError("integration inputs changed")
+    tips = [worktrees.parse_branch_ref(ref)[1] for ref in integration["input_refs"].values()]
+    worktrees.check_integration_assembly(info["worktree"], doc["base"]["sha"], info["head"], tips)
+    if doc["mode"] == "fast" and tips != [info["head"]]:
+        raise RuntimeError("fast integration HEAD must equal its reviewed stream tip")
+
+
+def _assemble_integration(doc, tstore):
+    integration = doc["integration"]
+    intent = integration["assembly"]
+    base = doc["base"]["sha"]
+    if intent["inputs"] != _integration_inputs(doc):
+        raise RuntimeError("integration inputs changed during assembly")
+    if integration["head"] is None:
+        worktrees.create_integration_worktree(doc["repo"], doc["worktree_root"], doc["tid"], base,
+                                             integration["branch"], integration["create_operation"])
+        info = _check_integration_checkout(doc)
+        if info["head"] != base:
+            raise RuntimeError("new integration worktree does not match BASE")
+        integration.update(head=base, ref=info["ref"])
+        intent["from_head"] = base
+        tstore.save_task(doc["tid"], doc)
+    info = _check_integration_checkout(doc)
+    if integration["input_refs"] == intent["inputs"]:
+        _check_integration_binding(doc)
+        return
+    entries = [_entry(doc, sid) for sid in doc["order"]]
+    if "candidate" not in intent:
+        if info["head"] != intent["from_head"]:
+            raise RuntimeError("restore the recorded integration ref %s before retrying" % integration["ref"])
+        intent["from_reflogs"] = worktrees.assembly_reflogs(info["worktree"], info["branch"])
+        intent["candidate"] = worktrees.integration_candidate(doc["repo"], base, entries, intent["operation"],
+                                                             intent["timestamp"])
+        worktrees.check_integration_assembly(doc["repo"], base, intent["candidate"], [e["head"] for e in entries])
+        tstore.save_task(doc["tid"], doc)
+    if not _reconcile_assembly(doc, tstore):
+        _validate_landing_inputs(doc, tstore)
+        worktrees.apply_integration_candidate(info["worktree"], intent["candidate"], intent["operation"],
+                                              intent["from_head"], integration["branch"], intent["from_reflogs"])
+        if not _reconcile_assembly(doc, tstore):
+            raise RuntimeError("Git did not install the integration candidate")
+
+
+def _reconcile_assembly(doc, tstore):
+    integration = doc["integration"]
+    intent = integration["assembly"]
+    info = _check_integration_checkout(doc)
+    if integration["input_refs"] == intent["inputs"]:
+        _check_integration_binding(doc)
+        return True
+    reflogs = worktrees.assembly_reflogs(info["worktree"], info["branch"])
+    candidate = intent["candidate"]
+    expected = "%s\tquintet assemble %s: updating HEAD" % (candidate, intent["operation"])
+    unchanged = info["head"] == intent["from_head"] and reflogs == intent["from_reflogs"]
+    if unchanged and candidate != info["head"]:
+        return False
+    if info["head"] != candidate or (not unchanged and reflogs != [expected, expected]):
+        raise RuntimeError("integration worktree changed during interrupted assembly (current %s)" % info["ref"])
+    integration.update(head=info["head"], ref=info["ref"], input_refs=intent["inputs"])
+    _check_integration_binding(doc)
     tstore.save_task(doc["tid"], doc)
+    return True
 
 
 def _reconcile_integration(doc, tstore):
     integration = doc.get("integration")
-    if not integration or (integration["status"] == "FAIL" and not integration.get("assembly_inputs")):
+    if not integration or integration["status"] == "FAIL":
         return
     try:
-        worktrees.pin_base(doc["repo"], doc["base"]["ref"])
-        info = _check_integration_checkout(doc)
-        inputs = _integration_inputs(doc)
-        if info["ref"] != integration["ref"]:
-            if integration.get("assembly_inputs") != inputs or any(
-                s["state"] != "verified" for s in doc["streams"].values()
-            ):
-                raise RuntimeError("integration ref changed (expected %s, current %s)" % (integration["ref"], info["ref"]))
-            if doc["mode"] == "dag":
-                _require_gate(_graph_gate(doc, tstore.task_dir, "invalidate"), "invalidate")
-            _accept_assembly(doc, tstore, info)
-        if integration["status"] in ("PASS", "prepared") and integration["input_refs"] != inputs:
-            raise RuntimeError("integration inputs changed")
+        if integration["status"] == "assembling":
+            intent = integration.get("assembly") or {}
+            if intent.get("candidate"):
+                _validate_landing_inputs(doc, tstore)
+                _reconcile_assembly(doc, tstore)
+            elif not intent and integration.get("head"):
+                info = _check_integration_checkout(doc)
+                if info["ref"] != integration["ref"]:
+                    raise RuntimeError("integration ref changed before the candidate was recorded")
+            return
+        _validate_landing_inputs(doc, tstore)
+        _check_integration_binding(doc)
+        if integration["status"] == "PASS" and doc["mode"] == "dag":
+            _require_gate(_graph_gate(doc, tstore.task_dir, "join", verdict=integration.get("verdict")), "join")
     except (RuntimeError, ValueError, OSError, policy.Blocked) as exc:
-        if integration["status"] != "FAIL":
-            _integration_failure(doc, tstore, str(exc), "stale_integration")
+        _integration_failure(doc, tstore, str(exc), "stale_integration")
 
 
 def _require_gate(result, phase):
@@ -1144,10 +1274,16 @@ def _require_gate(result, phase):
 
 def _integration_failure(doc, tstore, detail, fingerprint):
     integration = doc["integration"]
-    tstore.record_failure("integration", detail, [fingerprint], ref=integration["ref"], base_sha=doc["base"]["sha"])
-    if integration["status"] == "prepared" and integration.get("attempt"):
-        tstore.update_attempt("integration", integration["attempt"], "failed", detail=detail)
-    integration.update(status="FAIL", last_error=detail)
+    with tstore.publish(doc) as outcome:
+        outcome.record_failure("integration", detail, [fingerprint], ref=integration["ref"],
+                               base_sha=doc["base"]["sha"])
+        if integration["status"] in ("assembling", "prepared") and integration.get("attempt"):
+            outcome.update_attempt("integration", integration["attempt"], "failed", detail=detail)
+        integration.update(status="FAIL", last_error=detail)
+        integration.pop("assembly", None)
+        integration.pop("assembly_inputs", None)
+        integration.pop("dispatch_pending", None)
+        integration.pop("pending_verdict", None)
     _save_summary(doc, tstore)
 
 
@@ -1158,33 +1294,53 @@ def _run_combined_vera(store, cfg, doc, tstore):
     sess = integration.get("session_id")
     if not sess:
         sess = state.new_id()
-        integration["session_id"] = sess
-        tstore.bind_native_session("integration", integration["attempt"], sess)
+        integration.update(session_id=sess, dispatch_pending=True)
         tstore.save_task(doc["tid"], doc)
-        prompt = supervisor_prompt(doc["quintet_root"], "vera", "read", "integration", (),
-                                   _build_handoff(doc, None, "combined"))
-        try:
-            supervisor.start_session(store, "vera", cfg["agents"]["vera"], integration["worktree"], prompt,
-                                     stream="integration", timeout=doc["timeout"], accounts=config.account_dirs(cfg),
-                                     session_id=sess)
-        except (policy.Blocked, config.ConfigError, OSError, ValueError, RuntimeError) as exc:
-            _integration_failure(doc, tstore, str(exc), "combined_dispatch")
-            raise
-    if not os.path.isfile(store.path(sess, "session.json")):
-        _integration_failure(doc, tstore, "combined review interrupted before dispatch", "combined_interrupted")
-        raise RuntimeError(integration["last_error"])
+    if integration.get("dispatch_pending"):
+        _dispatch_combined(store, cfg, doc, tstore)
+        if integration["status"] == "FAIL":
+            return None
     done, _ = notify.wait_sessions(store, [sess], timeout=doc["timeout"], reconcile_fn=supervisor.reconcile_one)
     if not done:
         raise policy.Blocked("combined review still running: %s" % sess)
     if store.read(sess)["status"] != "completed":
         _integration_failure(doc, tstore, "combined review did not complete: %s" % sess, "combined_session_failed")
-        raise RuntimeError(integration["last_error"])
+        return None
     return _combined_result(store, sess)
 
 
+def _dispatch_combined(store, cfg, doc, tstore):
+    integration = doc["integration"]
+    sess, attempt = integration["session_id"], integration["attempt"]
+    try:
+        cwd = integration["worktree"]
+        operation = "%s/integration/%d" % (doc["tid"], attempt)
+        if not supervisor.adopt_session(store, sess, operation, "vera", cwd, "integration"):
+            if config.route(cfg, "vera") != "runtime":
+                raise policy.Blocked("combined reviewer has no runtime binding")
+            prompt = supervisor_prompt(doc["quintet_root"], "vera", "read", "integration", (),
+                                       _build_handoff(doc, None, "combined"))
+            supervisor.start_session(store, "vera", cfg["agents"]["vera"], cwd, prompt,
+                                     stream="integration", timeout=doc["timeout"], accounts=config.account_dirs(cfg),
+                                     session_id=sess, operation=operation)
+    except (policy.Blocked, config.ConfigError, OSError, ValueError, RuntimeError) as exc:
+        _integration_failure(doc, tstore, str(exc), "combined_dispatch")
+        return
+    _publish_combined_dispatch(doc, tstore)
+
+
+def _publish_combined_dispatch(doc, tstore):
+    integration = doc["integration"]
+    with tstore.publish(doc) as outcome:
+        del integration["dispatch_pending"]
+        outcome.bind_native_session("integration", integration["attempt"], integration["session_id"])
+
+
 def _combined_result(store, sid):
-    fins = [e for e in events.read_events(store.path(sid, "events.jsonl")) if e["type"] == "session.finished"]
-    return (fins[-1]["result_text"] if fins else None) or ""
+    journal = events.read_events(store.path(sid, "events.jsonl"))
+    if journal and journal[-1]["type"] == "session.finished" and journal[-1]["status"] == "completed":
+        return journal[-1]["result_text"] or ""
+    return ""
 
 
 def _accept_combined(doc, tstore, tdir, verdict_text):
@@ -1196,71 +1352,116 @@ def _accept_combined(doc, tstore, tdir, verdict_text):
         and _sha_matches(observed["verdict_base"], base, doc["repo"])
         and _ref_maps_match(integration["input_refs"], observed["input_refs"], doc["repo"])
     ):
-        _integration_failure(doc, tstore, "combined verdict bindings do not match the prepared checkout", "combined_binding")
-        raise RuntimeError(integration["last_error"])
+        _integration_failure(doc, tstore, "combined verdict bindings do not match the prepared worktree", "combined_binding")
+        return
     script = gates.find_script("check-readonly.sh", project=doc["project"], quintet_root=doc["quintet_root"])
     result = gates.run_readonly_verify(script, integration["snap_path"], integration["worktree"])
     if not result["ok"] or observed["status"] != "PASS":
         detail = result["stderr"] or result["stdout"] if not result["ok"] else "combined verdict %s" % observed["status"]
         _integration_failure(doc, tstore, detail, "combined_readonly" if not result["ok"] else "combined_verdict")
-        raise RuntimeError(integration["last_error"])
+        return
     try:
+        _validate_landing_inputs(doc, tstore)
+        _check_integration_binding(doc)
         _require_gate(_graph_gate(doc, tdir, "join", verdict=observed), "join")
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError, OSError, policy.Blocked) as exc:
         _integration_failure(doc, tstore, str(exc), "join")
-        raise
-    integration.update(status="PASS", verdict=observed, last_error=None)
-    tstore.finish_recovery_pass("integration", integration["attempt"], "combined join PASS", ref=integration["ref"])
+        return
+    with tstore.publish(doc) as outcome:
+        integration.update(status="PASS", verdict=observed, last_error=None)
+        integration.pop("pending_verdict", None)
+        outcome.finish_recovery_pass("integration", integration["attempt"], "combined join PASS", ref=integration["ref"])
 
 
 def resume_task(store, cfg, tid, run=False, timeout=None):
-    """Reconcile crashed/live supervisors, Git refs, and pending recovery attempts."""
-    out = status_task(store, tid)
+    """Reconcile live sessions and finish durable dispatch or assembly intents."""
+    with _task_lock(store, tid):
+        doc, tstore, tdir = _load(store, tid)
+        _reconcile_task(store, doc, tstore, cfg=cfg, continue_dispatch=True)
+        integration = doc.get("integration") or {}
+        if integration.get("status") == "assembling" and integration.get("assembly"):
+            out = _land_locked(store, cfg, doc, tstore, tdir)
+        else:
+            out = _save_summary(doc, tstore)
     return run_task(store, cfg, tid, timeout=timeout) if run else out
 
 
-def _reconcile_task(store, doc, tstore):
-    _reconcile_active_sessions(store, doc, tstore)
+def _reconcile_task(store, doc, tstore, cfg=None, continue_dispatch=False):
+    tstore.flush_outbox(doc)
     integration = doc.get("integration") or {}
+    dispatched = []
+    for sid in doc["order"]:
+        s = doc["streams"][sid]
+        act = s.get("active_session") or {}
+        if not act.get("dispatch_pending"):
+            continue
+        if continue_dispatch:
+            session = _continue_dispatch(store, cfg, doc, tstore, tstore.task_dir, sid)
+            if session:
+                dispatched.append({"stream": sid, "stage": act["stage"], "session": session})
+        elif act["session_id"]:
+            session, stage = act["session_id"], act["stage"]
+            operation = "%s/%s/%d" % (doc["tid"], sid, act["attempt"])
+            cwd = act["review_worktree"] or s["worktree"]
+            if supervisor.adopt_session(store, session, operation, stage, cwd, sid):
+                _publish_dispatch(doc, tstore, s)
+    for s in doc["streams"].values():
+        if (s.get("active_session") or {}).get("attachment"):
+            _accept_native_attachment(doc, tstore, s)
+    _reconcile_active_sessions(store, doc, tstore)
     for att in tstore.in_flight_attempts():
         sid = att["scope"]
         if sid == "integration":
-            if integration.get("status") == "prepared" and integration.get("attempt") == att["attempt"]:
+            if integration.get("status") in ("assembling", "prepared") and integration.get("attempt") == att["attempt"]:
                 continue
         elif (doc["streams"][sid].get("active_session") or {}).get("attempt") == att["attempt"]:
             continue
         detail = "interrupted while preparing %s dispatch" % att["stage"]
-        tstore.abandon_recovery_attempt(sid, detail)
-        tstore.update_attempt(sid, att["attempt"], "abandoned", detail=detail)
+        with tstore.publish(doc) as outcome:
+            if att["ledger_attempt"] is not None:
+                outcome.abandon_recovery_attempt(sid, detail, attempt=att["ledger_attempt"])
+            outcome.update_attempt(sid, att["attempt"], "abandoned", detail=detail)
 
     for s in doc["streams"].values():
         if s.get("cleaned_up") or s["state"] not in ("verified", "felix_done", "stale") or s.get("needs_felix"):
             continue
         try:
-            info = worktrees.check_stream_worktree(s["worktree"], doc["base"], s["branch"])
-            if info["clean"] and info["ref"] == s["ref"]:
-                continue
-            detail = "checkout changed (expected %s, current %s)" % (s["ref"], info["ref"])
-        except (RuntimeError, ValueError, policy.Blocked) as exc:
+            if doc["mode"] == "fast":
+                _bound_stream_checkout(doc, s)
+            else:
+                info = worktrees.check_stream_worktree(s["worktree"], doc["base"], s["branch"])
+                if not info["clean"] or info["ref"] != s["ref"]:
+                    raise RuntimeError("stream %s worktree changed (expected %s, current %s)" % (
+                        s["id"], s["ref"], info["ref"]))
+        except (RuntimeError, ValueError, OSError, policy.Blocked) as exc:
             detail = str(exc)
-        s.update(state="stale", evidence_status="FAIL", needs_felix=True, last_error=detail)
-        tstore.record_failure(s["id"], detail, ["stale_checkout"], ref=s["ref"], base_sha=doc["base"]["sha"])
+            with tstore.publish(doc) as outcome:
+                s.update(state="stale", evidence_status="FAIL", needs_felix=True, last_error=detail)
+                outcome.record_failure(s["id"], detail, ["stale_checkout"], ref=s["ref"], base_sha=doc["base"]["sha"])
     _reconcile_integration(doc, tstore)
+    if integration.get("status") == "prepared":
+        if "pending_verdict" in integration:
+            _accept_combined(doc, tstore, tstore.task_dir, integration["pending_verdict"])
+        elif integration.get("dispatch_pending"):
+            if continue_dispatch:
+                _dispatch_combined(store, cfg, doc, tstore)
+            else:
+                operation = "%s/integration/%d" % (doc["tid"], integration["attempt"])
+                if supervisor.adopt_session(store, integration["session_id"], operation, "vera",
+                                            integration["worktree"], "integration"):
+                    _publish_combined_dispatch(doc, tstore)
     session_id = integration.get("session_id")
-    if session_id and integration["status"] == "prepared":
+    if session_id and integration["status"] == "prepared" and not integration.get("dispatch_pending"):
         if not os.path.isfile(store.path(session_id, "session.json")):
-            _integration_failure(doc, tstore, "combined review interrupted before dispatch", "combined_interrupted")
-            return
+            _integration_failure(doc, tstore, "missing session after combined dispatch", "combined_interrupted")
+            return dispatched
         supervisor.reconcile_one(store, session_id)
         status = store.read(session_id)["status"]
         if status == "completed":
-            try:
-                _accept_combined(doc, tstore, tstore.task_dir, _combined_result(store, session_id))
-            except RuntimeError:
-                if integration["status"] != "FAIL":
-                    raise
+            _accept_combined(doc, tstore, tstore.task_dir, _combined_result(store, session_id))
         elif status in events.TERMINAL:
             _integration_failure(doc, tstore, "combined review ended with status %s" % status, "combined_session_failed")
+    return dispatched
 
 
 def status_task(store, tid, auto_retry=False):
@@ -1274,10 +1475,16 @@ def retry_task(store, tid, sid, evidence, brief=None, action="retry"):
     with _task_lock(store, tid):
         doc, tstore, _ = _load(store, tid)
         _reconcile_task(store, doc, tstore)
-        if sid == "integration" and action in ("strategy", "replan"):
-            record = tstore.record_strategy_change if action == "strategy" else tstore.record_replan
-            record(sid, evidence)
-            return _save_summary(doc, tstore)
+        if sid == "integration":
+            if action in ("strategy", "replan"):
+                record = tstore.record_strategy_change if action == "strategy" else tstore.record_replan
+                record(sid, evidence)
+                return _save_summary(doc, tstore)
+            if not doc.get("integration") or doc["integration"]["status"] != "FAIL":
+                raise ValueError("integration retry requires a recorded integration failure")
+            if brief is not None:
+                raise ValueError("integration retry does not accept a Felix brief")
+            return _land_locked(store, None, doc, tstore, tstore.task_dir, retry_evidence=evidence)
         if sid not in doc["streams"]:
             raise ValueError("unknown stream %s" % sid)
         s = doc["streams"][sid]
@@ -1290,22 +1497,26 @@ def retry_task(store, tid, sid, evidence, brief=None, action="retry"):
             tstore.record_strategy_change(sid, evidence)
         elif action == "replan":
             tstore.record_replan(sid, evidence)
-        else:
-            tstore.record_failure(sid, evidence, ["coordinator_retry"], ref=s["ref"], base_sha=doc["base"]["sha"])
-        if brief is not None:
-            s["brief"] = brief
-        s.update(state="ready", evidence_status=None, last_error=evidence)
+        with tstore.publish(doc) as outcome:
+            if action == "retry":
+                outcome.record_failure(sid, evidence, ["coordinator_retry"], ref=s["ref"], base_sha=doc["base"]["sha"])
+            if brief is not None:
+                s["brief"] = brief
+            s.update(state="ready", evidence_status=None, last_error=evidence)
         return _save_summary(doc, tstore)
 
 
 def _summary_doc(doc, tstore):
+    integration = doc.get("integration")
+    if integration and "pending_verdict" in integration:
+        integration = {key: value for key, value in integration.items() if key != "pending_verdict"}
     return {
         "task_id": doc["tid"],
         "mode": doc["mode"],
         "status": doc["status"],
         "base": doc["base"],
         "integration_branch": doc["integration_branch"],
-        "integration": doc.get("integration"),
+        "integration": integration,
         "order": doc["order"],
         "streams": {
             sid: {

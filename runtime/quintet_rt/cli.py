@@ -418,7 +418,7 @@ def _run_task_cmd(a, store, cfg, project, root):
             store, cfg, a.tid, integration_branch=a.integration_branch,
             combined_verdict_text=cv_text, combined_verify=a.combined_verify, cleanup=a.cleanup,
         )
-        return res, 0
+        return res, 1 if res["status"] == "failed" else (3 if res["status"] == "blocked" else 0)
     if tc == "resume":
         _guard_worker()
         if a.run:
@@ -431,7 +431,10 @@ def _run_task_cmd(a, store, cfg, project, root):
         _guard_worker()
         brief_file = getattr(a, "brief", None)
         brief = _brief(brief_file) if brief_file else None
-        return dag.retry_task(store, a.tid, a.stream, a.evidence, brief=brief, action=tc), 0
+        res = dag.retry_task(store, a.tid, a.stream, a.evidence, brief=brief, action=tc)
+        if tc == "retry" and a.stream == "integration":
+            return res, 1 if res["status"] == "failed" else (3 if res["status"] == "blocked" else 0)
+        return res, 0
     raise UsageError("unknown task command")
 
 

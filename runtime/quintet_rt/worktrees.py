@@ -15,6 +15,8 @@ def clean_git_env(extra=None):
         LC_ALL="C",
         GIT_OPTIONAL_LOCKS="0",
         GIT_NO_REPLACE_OBJECTS="1",
+        GIT_GRAFT_FILE=os.devnull,
+        GIT_NO_LAZY_FETCH="1",
         GIT_ADVICE="0",
         GIT_AUTHOR_NAME=os.environ.get("GIT_AUTHOR_NAME") or "quintet-rt",
         GIT_AUTHOR_EMAIL=os.environ.get("GIT_AUTHOR_EMAIL") or "quintet-rt@local.invalid",
@@ -26,16 +28,18 @@ def clean_git_env(extra=None):
     return env
 
 
-def git(cwd, *args, check=True, env_extra=None):
+def git(cwd, *args, check=True, env_extra=None, binary=False):
     r = subprocess.run(
         ["git", "-C", cwd] + list(args),
         env=clean_git_env(env_extra),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        universal_newlines=True,
+        universal_newlines=not binary, errors=None if binary else "surrogateescape",
+        pass_fds=state.ADVANCE_FDS.get(),
     )
     if check and r.returncode != 0:
-        raise RuntimeError("git %s failed in %s: %s" % (" ".join(args), cwd, r.stderr.strip() or r.stdout.strip()))
+        detail = r.stderr.strip() or r.stdout.strip()
+        raise RuntimeError("git %s failed in %s: %s" % (" ".join(args), cwd, os.fsdecode(detail)))
     return r.returncode, r.stdout, r.stderr
 
 
@@ -119,18 +123,78 @@ def create_worktree(repo, wt_root, tid, stream_id, base_sha, branch_name=None):
     return {"worktree": os.path.realpath(wt_dir), "branch": branch_name}
 
 
-def create_integration_worktree(repo, wt_root, tid, base_sha, branch_name):
-    """Create a fresh, dedicated linked worktree for integration landing."""
+def create_integration_worktree(repo, wt_root, tid, base_sha, branch_name, operation):
+    """Create the branch by compare-and-swap and identify it on resume by its reflog."""
     wt_dir = os.path.join(wt_root, tid, "_integration")
+    ref = "refs/heads/" + branch_name
+    marker = "quintet create " + operation
     os.makedirs(os.path.dirname(wt_dir), exist_ok=True)
-    git(repo, "worktree", "add", "-b", branch_name, wt_dir, base_sha)
+    if not _branch_exists(repo, branch_name):
+        if os.path.lexists(wt_dir):
+            raise RuntimeError("integration path already exists: %s" % wt_dir)
+        git(repo, "update-ref", "--create-reflog", "-m", marker, ref, base_sha, "0" * len(base_sha))
+    _, reflog, _ = git(repo, "reflog", "show", "-1", "--format=%H%x09%gs", ref)
+    if reflog.strip() != base_sha + "\t" + marker:
+        raise RuntimeError("integration branch changed during creation: %s" % branch_name)
+    if os.path.islink(wt_dir):
+        raise RuntimeError("integration path is a symlink: %s" % wt_dir)
+    if not os.path.lexists(wt_dir):
+        git(repo, "worktree", "add", "--", wt_dir, branch_name)
     return checkout_info(wt_dir)
+
+
+def integration_candidate(repo, base, entries, operation, timestamp):
+    """Build an immutable candidate without touching the integration index or branch."""
+    if len(entries) == 1:
+        return entries[0]["head"]
+    head = base
+    env = {key: "%d +0000" % timestamp for key in ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE")}
+    env.update(GIT_AUTHOR_NAME="quintet-rt", GIT_AUTHOR_EMAIL="quintet-rt@local.invalid",
+               GIT_COMMITTER_NAME="quintet-rt", GIT_COMMITTER_EMAIL="quintet-rt@local.invalid")
+    with tempfile.TemporaryDirectory(prefix="qrt-assembly-") as tmp:
+        index_env = dict(env, GIT_INDEX_FILE=os.path.join(tmp, "index"))
+        for entry in entries:
+            tip = entry["head"]
+            try:
+                git(repo, "-c", "core.sparseCheckout=false", "-c", "core.splitIndex=false",
+                    "read-tree", "-i", "-m", base, head, tip, env_extra=index_env)
+                _, tree, _ = git(repo, "write-tree", env_extra=index_env)
+            except RuntimeError as exc:
+                raise RuntimeError("merge failed integrating stream %s: %s" % (entry["id"], exc)) from exc
+            _, commit, _ = git(repo, "commit-tree", tree.strip(), "-p", head, "-p", tip, "-m",
+                               "Integrate stream %s\n\nQuintet-Operation: %s" % (entry["id"], operation), env_extra=env)
+            head = commit.strip()
+    return head
+
+
+def assembly_reflogs(cwd, branch):
+    result = []
+    for name in ("HEAD", "refs/heads/" + branch):
+        _, out, _ = git(cwd, "reflog", "show", "-1", "--format=%H%x09%gs", name)
+        result.append(out.strip())
+    return result
+
+
+def apply_integration_candidate(cwd, candidate, operation, from_head, branch, from_reflogs):
+    info = checkout_info(cwd)
+    if (not info["clean"] or info["head"] != from_head or info["branch"] != branch
+            or assembly_reflogs(cwd, branch) != from_reflogs):
+        raise RuntimeError("integration changed before applying the candidate: %s" % cwd)
+    _, changed, _ = git(cwd, "diff", "--name-only", "-z", "--no-renames", "--no-relative", "--diff-filter=AMT",
+                        "HEAD", candidate, "--", binary=True)
+    _, ignored, _ = git(cwd, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", binary=True)
+    paths = set(changed.rstrip(b"\0").split(b"\0"))
+    for path in ignored.rstrip(b"\0").split(b"\0") if ignored else ():
+        if any(path == new or path.startswith(new + b"/") or new.startswith(path + b"/") for new in paths):
+            raise RuntimeError("integration would overwrite ignored path: %s" % os.fsdecode(path))
+    git(cwd, "-c", "core.logAllRefUpdates=true", "reset", "--keep", candidate,
+        env_extra={"GIT_REFLOG_ACTION": "quintet assemble " + operation})
 
 
 def check_stream_worktree(cwd, base, branch=None):
     _, common, _ = policy.require_linked_worktree(cwd)
     info = checkout_info(cwd)
-    if (os.path.realpath(common) != base["common"] or not info["branch"]
+    if (info["worktree"] != os.path.realpath(cwd) or os.path.realpath(common) != base["common"] or not info["branch"]
             or info["branch"] == base["branch"] or (branch and info["branch"] != branch)):
         raise ValueError("expected a separate linked worktree on the stream branch in the target repository: %s" % cwd)
     if not is_ancestor(cwd, base["sha"], info["head"]):
@@ -149,7 +213,8 @@ def checkout_info(wt_dir):
     branch = br_out.strip()[len("refs/heads/"):] if rc == 0 and br_out.strip().startswith("refs/heads/") else None
     _, head_out, _ = git(top, "rev-parse", "--verify", "HEAD")
     head = head_out.strip()
-    _, st_out, _ = git(top, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+    _, st_out, _ = git(top, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=all",
+                       "--ignore-submodules=none")
     lines = [ln for ln in st_out.splitlines() if ln.strip()]
     return {
         "worktree": top,
@@ -200,64 +265,17 @@ def check_integration_assembly(repo, base_sha, head, tips):
         raise RuntimeError("assembly does not descend from pinned inputs")
 
 
-def merge_streams(int_wt, base_sha, stream_entries, expected_head):
-    """Assemble verified stream tips in the dedicated worktree at its recorded head.
-
-    Fast-forward a single stream. For multiple streams, try an octopus merge before serial merges.
-    """
-    info = checkout_info(int_wt)
-    if not info["clean"] or info["head"] != expected_head:
-        return {"ok": False, "error": "assembly checkout changed: %s" % int_wt, "conflicts": []}
-    if not stream_entries:
-        return {"ok": False, "error": "no streams to merge", "conflicts": []}
-
-    if info["head"] != base_sha:
-        git(int_wt, "reset", "--keep", base_sha)
-
-    if len(stream_entries) == 1:
-        tip = stream_entries[0]["head"]
-        rc, _, err = git(int_wt, "merge", "--ff-only", "--no-overwrite-ignore", tip, check=False)
-        if rc == 0:
-            after = checkout_info(int_wt)
-            return {"ok": True, "head": after["head"], "ref": after["ref"], "branch": after["branch"], "conflicts": []}
-        return {"ok": False, "error": "fast-forward failed: %s" % err.strip(), "conflicts": []}
-
-    heads = [s["head"] for s in stream_entries]
-    msg = "Integrate streams: %s" % ", ".join(s["id"] for s in stream_entries)
-    rc, _, _ = git(int_wt, "merge", "--no-ff", "--no-overwrite-ignore", "-m", msg, *heads, check=False)
-    if rc == 0:
-        after = checkout_info(int_wt)
-        return {"ok": True, "head": after["head"], "ref": after["ref"], "branch": after["branch"], "conflicts": []}
-
-    # Abort octopus attempt and try serial --no-ff merges.
-    git(int_wt, "merge", "--abort", check=False)
-    git(int_wt, "reset", "--keep", base_sha)
-    for s in stream_entries:
-        rc, out, err = git(int_wt, "merge", "--no-ff", "--no-overwrite-ignore", "-m",
-                           "Integrate stream %s" % s["id"], s["head"], check=False)
-        if rc != 0:
-            _, cf_out, _ = git(int_wt, "diff", "--name-only", "--diff-filter=U", check=False)
-            conflicts = [c.strip() for c in cf_out.splitlines() if c.strip()]
-            git(int_wt, "merge", "--abort", check=False)
-            git(int_wt, "reset", "--keep", base_sha)
-            return {
-                "ok": False,
-                "error": "merge conflict integrating stream %s: %s" % (s["id"], err.strip() or out.strip()),
-                "stream": s["id"],
-                "conflicts": conflicts,
-            }
-    after = checkout_info(int_wt)
-    return {"ok": True, "head": after["head"], "ref": after["ref"], "branch": after["branch"], "conflicts": []}
-
-
-def create_review_trial(repo, wt_root, tid, sid, attempt, base_sha, entries):
+def create_review_trial(base, wt_root, tid, sid, attempt, candidate):
     path = os.path.join(wt_root, tid, ".review", "%s-%d" % (sid, attempt))
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    git(repo, "worktree", "add", "--detach", path, base_sha)
-    result = merge_streams(path, base_sha, entries, expected_head=base_sha)
-    if not result["ok"]:
-        raise RuntimeError(result["error"])
-    return path
+    if not os.path.lexists(path):
+        git(base["repo"], "worktree", "add", "--detach", "--", path, candidate)
+    _, common, _ = policy.require_linked_worktree(path)
+    info = checkout_info(path)
+    if (info["worktree"] != path or os.path.realpath(common) != base["common"]
+            or info["branch"] is not None or info["head"] != candidate):
+        raise RuntimeError("review trial does not match prepared commit: %s" % path)
+    return info
 
 
 def remove_worktree(repo, wt_path, branch=None, force=False):

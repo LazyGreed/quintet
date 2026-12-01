@@ -252,8 +252,8 @@ class OrchestratorE2ETests(core.Base):
                 commands = ("resume", "status") if change == "dirty" else ("status", "resume")
                 for command in commands:
                     rc, stale = self.rt("task", command, tid)
-                    self.assertEqual(rc, 0, stale)
-                    self.assertEqual(stale["status"], "verified")
+                    self.assertEqual(rc, 1 if command == "resume" else 0, stale)
+                    self.assertEqual(stale["status"], "failed")
                     self.assertFalse(stale["approval_required_for_target_merge"])
                     self.assertEqual(stale["integration"]["status"], "FAIL")
                     self.assertEqual(stale["integration"]["ref"], integration["ref"])
@@ -281,20 +281,20 @@ class OrchestratorE2ETests(core.Base):
                     self.assertEqual(_git(repo, "rev-parse", "main"), changed_head)
 
     def test_interrupted_assembly_resumes_only_with_reviewed_tree_and_ancestry(self):
-        for corruption in (None, "tree", "ancestry"):
+        for corruption in (None, "tree", "ancestry", "same candidate by operator"):
             with self.subTest(corruption=corruption):
                 _, base, verified = self._verified_native_pair(corruption or "clean restart")
                 tid = verified["task_id"]
-                real_merge = worktrees.merge_streams
+                apply = worktrees.apply_integration_candidate
                 observed = {}
 
-                def interrupt_after_merge(cwd, base_sha, entries, expected_head):
-                    merged = real_merge(cwd, base_sha, entries, expected_head)
-                    self.assertTrue(merged["ok"], merged)
-                    observed.update(merged, worktree=cwd)
+                def interrupt_during_apply(cwd, candidate, *args):
+                    if corruption != "same candidate by operator":
+                        apply(cwd, candidate, *args)
+                    observed.update(worktrees.checkout_info(cwd), candidate=candidate)
                     raise KeyboardInterrupt
 
-                with mock.patch.object(worktrees, "merge_streams", side_effect=interrupt_after_merge):
+                with mock.patch.object(worktrees, "apply_integration_candidate", side_effect=interrupt_during_apply):
                     with self.assertRaises(KeyboardInterrupt):
                         self.rt("task", "land", tid)
                 cwd, assembled = observed["worktree"], observed["head"]
@@ -308,10 +308,13 @@ class OrchestratorE2ETests(core.Base):
                 elif corruption == "ancestry":
                     _git(cwd, "commit", "--allow-empty", "-m", "unreviewed commit")
                     head = _git(cwd, "rev-parse", "HEAD")
+                elif corruption == "same candidate by operator":
+                    head = observed["candidate"]
+                    _git(cwd, "reset", "--hard", head)
 
                 rc, resumed = self.rt("task", "resume", tid)
-                self.assertEqual(rc, 0, resumed)
-                self.assertEqual(resumed["status"], "verified")
+                self.assertEqual(rc, 1 if corruption else 0, resumed)
+                self.assertEqual(resumed["status"], "failed" if corruption else "awaiting_combined")
                 self.assertFalse(resumed["approval_required_for_target_merge"])
                 self.assertEqual(_git(cwd, "rev-parse", "HEAD"), head)
                 if corruption:
@@ -550,7 +553,7 @@ class OrchestratorE2ETests(core.Base):
                     % (integration["ref"], base, inputs.replace(verified["streams"]["api"]["ref"], "wrong@1234567")))
         rc, rejected = self.rt("task", "land", tid, "--combined-verdict-file", verdict)
         self.assertEqual(rc, 1, rejected)
-        self.assertIn("bindings", rejected["error"])
+        self.assertIn("bindings", rejected["integration"]["last_error"])
         rc, prepared = self.rt("task", "land", tid)
         self.assertEqual(rc, 0, prepared)
         self.assertEqual(prepared["integration"]["ref"], integration["ref"])

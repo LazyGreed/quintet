@@ -165,8 +165,41 @@ def _owned_conflict(store, sid, owned, common):
 
 
 def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, owned=(),
-                  resume_of=None, resume_id=None, accounts=(), session_id=None):
-    """Gate (fail closed), take leases, record the session and spawn its detached supervisor."""
+                  resume_of=None, resume_id=None, accounts=(), session_id=None, operation=None):
+    """Start a session or adopt the supervisor already launched for a task operation."""
+    sid = session_id or state.new_id()
+    store.sdir(sid)
+    with store.guard("start-" + sid):
+        if operation:
+            meta = adopt_session(store, sid, operation, role, cwd, stream)
+            if meta:
+                return meta
+            if os.path.isfile(store.path(sid, "session.json")):
+                meta = store.read(sid)
+                if (meta["owned_paths"] != list(owned or ())
+                        or any(meta[k] != binding[k] for k in ("harness", "model", "effort", "account"))
+                        or _read(store.path(sid, "prompt.txt")) != prompt):
+                    raise Blocked("pending session %s no longer matches its launch configuration" % sid)
+        return _start_session(store, role, binding, cwd, prompt, stream, timeout, owned, resume_of,
+                              resume_id, accounts, sid, operation)
+
+
+def adopt_session(store, sid, operation, role, cwd, stream):
+    """Return an already launched task session without requiring its current adapter configuration."""
+    if not os.path.isfile(store.path(sid, "session.json")):
+        return None
+    meta = store.read(sid)
+    if (meta.get("operation") != operation or meta["role"] != role or meta["cwd"] != cwd
+            or meta["stream"] != stream):
+        raise Blocked("existing session %s does not match its dispatch intent" % sid)
+    if store.launch_busy(sid):
+        return meta
+    meta = store.read(sid)
+    return meta if meta["status"] != "starting" or meta["supervisor"] else None
+
+
+def _start_session(store, role, binding, cwd, prompt, stream, timeout, owned, resume_of,
+                   resume_id, accounts, sid, operation):
     access = config.ACCESS[role]
     owned = list(owned or ())
     if access == "write" and (not owned or not all(policy._comps(o) for o in owned)):
@@ -199,7 +232,6 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
     chk = policy.check()
     if not chk["ok"]:
         raise Blocked("sandbox unavailable: %s" % chk["reason"])
-    sid = session_id or state.new_id()
     validate_spec(adapter, RunSpec(role=role, access=access, cwd=cwd, prompt=prompt, model=binding["model"],
                                    effort=binding["effort"], session_id=sid, resume_id=resume_id,
                                    scratch_home=policy.SCRATCH, owned_paths=tuple(owned), timeout=timeout), sid)
@@ -207,6 +239,8 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
     # Close the dispatcher's copies before a fast supervisor can acquire the guard and finish.
     with guard, contextlib.ExitStack() as launch:
         lease_fds = []
+        launch_fd = store.lease("launch-" + sid, sid)
+        launch.callback(os.close, launch_fd)
         if git:
             lease_fds.append(store.lease("cwd-" + state.digest(os.path.realpath(cwd)), sid))
             launch.callback(os.close, lease_fds[-1])
@@ -224,14 +258,16 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
                     "cwd": cwd, "owned_paths": list(owned), "timeout": timeout, "resume_of": resume_of,
                     "resume_id": resume_id, "native_session_id": resume_id, "supervisor": None,
                     "child_pid": None, "status": "starting", "git": git, "notify_sock": sock_path,
-                    "created_at": events.now(), "started_at": None, "finished_at": None}
-            store.create(sid, meta, prompt)
+                    "created_at": events.now(), "started_at": None, "finished_at": None,
+                    "operation": operation}
+            if not operation or not os.path.isfile(store.path(sid, "session.json")):
+                store.create(sid, meta, prompt)
         except BaseException:
             if git:
                 release_claim(git["common"], sid)
             raise
         srv_sock = launch.enter_context(notify.bind_listener(sock_path))
-        pass_fds = [srv_sock.fileno(), *lease_fds]
+        pass_fds = [srv_sock.fileno(), launch_fd, *lease_fds]
         log = launch.enter_context(open(store.path(sid, "supervisor.log"), "ab"))
         try:
             proc = subprocess.Popen([sys.executable, "-I", "-B", "-c", BOOT, RT_DIR, store.root, sid,
@@ -520,8 +556,12 @@ def _read(path):
         return f.read()
 
 
-def main(root, sid, notify_fd=None, *lease_fds):
-    run(state.Store(root), sid, notify_fd=notify_fd, lease_fds=lease_fds)
+def main(root, sid, notify_fd=None, launch_fd=None, *lease_fds):
+    try:
+        run(state.Store(root), sid, notify_fd=notify_fd, lease_fds=lease_fds)
+    finally:
+        if launch_fd is not None:
+            os.close(launch_fd)
 
 
 def _terminate(store, sid, status, cls, msg):
@@ -556,11 +596,15 @@ def reconcile_one(store, sid):
         meta = store.read(sid)
         if meta["status"] in events.TERMINAL or store.alive(meta):
             return False
-        if not meta.get("supervisor") and time.time() - _age(meta["created_at"]) < 30:
-            return False  # dispatch has not recorded the supervisor yet
+        if not meta.get("supervisor"):
+            if meta.get("operation") and meta["status"] == "starting":
+                return False  # The task can replay a launch that never recorded a supervisor.
+            if time.time() - _age(meta["created_at"]) < ACTIVE_GRACE:
+                return False  # Dispatch has not recorded the supervisor yet.
         evs = events.read_events(store.path(sid, "events.jsonl"))
         if evs and evs[-1]["type"] == "session.finished":  # died between journal and session.json
-            store.write(sid, dict(meta, status=evs[-1]["status"], finished_at=events.now()))
+            store.write(sid, dict(meta, status=evs[-1]["status"], finished_at=events.now(),
+                                  native_session_id=evs[-1]["native_session_id"]))
         else:
             _terminate_locked(store, sid, "crashed", "crash", "supervisor process disappeared (pid/start-time token gone)")
         return True

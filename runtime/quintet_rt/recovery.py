@@ -1,12 +1,13 @@
 """Transactional task SQLite store and lazy check-recovery.py wrapper (Python 3.8+ stdlib)."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 import sqlite3
 import subprocess
 import sys
+import uuid
 
-from . import events, gates
+from . import events, gates, state
 
 DEFAULT_LIMIT = 8
 STAGNATION_LIMIT = 2
@@ -80,7 +81,7 @@ class TaskStore:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(scope, attempt) DO UPDATE SET "
                 "session_id=excluded.session_id, role=excluded.role, stage=excluded.stage, "
-                "ref=excluded.ref, base_sha=excluded.base_sha, status=excluded.status, "
+                "ref=excluded.ref, base_sha=excluded.base_sha, ledger_attempt=excluded.ledger_attempt, status=excluded.status, "
                 "detail=excluded.detail, updated_at=excluded.updated_at",
                 (scope, attempt, session_id, role, stage, ref, base_sha, ledger_attempt, status, detail, now, now),
             )
@@ -136,19 +137,41 @@ class TaskStore:
             ).fetchone()
         return int(row["m"]) + 1
 
+    @contextmanager
+    def publish(self, doc):
+        """Persist a state transition and its ledger effects before applying them."""
+        outcome = Outcome(self.task_dir)
+        yield outcome
+        if outcome.effects:
+            doc["recovery_outbox"] = {"id": uuid.uuid4().hex, "effects": outcome.effects}
+        self.save_task(doc["tid"], doc)
+        self.flush_outbox(doc)
+
+    def flush_outbox(self, doc):
+        outbox = doc.get("recovery_outbox")
+        if not outbox:
+            return
+        for index, (method, args, kwargs) in enumerate(outbox["effects"]):
+            if method in ("record_failure", "finish_recovery_pass", "abandon_recovery_attempt"):
+                kwargs = dict(kwargs, operation="%s/%d" % (outbox["id"], index))
+            getattr(self, method)(*args, **kwargs)
+        del doc["recovery_outbox"]
+        self.save_task(doc["tid"], doc)
+
     # ---- check-recovery.py lazy wrapper ----
     def _script(self):
         return gates.find_script("check-recovery.py", project=self.project, quintet_root=self.quintet_root)
 
     def _run_recovery(self, *args):
         argv = [sys.executable, "-B", self._script(), "--ledger", self.ledger_path] + list(args)
-        r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                           pass_fds=state.ADVANCE_FDS.get())
         if r.returncode != 0:
             raise RecoveryBlocked(r.stderr.strip() or r.stdout.strip() or ("check-recovery failed rc=%d" % r.returncode))
         return json.loads(r.stdout)
 
     def recovery_status(self, scope=None):
-        if not os.path.isfile(self.ledger_path):
+        if not self._has_ledger_schema():
             return {"limit": None, "stagnation_limit": STAGNATION_LIMIT, "scopes": {}, "initialized": False}
         args = ["status"] + ([scope] if scope else [])
         try:
@@ -163,12 +186,18 @@ class TaskStore:
                 return full
             raise
 
-    def ensure_ledger(self):
+    def _has_ledger_schema(self):
         if not os.path.isfile(self.ledger_path):
+            return False
+        with closing(sqlite3.connect(self.ledger_path)) as db:
+            return db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None
+
+    def ensure_ledger(self):
+        if not self._has_ledger_schema():
             self._run_recovery("init", "--limit", str(self.retry_limit))
 
     def record_failure(self, scope, evidence, failures, check_set=None, assumption=False,
-                       session_id=None, ref=None, base_sha=None):
+                       session_id=None, ref=None, base_sha=None, operation=None):
         """Lazily initialize ledger and record baseline / reopen / finish(fail) for `scope`."""
         self.ensure_ledger()
         st = self._run_recovery("status")
@@ -186,6 +215,10 @@ class TaskStore:
         if session_id or ref:
             ev_str = "%s (session=%s ref=%s)" % (evidence, session_id or "-", ref or "-")
 
+        if operation:
+            ev_str = _operation_evidence(ev_str, operation)
+            if _has_operation(sc, operation):
+                return st
         if sc is None:
             return self._run_recovery("baseline", scope, "--evidence", ev_str, *fargs)
         if sc["state"] == "complete":
@@ -199,44 +232,68 @@ class TaskStore:
     def begin_recovery_attempt(self, scope, kind, evidence, session_id=None, role="felix",
                                stage="felix", ref=None, base_sha=None):
         """Reserve an attempt if the scope is under recovery; enforces retry limit and stagnation=2."""
+        att = self.next_binding_attempt(scope)
+        status = self.reserve_attempt(scope, att, kind, evidence, session_id, role, stage, ref, base_sha)
+        return att, status
+
+    def reserve_attempt(self, scope, attempt, kind, evidence, session_id, role, stage, ref, base_sha):
+        """Replay a recorded dispatch intent, including a begin committed by an earlier process."""
         st = self.recovery_status()
         sc = st["scopes"].get(scope)
-        ledger_attempt = None
-        begin = False
-        if sc and sc["state"] != "complete":
-            if sc["state"] == "ready":
-                ledger_attempt = sc["next_attempt"]
-                begin = True
-            elif sc["state"] == "in_flight" and stage == "vera":
-                # The independent re-review completes the retry started by Felix.
-                ledger_attempt = sc["pending_attempt"]
-            else:
-                raise RecoveryBlocked("scope %s is in recovery state %s (%s); cannot begin retry"
-                                      % (scope, sc["state"], sc["reason"]))
-        att = self.next_binding_attempt(scope)
-        self.record_attempt(scope, att, session_id, role, stage, ref, base_sha,
-                            detail=evidence, ledger_attempt=ledger_attempt)
-        if begin:
-            st = self._run_recovery("begin", scope, "--attempt", str(ledger_attempt),
-                                    "--kind", kind, "--evidence", evidence)
-        return att, st
+        row = next((row for row in self.attempts(scope) if row["attempt"] == attempt), None)
+        operation = "reserve/%s/%d" % (scope, attempt)
+        if row is None:
+            ledger_attempt = None
+            if sc and sc["state"] != "complete":
+                if sc["state"] == "ready":
+                    ledger_attempt = sc["next_attempt"]
+                elif sc["state"] == "in_flight" and stage == "vera":
+                    previous = self.attempts(scope)
+                    if (previous and previous[-1]["stage"] == "felix"
+                            and previous[-1]["status"] == "completed"
+                            and previous[-1]["ledger_attempt"] == sc["pending_attempt"]):
+                        ledger_attempt = sc["pending_attempt"]
+                if ledger_attempt is None:
+                    raise RecoveryBlocked("scope %s is in recovery state %s (%s); cannot begin retry"
+                                          % (scope, sc["state"], sc["reason"]))
+            self.record_attempt(scope, attempt, session_id, role, stage, ref, base_sha,
+                                detail=evidence, ledger_attempt=ledger_attempt)
+        else:
+            if (row["stage"] != stage or row["role"] != role or row["session_id"] != session_id
+                    or row["base_sha"] != base_sha or row["status"] != "in_flight"):
+                raise RecoveryBlocked("attempt binding changed for %s/%d" % (scope, attempt))
+            ledger_attempt = row["ledger_attempt"]
+        if ledger_attempt is None:
+            return st
+        if sc and sc["state"] == "ready" and sc["next_attempt"] == ledger_attempt:
+            return self._run_recovery("begin", scope, "--attempt", str(ledger_attempt), "--kind", kind,
+                                      "--evidence", _operation_evidence(evidence, operation))
+        if (sc and sc["state"] == "in_flight" and sc["pending_attempt"] == ledger_attempt
+                and (_has_operation(sc, operation) or stage == "vera")):
+            return st
+        raise RecoveryBlocked("recovery reservation changed for %s/%d" % (scope, attempt))
 
-    def finish_recovery_pass(self, scope, attempt, evidence, session_id=None, ref=None):
+    def finish_recovery_pass(self, scope, attempt, evidence, session_id=None, ref=None, operation=None):
         self.update_attempt(scope, attempt, "completed", ref=ref, detail=evidence)
         st = self.recovery_status()
         sc = st["scopes"].get(scope)
-        if sc and sc["state"] == "in_flight":
-            att = sc["pending_attempt"]
+        row = next((row for row in self.attempts(scope) if row["attempt"] == attempt), None)
+        if sc and sc["state"] == "in_flight" and row and row["ledger_attempt"] == sc["pending_attempt"]:
             ev_str = "%s (session=%s ref=%s)" % (evidence, session_id or "-", ref or "-")
-            return self._run_recovery("finish", scope, "--attempt", str(att), "--result", "pass", "--evidence", ev_str)
+            if operation:
+                ev_str = _operation_evidence(ev_str, operation)
+            return self._run_recovery("finish", scope, "--attempt", str(row["ledger_attempt"]),
+                                      "--result", "pass", "--evidence", ev_str)
         return st
 
-    def abandon_recovery_attempt(self, scope, evidence):
+    def abandon_recovery_attempt(self, scope, evidence, attempt=None, operation=None):
         sc = self.recovery_status()["scopes"].get(scope)
-        if sc and sc["state"] == "in_flight":
+        if sc and sc["state"] == "in_flight" and not _has_operation(sc, operation):
+            if attempt is not None and attempt != sc["pending_attempt"]:
+                return
+            ev_str = _operation_evidence(evidence, operation) if operation else evidence
             self._run_recovery("finish", scope, "--attempt", str(sc["pending_attempt"]),
-                               "--result", "abandoned", "--evidence", evidence,
-                               "--failure", "interrupted_dispatch")
+                               "--result", "abandoned", "--evidence", ev_str)
 
     def record_strategy_change(self, scope, evidence):
         self.ensure_ledger()
@@ -245,3 +302,36 @@ class TaskStore:
     def record_replan(self, scope, evidence):
         self.ensure_ledger()
         return self._run_recovery("replan", scope, "--evidence", evidence)
+
+
+def _operation_evidence(evidence, operation):
+    return "%s [qrt-operation:%s]" % (evidence, operation)
+
+
+def _has_operation(scope, operation):
+    suffix = _operation_evidence("", operation)
+    return bool(scope and operation and any(event.get("evidence", "").endswith(suffix) for event in scope["history"]))
+
+
+class Outcome:
+    def __init__(self, task_dir):
+        self.task_dir = task_dir
+        self.effects = []
+
+    def _queue(self, method, args, kwargs):
+        self.effects.append((method, args, kwargs))
+
+    def record_failure(self, *args, **kwargs):
+        self._queue("record_failure", args, kwargs)
+
+    def update_attempt(self, *args, **kwargs):
+        self._queue("update_attempt", args, kwargs)
+
+    def finish_recovery_pass(self, *args, **kwargs):
+        self._queue("finish_recovery_pass", args, kwargs)
+
+    def abandon_recovery_attempt(self, *args, **kwargs):
+        self._queue("abandon_recovery_attempt", args, kwargs)
+
+    def bind_native_session(self, *args, **kwargs):
+        self._queue("bind_native_session", args, kwargs)
