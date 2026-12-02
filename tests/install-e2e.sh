@@ -1850,6 +1850,11 @@ PY
 # Runtime code lives only under the user's data directory; the project gets runtime.json and nothing else,
 # so a write-role worker in the project cannot change code the coordinator runs.
 [[ -x "$XDG_DATA_HOME/quintet/runtime/quintet-rt" && -f "$XDG_DATA_HOME/quintet/runtime/quintet_rt/cli.py" ]]
+rt_helpers=(skills/verification/scripts/check-{graph,ownership,readonly}.sh skills/verification/scripts/check-recovery.py)
+for helper in "${rt_helpers[@]}"; do
+  [[ -x "$XDG_DATA_HOME/quintet/$helper" && ! -e "$rt_proj/$helper" ]]
+  cmp -- "$root/$helper" "$XDG_DATA_HOME/quintet/$helper"
+done
 for role in felix vera iris nora; do [[ -f "$XDG_DATA_HOME/quintet/agents/$role.md" ]]; done
 [[ "$(find "$rt_proj/.quintet" | sort | tr '\n' ' ')" == "$rt_proj/.quintet $rt_proj/.quintet/runtime.json " ]]
 [[ -z "$(find "$rt_proj" \( -name 'quintet-rt' -o -name 'quintet_rt' -o -name '.quintet-runtime-*' \) | head -n1)" ]]
@@ -1956,10 +1961,23 @@ rt_inst --scope project --target "$rt_proj" --uninstall-runtime
 [[ "$rt_rc" -eq 0 ]]
 cmp "$rt_proj/.quintet/runtime.json" "$tmp/rt-orig-config"
 
-# Uninstall keeps files the user changed, and a user-edited config.
+# Reinstall adds the bundled helpers to an earlier runtime layout and records them for uninstall.
 rt_fresh
 rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
 [[ "$rt_rc" -eq 0 ]]
+rt_manifest="$XDG_DATA_HOME/quintet/.quintet-runtime-manifest"
+grep -Fv 'skills/verification/scripts/' "$rt_manifest" > "$tmp/rt-old-manifest"
+cp -- "$tmp/rt-old-manifest" "$rt_manifest"
+for helper in "${rt_helpers[@]}"; do rm -- "$XDG_DATA_HOME/quintet/$helper"; done
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -eq 0 ]]
+for helper in "${rt_helpers[@]}"; do
+  cmp -- "$root/$helper" "$XDG_DATA_HOME/quintet/$helper"
+  grep -Fq -- "$XDG_DATA_HOME/quintet/$helper" "$rt_manifest"
+done
+# Uninstall keeps modified and unmanaged files, and a user-edited config.
+rt_user_helper="$XDG_DATA_HOME/quintet/skills/verification/scripts/notes.txt"
+printf 'user helper note\n' > "$rt_user_helper"
 printf '# mine\n' >> "$XDG_DATA_HOME/quintet/runtime/quintet_rt/cli.py"
 printf '\n' >> "$rt_proj/.quintet/runtime.json"
 printf 'user note\n' > "$rt_proj/.quintet/NOTES.txt"
@@ -1971,6 +1989,8 @@ cmp "$XDG_DATA_HOME/quintet/runtime/quintet_rt/cli.py" "$tmp/rt-edited-cli"
 cmp "$rt_proj/.quintet/runtime.json" "$tmp/rt-edited-config"
 grep -Fqx 'user note' "$rt_proj/.quintet/NOTES.txt"
 [[ ! -e "$XDG_DATA_HOME/quintet/runtime/quintet-rt" && ! -e "$XDG_DATA_HOME/quintet/agents" ]]
+grep -Fqx 'user helper note' "$rt_user_helper"
+for helper in "${rt_helpers[@]}"; do [[ ! -e "$XDG_DATA_HOME/quintet/$helper" ]]; done
 grep -Fq 'KEEP' "$tmp/rt-out"
 
 # A BLOCKED doctor does not pass silently: a config error exits 3, keeps the config, writes a marker, and a rerun clears it.

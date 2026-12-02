@@ -56,16 +56,19 @@ def _fake_commit_brief(files_dict, msg, verdict_line=None):
 
 
 class GatesAndRecoveryUnitTests(unittest.TestCase):
-    def test_find_script_in_pi_project_install(self):
+    def test_find_script_requires_runtime_copy(self):
         with tempfile.TemporaryDirectory() as tmp:
             project = os.path.join(tmp, "project")
             script = os.path.join(project, ".pi", "skills", "verification", "scripts", "check-graph.sh")
             os.makedirs(os.path.dirname(script))
             with open(script, "w", encoding="utf-8"):
                 pass
-            with mock.patch.object(gates, "ROOT_DEFAULT", os.path.join(tmp, "installed-runtime")), \
-                    mock.patch.dict(os.environ, {"HOME": os.path.join(tmp, "home")}, clear=True):
-                self.assertEqual(gates.find_script("check-graph.sh", project=project), script)
+            runtime_root = os.path.join(tmp, "installed-runtime")
+            missing = os.path.join(runtime_root, "skills", "verification", "scripts", "check-graph.sh")
+            with mock.patch.object(gates, "ROOT_DEFAULT", runtime_root):
+                with self.assertRaises(FileNotFoundError) as error:
+                    gates.find_script("check-graph.sh", project=project)
+            self.assertIn(missing, str(error.exception))
 
     def test_patterns_overlap_matches_check_graph_rules(self):
         self.assertTrue(gates.patterns_overlap("src/**", "src/a.py"))
@@ -225,6 +228,41 @@ class OrchestratorE2ETests(core.Base):
             f.write("JOIN; VERDICT PASS; INTEGRATION_REF %s; BASE %s; INPUT_REFS %s\n"
                     % (integration["ref"], base, inputs))
         return self.rt("task", "land", tid, "--combined-verdict-file", path)
+
+    def test_resume_uses_runtime_helpers_with_stale_saved_root(self):
+        repo, base = self._init_project_repo()
+        task = self._submit_native_task(repo, base, [{"id": "a", "write": ["a.txt"], "brief": "Add a.txt"}])
+        tid = self._verify_native_task(task)["task_id"]
+        tstore = recovery.TaskStore(os.path.join(self.state, "tasks", tid))
+        with mock.patch.object(worktrees, "create_integration_worktree", side_effect=RuntimeError("create failed")), \
+                mock.patch.object(recovery.TaskStore, "record_failure", side_effect=recovery.RecoveryBlocked("interrupted")):
+            rc, interrupted = self.rt("task", "land", tid)
+        self.assertEqual((rc, interrupted.get("reason")), (3, "interrupted"))
+        doc = tstore.load_task(tid)
+        self.assertIn("recovery_outbox", doc)
+
+        old_root = os.path.join(self.tmp, "old-quintet")
+        scripts = os.path.join(old_root, "skills", "verification", "scripts")
+        os.makedirs(scripts)
+        with open(os.path.join(scripts, "check-recovery.py"), "w", encoding="utf-8") as f:
+            f.write("raise SystemExit('old check-recovery.py: unrecognized argument --all-scopes')\n")
+        with open(os.path.join(scripts, "check-ownership.sh"), "w", encoding="utf-8") as f:
+            f.write("echo 'old check-ownership.sh: unrecognized option --clean or --commits' >&2\nexit 2\n")
+        doc["quintet_root"] = old_root
+        tstore.save_task(tid, doc)
+
+        rc, resumed = self.rt("task", "resume", tid)
+        self.assertEqual(rc, 1, resumed)
+        self.assertEqual(resumed["integration"]["last_error"], "create failed")
+        self.assertEqual(resumed["streams"]["a"]["state"], "verified")
+        self.assertEqual(resumed["recovery"]["scopes"]["integration"]["state"], "ready")
+        saved = tstore.load_task(tid)
+        self.assertNotIn("recovery_outbox", saved)
+        self.assertEqual(saved["quintet_root"], old_root)
+        rc, landed = self.rt("task", "retry", tid, "integration", "--evidence", "worktree can be created")
+        self.assertEqual(rc, 0, landed)
+        self.assertEqual(landed["status"], "landed")
+        self.assertEqual(landed["recovery"]["scopes"]["integration"]["state"], "complete")
 
     def test_cleanup_only_retry_invalidates_bound_dependents(self):
         repo, base = self._init_project_repo()

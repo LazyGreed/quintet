@@ -598,13 +598,17 @@ def act_uninstall(a):
                  os.path.join(qroot, "runtime", "quintet_rt", "__pycache__"),
                  os.path.join(qroot, "runtime", "quintet_rt", "adapters"),
                  os.path.join(qroot, "runtime", "quintet_rt"), os.path.join(qroot, "runtime"),
-                 os.path.join(qroot, "agents"), qroot]
+                 os.path.join(qroot, "agents")]
+        bundled_dirs = [os.path.join(qroot, rel) for rel in
+                        ("skills", "skills/verification", "skills/verification/scripts")]
+        if not any(os.path.islink(d) for d in bundled_dirs):
+            cands.extend(reversed(bundled_dirs))
+        cands.append(qroot)
         for d in cands:
-            if os.path.basename(d) in ("quintet", "runtime", "quintet_rt", "adapters", "agents", "__pycache__"):
-                try:
-                    os.rmdir(d)
-                except OSError:
-                    pass
+            try:
+                os.rmdir(d)
+            except OSError:
+                pass
     print("REMOVE %s%s" % (manifest, tag))
 
 def act_doctor(a):
@@ -866,19 +870,23 @@ rt_resolve() {
 
 install_runtime() {
   local f dst mode role st state prior_backup='-' backup='-' ours=0 write_cfg=1 keep_record=0 manifest record tmp
-  local -a rels=() dsts=()
+  local -a rels=(skills/verification/scripts/check-{graph,ownership,readonly}.sh
+                 skills/verification/scripts/check-recovery.py) dsts=()
   manifest="$rt_qroot/.quintet-runtime-manifest"
   record="$(rt_scope_record)" || return 1
-  while IFS= read -r f; do rels+=("$f"); done < <(cd "$source_dir/runtime" && find quintet-rt quintet_rt -type f -not -name '*.pyc' -not -path '*/__pycache__/*' | LC_ALL=C sort)
+  while IFS= read -r f; do rels+=("$f"); done < <(cd "$source_dir" && find runtime/quintet-rt runtime/quintet_rt -type f -not -name '*.pyc' -not -path '*/__pycache__/*' | LC_ALL=C sort)
   rt_nolink "$rt_qroot" "$rt_qstop" || return 1
   rt_nolink "$rt_cfg" "$rt_cfgstop" || return 1
-  for f in "${rels[@]}"; do rt_nolink "$rt_qroot/runtime/$f" "$rt_qstop" || return 1; done
+  for f in "${rels[@]}"; do rt_nolink "$rt_qroot/$f" "$rt_qstop" || return 1; done
   for role in nora felix vera iris; do rt_nolink "$rt_qroot/agents/$role.md" "$rt_qstop" || return 1; done
   report "RUNTIME install to $rt_qroot"
   for f in "${rels[@]}"; do
-    dst="$rt_qroot/runtime/$f"; mode=644
-    [[ "$f" != quintet-rt ]] || mode=755
-    rt_put_atomic "$source_dir/runtime/$f" "$dst" "$mode" || return 1
+    dst="$rt_qroot/$f"
+    case "$f" in
+      runtime/quintet-rt|skills/verification/scripts/*) mode=755 ;;
+      *) mode=644 ;;
+    esac
+    rt_put_atomic "$source_dir/$f" "$dst" "$mode" || return 1
     dsts+=("$dst")
   done
   for role in nora felix vera iris; do
