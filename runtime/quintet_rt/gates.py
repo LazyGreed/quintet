@@ -11,34 +11,12 @@ _VERDICT_STATUSES = ("PASS", "FAIL", "NOT RUN", "BLOCKED")
 
 
 def find_script(name, project=None, quintet_root=None):
-    """Locate a verification script across source checkout, project, and installed harness skill directories."""
-    candidates = []
-    for base in (quintet_root, ROOT_DEFAULT):
-        if base:
-            candidates.append(os.path.join(os.path.realpath(base), "skills", "verification", "scripts", name))
-    if project:
-        p = os.path.realpath(project)
-        candidates.extend([
-            os.path.join(p, "skills", "verification", "scripts", name),
-            os.path.join(p, ".agents", "skills", "verification", "scripts", name),
-            os.path.join(p, ".claude", "skills", "verification", "scripts", name),
-            os.path.join(p, ".pi", "agent", "skills", "verification", "scripts", name),
-            os.path.join(p, ".pi", "skills", "verification", "scripts", name),
-        ])
-    home = os.path.expanduser("~")
-    codex_home = os.environ.get("CODEX_HOME") or os.path.join(home, ".codex")
-    pi_dir = os.environ.get("PI_CODING_AGENT_DIR") or os.path.join(home, ".pi", "agent")
-    candidates.extend([
-        os.path.join(home, ".agents", "skills", "verification", "scripts", name),
-        os.path.join(home, ".claude", "skills", "verification", "scripts", name),
-        os.path.join(codex_home, "skills", "verification", "scripts", name),
-        os.path.join(pi_dir, "skills", "verification", "scripts", name),
-        os.path.join(home, ".gemini", "config", "plugins", "quintet", "skills", "verification", "scripts", name),
-    ])
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
-    raise FileNotFoundError("verification script %s not found in %s" % (name, ", ".join(candidates[:4])))
+    """Use the checker shipped alongside the running runtime."""
+    # Callers may pass task roots, which locate project state and role profiles.
+    path = os.path.join(ROOT_DEFAULT, "skills", "verification", "scripts", name)
+    if not os.path.isfile(path):
+        raise FileNotFoundError("runtime verification script missing: %s" % path)
+    return path
 
 
 def normalize_pattern(pattern):

@@ -1679,28 +1679,7 @@ snapshot_tree "$unread_codex_project" "$tmp/unread-codex-after"
 diff -u "$tmp/unread-codex-before" "$tmp/unread-codex-after"
 
 # ---- Heterogeneous runtime ------------------------------------------------
-# Offline: temp HOME per case, fake bwrap and the test-only fake adapter. No harness is called.
-rtbin="$tmp/rtbin"
-mkdir -p "$rtbin"
-cat > "$rtbin/bwrap" <<'BWRAP'
-#!/bin/sh
-# Permits a write only into the directory that is --bind'ed (not --ro-bind'ed) as the probe target.
-for a; do last=$a; done
-w=0
-while [ $# -gt 0 ]; do
-  if [ "$1" = -- ]; then shift; break; fi
-  if [ "$1" = --bind ] && [ "$(cd "$2" 2>/dev/null && pwd -P)" = "$(cd "$last" 2>/dev/null && pwd -P)" ]; then w=1; fi
-  shift
-done
-[ "$w" = 1 ] && exec "$@"
-exit 1
-BWRAP
-chmod +x "$rtbin/bwrap"
-mkdir -p "$tmp/rtblockbin"
-printf '#!/bin/sh\nexit 1\n' > "$tmp/rtblockbin/bwrap"
-chmod +x "$tmp/rtblockbin/bwrap"
-rt_base_path="$PATH"
-export PATH="$rtbin:$rt_base_path"
+# Use a temporary HOME per case and the test-only fake adapter for offline runs.
 export QUINTET_RT_TESTING=1 QUINTET_RT_FAKE_ADAPTER=1
 rt_case=0
 rt_fresh() {
@@ -1850,6 +1829,11 @@ PY
 # Runtime code lives only under the user's data directory; the project gets runtime.json and nothing else,
 # so a write-role worker in the project cannot change code the coordinator runs.
 [[ -x "$XDG_DATA_HOME/quintet/runtime/quintet-rt" && -f "$XDG_DATA_HOME/quintet/runtime/quintet_rt/cli.py" ]]
+rt_helpers=(skills/verification/scripts/check-{graph,ownership,readonly}.sh skills/verification/scripts/check-recovery.py)
+for helper in "${rt_helpers[@]}"; do
+  [[ -x "$XDG_DATA_HOME/quintet/$helper" && ! -e "$rt_proj/$helper" ]]
+  cmp -- "$root/$helper" "$XDG_DATA_HOME/quintet/$helper"
+done
 for role in felix vera iris nora; do [[ -f "$XDG_DATA_HOME/quintet/agents/$role.md" ]]; done
 [[ "$(find "$rt_proj/.quintet" | sort | tr '\n' ' ')" == "$rt_proj/.quintet $rt_proj/.quintet/runtime.json " ]]
 [[ -z "$(find "$rt_proj" \( -name 'quintet-rt' -o -name 'quintet_rt' -o -name '.quintet-runtime-*' \) | head -n1)" ]]
@@ -1956,10 +1940,23 @@ rt_inst --scope project --target "$rt_proj" --uninstall-runtime
 [[ "$rt_rc" -eq 0 ]]
 cmp "$rt_proj/.quintet/runtime.json" "$tmp/rt-orig-config"
 
-# Uninstall keeps files the user changed, and a user-edited config.
+# Reinstall adds the bundled helpers to an earlier runtime layout and records them for uninstall.
 rt_fresh
 rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
 [[ "$rt_rc" -eq 0 ]]
+rt_manifest="$XDG_DATA_HOME/quintet/.quintet-runtime-manifest"
+grep -Fv 'skills/verification/scripts/' "$rt_manifest" > "$tmp/rt-old-manifest"
+cp -- "$tmp/rt-old-manifest" "$rt_manifest"
+for helper in "${rt_helpers[@]}"; do rm -- "$XDG_DATA_HOME/quintet/$helper"; done
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -eq 0 ]]
+for helper in "${rt_helpers[@]}"; do
+  cmp -- "$root/$helper" "$XDG_DATA_HOME/quintet/$helper"
+  grep -Fq -- "$XDG_DATA_HOME/quintet/$helper" "$rt_manifest"
+done
+# Uninstall keeps modified and unmanaged files, and a user-edited config.
+rt_user_helper="$XDG_DATA_HOME/quintet/skills/verification/scripts/notes.txt"
+printf 'user helper note\n' > "$rt_user_helper"
 printf '# mine\n' >> "$XDG_DATA_HOME/quintet/runtime/quintet_rt/cli.py"
 printf '\n' >> "$rt_proj/.quintet/runtime.json"
 printf 'user note\n' > "$rt_proj/.quintet/NOTES.txt"
@@ -1971,6 +1968,8 @@ cmp "$XDG_DATA_HOME/quintet/runtime/quintet_rt/cli.py" "$tmp/rt-edited-cli"
 cmp "$rt_proj/.quintet/runtime.json" "$tmp/rt-edited-config"
 grep -Fqx 'user note' "$rt_proj/.quintet/NOTES.txt"
 [[ ! -e "$XDG_DATA_HOME/quintet/runtime/quintet-rt" && ! -e "$XDG_DATA_HOME/quintet/agents" ]]
+grep -Fqx 'user helper note' "$rt_user_helper"
+for helper in "${rt_helpers[@]}"; do [[ ! -e "$XDG_DATA_HOME/quintet/$helper" ]]; done
 grep -Fq 'KEEP' "$tmp/rt-out"
 
 # A BLOCKED doctor does not pass silently: a config error exits 3, keeps the config, writes a marker, and a rerun clears it.
@@ -2199,10 +2198,28 @@ rt_inst --scope global --uninstall-runtime --dry-run
 [[ "$rt_rc" -eq 1 ]]
 grep -Fq 'Refusing to uninstall' "$tmp/rt-err"
 [[ -f "$tmp/rt-outside2-$rt_case/quintet_rt/config.py" ]]
-# A symlink that stays inside the root is not an escape: restore the layout and uninstall cleanly.
+# Restore the layout and uninstall cleanly.
 rm "$rt_sym_data/runtime/quintet_rt"; mv "$tmp/rt-outside2-$rt_case/quintet_rt" "$rt_sym_data/runtime/quintet_rt"
 rt_inst --scope global --uninstall-runtime
 [[ "$rt_rc" -eq 0 && ! -e "$XDG_DATA_HOME/quintet" ]]
+
+# A symlink inside the root must also leave identical unmanaged helper copies untouched.
+rt_fresh
+rt_inst --harness claude --scope global --felix codex
+[[ "$rt_rc" -eq 0 ]]
+rt_sym_data="$(rt_data)"
+rt_scripts="$rt_sym_data/skills/verification/scripts"
+rt_unmanaged="$rt_sym_data/unmanaged-scripts"
+mkdir "$rt_unmanaged"
+cp -- "$rt_scripts/check-graph.sh" "$rt_unmanaged/check-graph.sh"
+mv -- "$rt_scripts" "$tmp/rt-original-scripts"
+ln -s -- "$rt_unmanaged" "$rt_scripts"
+snapshot_tree "$rt_sym_data" "$tmp/rt-sym-in-before"
+rt_inst --scope global --uninstall-runtime
+snapshot_tree "$rt_sym_data" "$tmp/rt-sym-in-after"
+diff -u "$tmp/rt-sym-in-before" "$tmp/rt-sym-in-after"
+[[ "$rt_rc" -eq 1 && -f "$XDG_CONFIG_HOME/quintet/runtime.json" ]]
+grep -Fq "Refusing to uninstall: $rt_scripts is a symlink" "$tmp/rt-err"
 
 # Flags win over the environment.
 QUINTET_FELIX=codex rt_inst --harness claude --scope project --target "$rt_proj" --felix claude
@@ -2452,7 +2469,6 @@ diff -u "$tmp/rt-legacy-before" "$tmp/rt-legacy-after"
 grep -Fqx '# Keep me' "$rt_proj/AGENTS.md"
 # S3R2-END
 
-export PATH="$rt_base_path"
 unset QUINTET_RT_TESTING QUINTET_RT_FAKE_ADAPTER
 
 echo 'install E2E PASS: harnesses, workflow switching, scope, idempotence, settings, web, personality, legacy archive, codex, size limits, and heterogeneous runtime'

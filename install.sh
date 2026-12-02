@@ -504,35 +504,32 @@ def act_scope_id(a):
     else:
         print("p-" + hashlib.sha256(os.path.realpath(a[1]).encode()).hexdigest()[:16])
 
-def escapes(path, root):
-    # True when a directory component between root and path is a symlink that resolves
-    # outside root (a lexical check would still call the path inside the root).
-    real_root = os.path.realpath(root)
-    rel = os.path.relpath(os.path.abspath(path), os.path.abspath(root))
-    cur = os.path.abspath(root)
-    for part in rel.split(os.sep)[:-1]:
-        cur = os.path.join(cur, part)
-        if os.path.islink(cur) and not inside(os.path.realpath(cur), real_root):
-            return cur
-    return None
-
 def act_uninstall(a):
+    from pathlib import Path
+
     dry, qroot, cfg, record, manifest = a[0] == "1", a[1], a[2], a[3], a[4]
     m = read_manifest(record)
     if m is None:
         print("NOTHING no runtime install recorded for this scope at %s; nothing to remove" % record)
         return
-    # Refuse before removing anything when the install tree was redirected outside its root.
+    # Check parents from the root down before deleting any files or walking runtime caches.
     fm = read_manifest(manifest)
     probes = [p for _, p in (fm["files"] if fm else []) if inside(p, qroot)]
     probes += [os.path.join(qroot, d, "x") for d in ("runtime", "agents", os.path.join("runtime", "quintet_rt"),
                os.path.join("runtime", "quintet_rt", "adapters"))]
+    runtime_root = Path(qroot)
     for p in probes:
-        bad = escapes(p, qroot)
-        if bad:
-            sys.stderr.write("Refusing to uninstall: %s is a symlink to %s, outside the runtime root %s\n"
-                             % (bad, os.path.realpath(bad), qroot))
-            sys.exit(1)
+        try:
+            parts = Path(p).relative_to(runtime_root).parts
+        except ValueError:
+            die("Refusing to uninstall: %s does not match the runtime root %s" % (p, qroot), code=1)
+        if ".." in parts:
+            die("Refusing to uninstall: %s contains a parent traversal" % p, code=1)
+        parent = runtime_root
+        for part in parts[:-1]:
+            parent /= part
+            if parent.is_symlink():
+                die("Refusing to uninstall: %s is a symlink" % parent, code=1)
     tag = " (dry run)" if dry else ""
     def drop(p):
         if not dry:
@@ -606,13 +603,17 @@ def act_uninstall(a):
                  os.path.join(qroot, "runtime", "quintet_rt", "__pycache__"),
                  os.path.join(qroot, "runtime", "quintet_rt", "adapters"),
                  os.path.join(qroot, "runtime", "quintet_rt"), os.path.join(qroot, "runtime"),
-                 os.path.join(qroot, "agents"), qroot]
+                 os.path.join(qroot, "agents")]
+        bundled_dirs = [os.path.join(qroot, rel) for rel in
+                        ("skills", "skills/verification", "skills/verification/scripts")]
+        if not any(os.path.islink(d) for d in bundled_dirs):
+            cands.extend(reversed(bundled_dirs))
+        cands.append(qroot)
         for d in cands:
-            if os.path.basename(d) in ("quintet", "runtime", "quintet_rt", "adapters", "agents", "__pycache__"):
-                try:
-                    os.rmdir(d)
-                except OSError:
-                    pass
+            try:
+                os.rmdir(d)
+            except OSError:
+                pass
     print("REMOVE %s%s" % (manifest, tag))
 
 def act_doctor(a):
@@ -929,19 +930,23 @@ rt_resolve() {
 
 install_runtime() {
   local f dst mode role st state prior_backup='-' backup='-' ours=0 write_cfg=1 keep_record=0 manifest record tmp
-  local -a rels=() dsts=()
+  local -a rels=(skills/verification/scripts/check-{graph,ownership,readonly}.sh
+                 skills/verification/scripts/check-recovery.py) dsts=()
   manifest="$rt_qroot/.quintet-runtime-manifest"
   record="$(rt_scope_record)" || return 1
-  while IFS= read -r f; do rels+=("$f"); done < <(cd "$source_dir/runtime" && find quintet-rt quintet_rt -type f -not -name '*.pyc' -not -path '*/__pycache__/*' | LC_ALL=C sort)
+  while IFS= read -r f; do rels+=("$f"); done < <(cd "$source_dir" && find runtime/quintet-rt runtime/quintet_rt -type f -not -name '*.pyc' -not -path '*/__pycache__/*' | LC_ALL=C sort)
   rt_nolink "$rt_qroot" "$rt_qstop" || return 1
   rt_nolink "$rt_cfg" "$rt_cfgstop" || return 1
-  for f in "${rels[@]}"; do rt_nolink "$rt_qroot/runtime/$f" "$rt_qstop" || return 1; done
+  for f in "${rels[@]}"; do rt_nolink "$rt_qroot/$f" "$rt_qstop" || return 1; done
   for role in nora felix vera iris; do rt_nolink "$rt_qroot/agents/$role.md" "$rt_qstop" || return 1; done
   report "RUNTIME install to $rt_qroot"
   for f in "${rels[@]}"; do
-    dst="$rt_qroot/runtime/$f"; mode=644
-    [[ "$f" != quintet-rt ]] || mode=755
-    rt_put_atomic "$source_dir/runtime/$f" "$dst" "$mode" || return 1
+    dst="$rt_qroot/$f"
+    case "$f" in
+      runtime/quintet-rt|skills/verification/scripts/*) mode=755 ;;
+      *) mode=644 ;;
+    esac
+    rt_put_atomic "$source_dir/$f" "$dst" "$mode" || return 1
     dsts+=("$dst")
   done
   for role in nora felix vera iris; do
