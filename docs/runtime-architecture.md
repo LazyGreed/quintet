@@ -27,13 +27,28 @@ quintet-rt (CLI, short-lived)
   state.py       state dir, session store, flock leases, pid + start-time identity tokens
   events.py      normalized event schema and validation
   supervisor.py  one detached process per session: runs the sandboxed harness, journals events
+  notify.py      Unix socket wakeups for wait and event followers
+  dag.py         task stages, native handoffs, stale evidence, and integration
+  worktrees.py   linked worktree provisioning and trial assembly
+  gates.py       V2 graph, ownership, and read-only gate subprocesses
+  recovery.py    SQLite task and attempt bindings, plus the V2 recovery ledger
   adapters/      one module per harness: argv, protocol driver, event mapping, capabilities
   cli.py         commands, prompt composition, exit codes
 ```
 
 `dispatch` validates, takes leases, writes the session record, and starts a
 supervisor (`python -I -B -c ...` in its own session) that outlives the CLI process.
-Later commands only read files.
+`wait` and `events --follow` use a Unix socket to wake on journal updates or
+supervisor exit. Session metadata and the event journal remain on disk. Older
+sessions without a reachable socket use a timed state recheck.
+
+Task commands advance stages under a per-task lock and reconcile session results
+against their recorded checkouts. The DAG runs V2 gates for prerequisites,
+independent stream evidence and integration. Native handoffs require an operator
+to launch the worker and attach its evidence. A submitted verdict supplies the
+observer's report. The runtime verifies its bindings and the checkout snapshot,
+while the observer runs the acceptance checks. Linked worktrees and task records
+remain available for recovery after interruption.
 
 ### Configuration
 

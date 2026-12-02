@@ -1013,7 +1013,7 @@ install_personality() {
 }
 render_coordinator() {
   local marker='Source default is [v2](workflows/v2.md). <!-- QUINTET WORKFLOW -->'
-  local with_rt="${1:-0}"
+  local with_rt="$1" refs="$2"
   # Skip any managed block and its trailing separator in a self-installed checkout.
   # The runtime section is kept only for the coordinator file of a heterogeneous install.
   if ! managed_outside_text "$source_dir/AGENTS.md" |
@@ -1029,13 +1029,25 @@ render_coordinator() {
       { print }
       END { if (inb || bad) exit 1 }
     ' |
-    awk -v marker="$marker" '
+    awk -v marker="$marker" -v refs="$refs" '
       NR == FNR { policy = policy (FNR == 1 ? "#" : "") $0 "\n"; next }
+      $0 == marker {
+        markers++
+        if (refs != "") { blanks = 0; next }
+        while (blanks > 0) { print ""; blanks-- }
+        printf "%s", policy; next
+      }
+      $0 == "<!-- QUINTET ROUTED WORKFLOW START -->" { in_routed = 1; blocks++; next }
+      $0 == "<!-- QUINTET ROUTED WORKFLOW END -->" { in_routed = 0; after_routed = 1; next }
+      in_routed && refs == "" { next }
+      after_routed { after_routed = 0; if (refs == "" && $0 == "") next }
+      in_routed {
+        sub(/workflows\/v2\.md/, refs "/v2.md")
+        sub(/docs\/workflow\.md/, refs "/workflow.md")
+      }
       $0 == "" { blanks++; next }
-      { while (blanks > 0) { print ""; blanks-- } }
-      $0 == marker { printf "%s", policy; markers++; next }
-      { print }
-      END { if (markers != 1) exit 1 }
+      { while (blanks > 0) { print ""; blanks-- } print }
+      END { if (markers != 1 || blocks != 1 || in_routed) exit 1 }
     ' "$source_dir/workflows/$workflow.md" -; then
     echo "Cannot render workflow $workflow from $source_dir/AGENTS.md" >&2
     return 1
@@ -1047,11 +1059,21 @@ render_coordinator() {
   awk '{ sub(/\r$/, ""); print }' "$personality_file"
 }
 
-# Both global and project scopes install the full coordinator contract and personality.
 render_instructions() {
-  local with_rt=0
-  if ((rt_enabled)) && [[ "$1" == "$(rt_coordinator_file)" ]]; then with_rt=1; fi
-  render_coordinator "$with_rt"
+  local with_rt=0 refs=''
+  if ((rt_enabled)) && [[ "$1" == "$(rt_coordinator_file)" ]]; then
+    with_rt=1
+    if [[ "$workflow" == v2 ]]; then
+      case "$rt_coord:$scope" in
+        pi:project) refs=.pi/ ;;
+        claude:project) refs=.claude/ ;;
+        codex:project) refs=.agents/ ;;
+        agy:*) refs=../ ;;
+      esac
+      refs+=skills/verification/references
+    fi
+  fi
+  render_coordinator "$with_rt" "$refs"
 }
 
 role_description() {

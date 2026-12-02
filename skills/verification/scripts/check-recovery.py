@@ -60,6 +60,9 @@ def parser():
         command = commands.add_parser(name, help=description, description=description, allow_abbrev=False)
         command.add_argument("scope", type=nonempty, help="original stream ID or the reserved integration scope")
         command.add_argument("--evidence", required=True, type=nonempty, help="observation or durable evidence reference")
+        if name == "baseline":
+            command.add_argument("--limit", type=positive, default=None,
+                                 help=f"retry limit when creating ledger lazily (default: {DEFAULT_LIMIT})")
         if name in ("begin", "finish"):
             command.add_argument("--attempt", type=positive, required=True, help="retry number shown by status")
         if name == "begin":
@@ -238,22 +241,39 @@ def record(args, scope):
     raise RecoveryError(f"{action} is unavailable while scope is {state} ({scope['reason']})")
 
 
+def _init_schema(db, limit):
+    db.execute("CREATE TABLE settings (attempt_limit INTEGER NOT NULL)")
+    db.execute("INSERT INTO settings VALUES (?)", (limit,))
+    db.execute("""CREATE TABLE events (
+        sequence INTEGER PRIMARY KEY, scope TEXT NOT NULL,
+        recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, data TEXT NOT NULL
+    )""")
+
+
+def _uninitialized_status(scope):
+    if scope is not None:
+        raise RecoveryError("unknown scope; check status without a scope for the original IDs")
+    return {"limit": None, "stagnation_limit": STAGNATION_LIMIT, "scopes": {}, "initialized": False}
+
+
 def run(db, args):
     if args.command == "init":
         if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
             raise RecoveryError("ledger already initialized or path contains another database")
-        db.execute("CREATE TABLE settings (attempt_limit INTEGER NOT NULL)")
-        db.execute("INSERT INTO settings VALUES (?)", (args.limit,))
-        db.execute("""CREATE TABLE events (
-            sequence INTEGER PRIMARY KEY, scope TEXT NOT NULL,
-            recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, data TEXT NOT NULL
-        )""")
+        _init_schema(db, args.limit)
         return {"limit": args.limit, "stagnation_limit": STAGNATION_LIMIT, "scopes": {}}
+
+    if args.command in ("baseline", "status") and not db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+        if args.command == "status":
+            return _uninitialized_status(args.scope)
+        _init_schema(db, DEFAULT_LIMIT if args.limit is None else args.limit)
 
     setting = db.execute("SELECT attempt_limit FROM settings").fetchone()
     if setting is None:
         raise RecoveryError("ledger has no pinned retry limit")
     limit = setting[0]
+    if args.command == "baseline" and args.limit is not None and args.limit != limit:
+        raise RecoveryError(f"ledger already initialized with pinned limit {limit}")
     sql = "SELECT sequence, scope, recorded_at, data FROM events"
     if args.scope is None:
         rows = db.execute(sql + " ORDER BY sequence")
@@ -282,11 +302,18 @@ def run(db, args):
 
 def main():
     args = parser().parse_args()
-    mode = {"init": "rwc", "status": "ro"}.get(args.command, "rw")
+    mode = {"init": "rwc", "baseline": "rwc", "status": "ro"}.get(args.command, "rw")
     try:
-        with closing(sqlite3.connect(f"{args.ledger.resolve().as_uri()}?mode={mode}", uri=True)) as db, db:
-            db.execute("BEGIN" if mode == "ro" else "BEGIN IMMEDIATE")
-            output = run(db, args)
+        if args.command == "status" and not args.ledger.exists():
+            output = _uninitialized_status(args.scope)
+        else:
+            if args.command == "baseline":
+                failure_fields(args, comparable=True)
+            if mode == "rwc":
+                args.ledger.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(f"{args.ledger.resolve().as_uri()}?mode={mode}", uri=True)) as db, db:
+                db.execute("BEGIN" if mode == "ro" else "BEGIN IMMEDIATE")
+                output = run(db, args)
     except RecoveryError as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
         return 1

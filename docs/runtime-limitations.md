@@ -145,10 +145,10 @@ Priority is a judgment about operator impact, not a measurement.
     `session.json` without a handler (`tests/live-rt-common.py`), so an unreadable
     file raises during cleanup. The first pass over the sessions does catch `OSError`
     and `ValueError`. (`code-read`, from an independent review)
-22. **The benchmark `Sampler` thread can leak.** `bench/run.py` calls
-    `sampler.finish()` after the run, not in a `finally`. An exception in between
-    leaves the daemon thread sampling until the process exits. (`code-read`, from an
-    independent review)
+22. **V3 preserves abandoned task worktrees.** Merge conflicts block trial or
+    integration assembly. The runtime keeps the linked worktrees and recovery
+    records for inspection. Resolving conflicts and merging the target branch
+    require coordinator action.
 23. **The TUI install target list has no Codex entry.** The checkboxes offer `pi`,
     `claude` and `antigravity` only. The routing screen (`r`) cycles a role through
     `pi`, `claude`, `codex` and `agy`. To install for Codex, use `--harness codex`.
@@ -184,6 +184,13 @@ The full list, with reasons, is in
 | macOS | `BLOCKED` |
 | CI with a real `bwrap` | `NOT RUN` |
 | Byte-for-byte compatibility of native-only Pi installs with the pre-runtime installer | `NOT RUN` |
+
+The three-arm provider trial is also `NOT RUN`. Pi `group/free` is the required
+model for every arm. Model identity in coordinator and worker environments, account
+readiness, and provider billing are unverified. In the offline profiler,
+subprocess totals cover the instrumented launch points. Shell descendants that do
+not run traced Git or Python remain outside the count. See the
+[measurement and trial protocol](runtime-testing-and-benchmarks.md#profile-a-replay).
 
 ## Related
 

@@ -161,6 +161,43 @@ quintet-rt result "$id"
 
 Session ids look like `20261129T101530-a1b2c3`.
 
+### V3 task orchestration
+
+Submit a single stream from a brief, or submit a JSON spec for a graph of streams.
+`submit` pins the local target branch and creates linked worktrees. A spec has a
+`streams` array with `id`, `write` and `brief` for each stream. Use `depends` for
+hard dependencies and `read_depends` with `read` patterns for read-only dependencies.
+Use `vera_brief` and the task-level `combined_brief` to specify acceptance checks.
+
+```sh
+quintet-rt task submit --base main --brief brief.md --owned 'src/**'
+quintet-rt task run "$tid" --timeout 1800
+quintet-rt task status "$tid"
+```
+
+Set `tid` from the `task_id` returned by submit. `run` advances runtime stages until
+it needs a native handoff, reaches a terminal state, or times out. `step --wait`
+advances one round and waits for a session to finish. For a native stage, use the
+worktree and brief in `native_ready`. After Felix commits, attach the result with
+`task attach "$tid" STREAM --stage felix`. Attach native Vera's structured `STREAM`
+verdict with `task attach "$tid" STREAM --stage vera --verdict-file verdict.txt`.
+`task handoff "$tid" STREAM --stage vera` prints the bindings and review instructions.
+A dependent Vera reviews a separate clean worktree that combines the stream tip
+with its verified prerequisites. A merge conflict blocks creation of that trial.
+
+`--no-verify` applies to the single-stream fast path. DAG streams require independent
+Vera verdicts. After all streams pass, `task land "$tid"` prepares the integration
+checkout. For a DAG, obtain the combined instructions with
+`task handoff "$tid" --stage combined`, run the specified checks in the prepared
+checkout, then record the `JOIN` verdict with
+`task land "$tid" --combined-verdict-file combined.txt`. Use
+`task land "$tid" --combined-verify` to run a routed Vera for that check. A successful
+landing prepares the integration branch for separate target-merge approval.
+
+Use `task resume "$tid"` to reconcile session and checkout state, or add `--run`
+to continue advancing available stages. Review preserved worktrees and recovery
+state before retrying a blocked stream.
+
 ### Leases and ownership claims
 
 - Write sessions take two exclusive leases (the working directory, and role plus
