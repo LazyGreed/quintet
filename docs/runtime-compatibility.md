@@ -150,7 +150,7 @@ installer does these steps:
 3. It adds a short `## Runtime` routing section to the coordinator's instruction
    file. With workflow `v2`, it also replaces the full workflow body in that file
    with the shorter routed workflow block, which keeps the `## Workflow v2`
-   heading. All-native choices get neither change.
+   heading. Without a routed role or `--with-runtime`, neither change is made.
 4. It runs `quintet-rt doctor` (read-only, no model calls).
 
 A project-scope install writes nothing runtime-related under `PROJECT/` except
