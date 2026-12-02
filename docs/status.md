@@ -20,6 +20,7 @@ claim and link here for the detail. Label meanings are in
 
 - [Host and revisions](#host-and-revisions)
 - [Current implementation evidence](#current-implementation-evidence)
+- [Remote CI](#remote-ci)
 - [Observed results](#observed-results)
   - [Hardening round (reviewer findings fixed)](#hardening-round-reviewer-findings-fixed)
   - [Harness versions seen on the host](#harness-versions-seen-on-the-host)
@@ -63,6 +64,17 @@ five commits. Earlier project installs from the intermediate installer commit
   unreadable configuration, and uses safer file-mode changes (`code-read`).
 - `67ef600` batches per-commit Git ownership proofs and task recovery publications
   (`code-read`). The change has no measured latency, throughput, token or cost result.
+
+## Remote CI
+
+Observed on 2026-12-02 from GitHub Actions job `test`. These runs do not include live provider calls or benchmarks.
+
+| Commit | Run | Result |
+| --- | --- | --- |
+| `3d0b552` (includes `f98b57d`) | [46855026851](https://github.com/LazyGreed/quintet/actions/runs/46855026851) | success, head `3d0b552c7442a6f19338940af71556deca2e9ed4` |
+| `811e4cd` | [46859449688](https://github.com/LazyGreed/quintet/actions/runs/46859449688) | success, head `811e4cde603c091471d8583ced18cd7f032c1210` |
+
+`3d0b552` places new worktrees under `<project>/.wt/<task>/<stream>/`. `811e4cd` ships the updated coordinator voice and the optional private profile contract. The job steps for runtime unit tests, installer E2E, and TUI E2E passed in both runs.
 
 ## Observed results
 
