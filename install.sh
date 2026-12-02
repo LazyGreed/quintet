@@ -496,35 +496,32 @@ def act_scope_id(a):
     else:
         print("p-" + hashlib.sha256(os.path.realpath(a[1]).encode()).hexdigest()[:16])
 
-def escapes(path, root):
-    # True when a directory component between root and path is a symlink that resolves
-    # outside root (a lexical check would still call the path inside the root).
-    real_root = os.path.realpath(root)
-    rel = os.path.relpath(os.path.abspath(path), os.path.abspath(root))
-    cur = os.path.abspath(root)
-    for part in rel.split(os.sep)[:-1]:
-        cur = os.path.join(cur, part)
-        if os.path.islink(cur) and not inside(os.path.realpath(cur), real_root):
-            return cur
-    return None
-
 def act_uninstall(a):
+    from pathlib import Path
+
     dry, qroot, cfg, record, manifest = a[0] == "1", a[1], a[2], a[3], a[4]
     m = read_manifest(record)
     if m is None:
         print("NOTHING no runtime install recorded for this scope at %s; nothing to remove" % record)
         return
-    # Refuse before removing anything when the install tree was redirected outside its root.
+    # Check parents from the root down before deleting any files or walking runtime caches.
     fm = read_manifest(manifest)
     probes = [p for _, p in (fm["files"] if fm else []) if inside(p, qroot)]
     probes += [os.path.join(qroot, d, "x") for d in ("runtime", "agents", os.path.join("runtime", "quintet_rt"),
                os.path.join("runtime", "quintet_rt", "adapters"))]
+    runtime_root = Path(qroot)
     for p in probes:
-        bad = escapes(p, qroot)
-        if bad:
-            sys.stderr.write("Refusing to uninstall: %s is a symlink to %s, outside the runtime root %s\n"
-                             % (bad, os.path.realpath(bad), qroot))
-            sys.exit(1)
+        try:
+            parts = Path(p).relative_to(runtime_root).parts
+        except ValueError:
+            die("Refusing to uninstall: %s does not match the runtime root %s" % (p, qroot), code=1)
+        if ".." in parts:
+            die("Refusing to uninstall: %s contains a parent traversal" % p, code=1)
+        parent = runtime_root
+        for part in parts[:-1]:
+            parent /= part
+            if parent.is_symlink():
+                die("Refusing to uninstall: %s is a symlink" % parent, code=1)
     tag = " (dry run)" if dry else ""
     def drop(p):
         if not dry:
