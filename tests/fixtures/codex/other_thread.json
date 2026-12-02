@@ -1,127 +1,127 @@
 {
-  "_synthetic": "SYNTHETIC hand-written scenario for tests/fixtures/codex/fake_server.py; not captured from a real Codex.",
-  "_scenario": "events from a different thread (a delegated agent) must not leak into this session",
-  "on": {
-    "initialize": [
-      {
-        "reply": {
-          "userAgent": "synthetic/0",
-          "codexHome": "/tmp/qhome",
-          "platformFamily": "unix",
-          "platformOs": "linux"
-        }
-      },
-      {
-        "send": {
-          "method": "remoteControl/status/changed",
-          "params": {
-            "status": "disabled"
-          }
-        }
+ "_synthetic": "SYNTHETIC hand-written scenario for tests/fixtures/codex/fake_server.py; not captured from a real Codex.",
+ "_scenario": "events from a different thread (a delegated agent) must not leak into this session",
+ "on": {
+  "initialize": [
+   {
+    "reply": {
+     "userAgent": "synthetic/0",
+     "codexHome": "/tmp/qhome",
+     "platformFamily": "unix",
+     "platformOs": "linux"
+    }
+   },
+   {
+    "send": {
+     "method": "remoteControl/status/changed",
+     "params": {
+      "status": "disabled"
+     }
+    }
+   }
+  ],
+  "thread/start": [
+   {
+    "reply": {
+     "thread": {
+      "id": "0194f0aa-0000-7000-8000-000000000001"
+     },
+     "model": "synthetic-model",
+     "approvalPolicy": "never",
+     "sandbox": {
+      "type": "readOnly",
+      "networkAccess": true
+     },
+     "cwd": "/work",
+     "approvalsReviewer": "user"
+    }
+   },
+   {
+    "send": {
+     "method": "thread/started",
+     "params": {
+      "thread": {
+       "id": "0194f0aa-0000-7000-8000-000000000001"
       }
-    ],
-    "thread/start": [
-      {
-        "reply": {
-          "thread": {
-            "id": "0194f0aa-0000-7000-8000-000000000001"
-          },
-          "model": "synthetic-model",
-          "approvalPolicy": "never",
-          "sandbox": {
-            "type": "readOnly",
-            "networkAccess": true
-          },
-          "cwd": "/work",
-          "approvalsReviewer": "user"
-        }
-      },
-      {
-        "send": {
-          "method": "thread/started",
-          "params": {
-            "thread": {
-              "id": "0194f0aa-0000-7000-8000-000000000001"
-            }
-          }
-        }
+     }
+    }
+   }
+  ],
+  "turn/start": [
+   {
+    "reply": {
+     "turn": {
+      "id": "turn-1",
+      "status": "inProgress",
+      "items": []
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "turn/started",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turn": {
+       "id": "turn-1",
+       "status": "inProgress",
+       "items": []
       }
-    ],
-    "turn/start": [
-      {
-        "reply": {
-          "turn": {
-            "id": "turn-1",
-            "status": "inProgress",
-            "items": []
-          }
-        }
-      },
-      {
-        "send": {
-          "method": "turn/started",
-          "params": {
-            "threadId": "0194f0aa-0000-7000-8000-000000000001",
-            "turn": {
-              "id": "turn-1",
-              "status": "inProgress",
-              "items": []
-            }
-          }
-        }
-      },
-      {
-        "send": {
-          "method": "item/agentMessage/delta",
-          "params": {
-            "threadId": "0194f0aa-0000-7000-8000-0000000000ff",
-            "turnId": "turn-9",
-            "itemId": "x",
-            "delta": "FOREIGN"
-          }
-        }
-      },
-      {
-        "send": {
-          "method": "turn/completed",
-          "params": {
-            "threadId": "0194f0aa-0000-7000-8000-0000000000ff",
-            "turn": {
-              "id": "turn-9",
-              "status": "failed",
-              "items": []
-            }
-          }
-        }
-      },
-      {
-        "send": {
-          "method": "item/completed",
-          "params": {
-            "threadId": "0194f0aa-0000-7000-8000-000000000001",
-            "turnId": "turn-1",
-            "item": {
-              "type": "agentMessage",
-              "id": "m1",
-              "text": "mine",
-              "phase": "final_answer"
-            }
-          }
-        }
-      },
-      {
-        "send": {
-          "method": "turn/completed",
-          "params": {
-            "threadId": "0194f0aa-0000-7000-8000-000000000001",
-            "turn": {
-              "id": "turn-1",
-              "status": "completed",
-              "items": []
-            }
-          }
-        }
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "item/agentMessage/delta",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-0000000000ff",
+      "turnId": "turn-9",
+      "itemId": "x",
+      "delta": "FOREIGN"
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "turn/completed",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-0000000000ff",
+      "turn": {
+       "id": "turn-9",
+       "status": "failed",
+       "items": []
       }
-    ]
-  }
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "item/completed",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "item": {
+       "type": "agentMessage",
+       "id": "m1",
+       "text": "mine",
+       "phase": "final_answer"
+      }
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "turn/completed",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turn": {
+       "id": "turn-1",
+       "status": "completed",
+       "items": []
+      }
+     }
+    }
+   }
+  ]
+ }
 }

@@ -36,7 +36,6 @@ READ_TOOLS = ("Read", "Grep", "Glob")
 WRITE_TOOLS = READ_TOOLS + ("Edit", "Write", "Bash")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]@+-]{0,127}")
-EXIT_WAIT = 10.0  # seconds to let claude exit after the result and stdin EOF
 VERSION_RE = re.compile(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.]+)?)")
 SESSION_NS = uuid.UUID("5e1d4c1c-6b0e-4a54-9a0c-0f8f3b7a2c11")
 
@@ -175,6 +174,7 @@ def user_message(text):
 
 class Adapter(base.Adapter):
     name = "claude"
+    shutdown_grace = 10.0
 
     def __init__(self, name=None):
         base.Adapter.__init__(self, name)
@@ -194,11 +194,8 @@ class Adapter(base.Adapter):
     def harness_effort_map(self):
         return {e: e for e in EFFORTS}
 
-    def tool_restriction(self, access):
+    def tool_restriction(self, access, permissions="role"):
         return "enforced"
-
-    def readonly_paths(self):
-        return []
 
     def tools_for(self, access):
         return WRITE_TOOLS if access == "write" else READ_TOOLS
@@ -306,10 +303,6 @@ class Adapter(base.Adapter):
             if st["result"] is not None:
                 break
         self._close_stdin(proc)
-        try:
-            proc.wait(EXIT_WAIT)
-        except subprocess.TimeoutExpired:
-            pass  # the supervisor sweeps the process group; the verdict is the result event, not the exit
         return st["result"]
 
     def handle(self, proc, msg, emit, st):

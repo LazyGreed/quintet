@@ -1,237 +1,237 @@
 {
-  "_synthetic": "SYNTHETIC hand-written scenario for tests/fixtures/codex/fake_server.py; not captured from a real Codex.",
-  "_scenario": "server asks for every kind of approval/elicitation; each must be answered with a denial or error before the turn finishes",
-  "on": {
-    "initialize": [
-      {
-        "reply": {
-          "userAgent": "synthetic/0",
-          "codexHome": "/tmp/qhome",
-          "platformFamily": "unix",
-          "platformOs": "linux"
-        }
-      },
-      {
-        "send": {
-          "method": "remoteControl/status/changed",
-          "params": {
-            "status": "disabled"
-          }
-        }
+ "_synthetic": "SYNTHETIC hand-written scenario for tests/fixtures/codex/fake_server.py; not captured from a real Codex.",
+ "_scenario": "server asks for every kind of approval/elicitation; each must be answered with a denial or error before the turn finishes",
+ "on": {
+  "initialize": [
+   {
+    "reply": {
+     "userAgent": "synthetic/0",
+     "codexHome": "/tmp/qhome",
+     "platformFamily": "unix",
+     "platformOs": "linux"
+    }
+   },
+   {
+    "send": {
+     "method": "remoteControl/status/changed",
+     "params": {
+      "status": "disabled"
+     }
+    }
+   }
+  ],
+  "thread/start": [
+   {
+    "reply": {
+     "thread": {
+      "id": "0194f0aa-0000-7000-8000-000000000001"
+     },
+     "model": "synthetic-model",
+     "approvalPolicy": "never",
+     "sandbox": {
+      "type": "readOnly",
+      "networkAccess": true
+     },
+     "cwd": "/work",
+     "approvalsReviewer": "user"
+    }
+   },
+   {
+    "send": {
+     "method": "thread/started",
+     "params": {
+      "thread": {
+       "id": "0194f0aa-0000-7000-8000-000000000001"
       }
-    ],
-    "thread/start": [
-      {
-        "reply": {
-          "thread": {
-            "id": "0194f0aa-0000-7000-8000-000000000001"
-          },
-          "model": "synthetic-model",
-          "approvalPolicy": "never",
-          "sandbox": {
-            "type": "readOnly",
-            "networkAccess": true
-          },
-          "cwd": "/work",
-          "approvalsReviewer": "user"
-        }
-      },
-      {
-        "send": {
-          "method": "thread/started",
-          "params": {
-            "thread": {
-              "id": "0194f0aa-0000-7000-8000-000000000001"
-            }
-          }
-        }
+     }
+    }
+   }
+  ],
+  "turn/start": [
+   {
+    "reply": {
+     "turn": {
+      "id": "turn-1",
+      "status": "inProgress",
+      "items": []
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "turn/started",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turn": {
+       "id": "turn-1",
+       "status": "inProgress",
+       "items": []
       }
-    ],
-    "turn/start": [
-      {
-        "reply": {
-          "turn": {
-            "id": "turn-1",
-            "status": "inProgress",
-            "items": []
-          }
-        }
-      },
-      {
-        "send": {
-          "method": "turn/started",
-          "params": {
-            "threadId": "0194f0aa-0000-7000-8000-000000000001",
-            "turn": {
-              "id": "turn-1",
-              "status": "inProgress",
-              "items": []
-            }
-          }
-        }
-      },
-      {
-        "send": {
-          "id": "srv-1",
-          "method": "item/commandExecution/requestApproval",
-          "params": {
-            "threadId": "0194f0aa-0000-7000-8000-000000000001",
-            "turnId": "turn-1",
-            "itemId": "c1",
-            "command": "rm -rf /"
-          }
-        }
-      },
-      {
-        "await_id": "srv-1"
-      },
-      {
-        "send": {
-          "id": "srv-2",
-          "method": "item/fileChange/requestApproval",
-          "params": {
-            "threadId": "0194f0aa-0000-7000-8000-000000000001",
-            "turnId": "turn-1",
-            "itemId": "f1"
-          }
-        }
-      },
-      {
-        "await_id": "srv-2"
-      },
-      {
-        "send": {
-          "id": "srv-3",
-          "method": "item/permissions/requestApproval",
-          "params": {
-            "threadId": "0194f0aa-0000-7000-8000-000000000001",
-            "turnId": "turn-1",
-            "itemId": "p1",
-            "cwd": "/work",
-            "permissions": {
-              "network": true
-            }
-          }
-        }
-      },
-      {
-        "await_id": "srv-3"
-      },
-      {
-        "send": {
-          "id": "srv-4",
-          "method": "mcpServer/elicitation/request",
-          "params": {
-            "threadId": "0194f0aa-0000-7000-8000-000000000001",
-            "serverName": "x"
-          }
-        }
-      },
-      {
-        "await_id": "srv-4"
-      },
-      {
-        "send": {
-          "id": "srv-5",
-          "method": "item/tool/requestUserInput",
-          "params": {
-            "threadId": "0194f0aa-0000-7000-8000-000000000001",
-            "turnId": "turn-1",
-            "itemId": "q1",
-            "questions": []
-          }
-        }
-      },
-      {
-        "await_id": "srv-5"
-      },
-      {
-        "send": {
-          "id": "srv-6",
-          "method": "item/tool/call",
-          "params": {
-            "threadId": "0194f0aa-0000-7000-8000-000000000001",
-            "turnId": "turn-1",
-            "callId": "k",
-            "tool": "t",
-            "arguments": {}
-          }
-        }
-      },
-      {
-        "await_id": "srv-6"
-      },
-      {
-        "send": {
-          "id": "srv-7",
-          "method": "applyPatchApproval",
-          "params": {
-            "conversationId": "0194f0aa-0000-7000-8000-000000000001",
-            "callId": "k",
-            "fileChanges": {}
-          }
-        }
-      },
-      {
-        "await_id": "srv-7"
-      },
-      {
-        "send": {
-          "id": "srv-8",
-          "method": "execCommandApproval",
-          "params": {
-            "conversationId": "0194f0aa-0000-7000-8000-000000000001",
-            "callId": "k",
-            "command": [
-              "x"
-            ],
-            "cwd": "/work"
-          }
-        }
-      },
-      {
-        "await_id": "srv-8"
-      },
-      {
-        "send": {
-          "id": "srv-9",
-          "method": "account/chatgptAuthTokens/refresh",
-          "params": {
-            "reason": "unauthorized"
-          }
-        }
-      },
-      {
-        "await_id": "srv-9"
-      },
-      {
-        "send": {
-          "method": "item/completed",
-          "params": {
-            "threadId": "0194f0aa-0000-7000-8000-000000000001",
-            "turnId": "turn-1",
-            "item": {
-              "type": "agentMessage",
-              "id": "m1",
-              "text": "denied everything",
-              "phase": "final_answer"
-            }
-          }
-        }
-      },
-      {
-        "send": {
-          "method": "turn/completed",
-          "params": {
-            "threadId": "0194f0aa-0000-7000-8000-000000000001",
-            "turn": {
-              "id": "turn-1",
-              "status": "completed",
-              "items": []
-            }
-          }
-        }
+     }
+    }
+   },
+   {
+    "send": {
+     "id": "srv-1",
+     "method": "item/commandExecution/requestApproval",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "itemId": "c1",
+      "command": "rm -rf /"
+     }
+    }
+   },
+   {
+    "await_id": "srv-1"
+   },
+   {
+    "send": {
+     "id": "srv-2",
+     "method": "item/fileChange/requestApproval",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "itemId": "f1"
+     }
+    }
+   },
+   {
+    "await_id": "srv-2"
+   },
+   {
+    "send": {
+     "id": "srv-3",
+     "method": "item/permissions/requestApproval",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "itemId": "p1",
+      "cwd": "/work",
+      "permissions": {
+       "network": true
       }
-    ]
-  }
+     }
+    }
+   },
+   {
+    "await_id": "srv-3"
+   },
+   {
+    "send": {
+     "id": "srv-4",
+     "method": "mcpServer/elicitation/request",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "serverName": "x"
+     }
+    }
+   },
+   {
+    "await_id": "srv-4"
+   },
+   {
+    "send": {
+     "id": "srv-5",
+     "method": "item/tool/requestUserInput",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "itemId": "q1",
+      "questions": []
+     }
+    }
+   },
+   {
+    "await_id": "srv-5"
+   },
+   {
+    "send": {
+     "id": "srv-6",
+     "method": "item/tool/call",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "callId": "k",
+      "tool": "t",
+      "arguments": {}
+     }
+    }
+   },
+   {
+    "await_id": "srv-6"
+   },
+   {
+    "send": {
+     "id": "srv-7",
+     "method": "applyPatchApproval",
+     "params": {
+      "conversationId": "0194f0aa-0000-7000-8000-000000000001",
+      "callId": "k",
+      "fileChanges": {}
+     }
+    }
+   },
+   {
+    "await_id": "srv-7"
+   },
+   {
+    "send": {
+     "id": "srv-8",
+     "method": "execCommandApproval",
+     "params": {
+      "conversationId": "0194f0aa-0000-7000-8000-000000000001",
+      "callId": "k",
+      "command": [
+       "x"
+      ],
+      "cwd": "/work"
+     }
+    }
+   },
+   {
+    "await_id": "srv-8"
+   },
+   {
+    "send": {
+     "id": "srv-9",
+     "method": "account/chatgptAuthTokens/refresh",
+     "params": {
+      "reason": "unauthorized"
+     }
+    }
+   },
+   {
+    "await_id": "srv-9"
+   },
+   {
+    "send": {
+     "method": "item/completed",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turnId": "turn-1",
+      "item": {
+       "type": "agentMessage",
+       "id": "m1",
+       "text": "denied everything",
+       "phase": "final_answer"
+      }
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "turn/completed",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turn": {
+       "id": "turn-1",
+       "status": "completed",
+       "items": []
+      }
+     }
+    }
+   }
+  ]
+ }
 }

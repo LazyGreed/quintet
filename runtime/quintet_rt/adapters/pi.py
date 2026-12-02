@@ -9,8 +9,8 @@ installed docs (docs/rpc.md, rpc-commands.md, json.md, rpc-extension-ui.md); NO 
 the fixtures under tests/fixtures/pi are all synthetic.
 
 Cancellation is in-band: the RPC `abort` command. The core escalates to SIGTERM/SIGKILL on the harness process
-group after its grace period. Pi has no permission-bypass flag in the checked help text, so a bypass binding is
-not given an invented flag.
+group after its grace period. Pi's checked help text has no permission-bypass flag. The adapter rejects a
+bypass binding.
 
 Extensions, MCP, skills, prompt templates, context files and project-local config are all disabled, so an
 `extension_ui_request` dialog should never appear; if one does it is answered `cancelled` (fail closed).
@@ -27,6 +27,7 @@ import uuid
 
 from . import base
 from .. import events
+from ..policy import Blocked
 
 BINARY = "pi"
 MIN_VERSION = None  # no lower bound is verified: flags were only checked against 1.7.0, so none is enforced
@@ -38,7 +39,6 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 LOCKDOWN_FLAGS = ("--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-context-files",
                   "--no-approve", "--offline")
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@*+-]{0,127}")
-EXIT_WAIT = 10.0
 VERSION_RE = re.compile(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.]+)?)")
 SESSION_NS = uuid.UUID("0b5a1f0e-93d6-4a8f-b2c1-7a6f4e0d9c52")
 PROMPT_ID, STATE_ID = "qrt-prompt", "qrt-state"
@@ -155,6 +155,7 @@ def assistant_text(message):
 
 class Adapter(base.Adapter):
     name = "pi"
+    shutdown_grace = 10.0
 
     def __init__(self, name=None):
         base.Adapter.__init__(self, name)
@@ -176,11 +177,8 @@ class Adapter(base.Adapter):
     def harness_effort_map(self):
         return {e: e for e in EFFORTS}
 
-    def tool_restriction(self, access):
+    def tool_restriction(self, access, permissions="role"):
         return "enforced"
-
-    def readonly_paths(self):
-        return []
 
     def tools_for(self, access):
         return WRITE_TOOLS if access == "write" else READ_TOOLS
@@ -210,6 +208,8 @@ class Adapter(base.Adapter):
 
     # ---- argv / env ---------------------------------------------------------------------------------------
     def argv_env(self, spec):
+        if spec.permissions == "bypass":
+            raise Blocked("adapter pi does not support permission bypass")
         if spec.effort is not None and spec.effort not in self.harness_effort_map():
             raise ValueError("pi: unsupported effort %r" % (spec.effort,))
         if spec.model is not None and not MODEL_RE.fullmatch(spec.model):
@@ -222,11 +222,11 @@ class Adapter(base.Adapter):
         if spec.resume_id:
             if not events.valid_native_id(spec.resume_id):
                 raise ValueError("pi: malformed native session id %r" % (spec.resume_id,))
+            if spec.resume_id.endswith(".jsonl"):
+                raise Blocked("pi: expected a native session id, got a file path")
             argv += ["--session", spec.resume_id]  # opens an existing session (--session-id would silently create)
         else:
             argv += ["--session-id", self.new_session_uuid(spec)]
-        # PI_CODING_AGENT_DIR is the host config dir (or the bound account). Both vars are documented
-        # in docs/environment-variables.md. A bypass binding does not add a flag.
         return argv, {"PI_OFFLINE": "1", "PI_SKIP_VERSION_CHECK": "1"}
 
     @staticmethod
@@ -266,9 +266,12 @@ class Adapter(base.Adapter):
             self._close_stdin(proc)
             return None
         want = spec.resume_id or self.new_session_uuid(spec)
-        if not (self._send(proc, {"id": PROMPT_ID, "type": "prompt", "message": spec.prompt})
-                and self._send(proc, {"id": STATE_ID, "type": "get_state"})):
+        prompt = {"id": PROMPT_ID, "type": "prompt", "message": spec.prompt}
+        if not spec.resume_id and not self._send(proc, prompt):
             return None
+        if not self._send(proc, {"id": STATE_ID, "type": "get_state"}):
+            return None
+        awaiting_resume = bool(spec.resume_id)
         st = {"native": None, "want": want, "started": False, "last": None, "text": None, "err_emitted": False,
               "tools": {}, "usage": [0, 0, 0, 0.0], "saw_usage": False, "usage_err": False, "result": None}
         for line in proc.stdout:
@@ -280,6 +283,18 @@ class Adapter(base.Adapter):
                 continue
             if not isinstance(msg, dict):
                 continue
+            if awaiting_resume:
+                if msg.get("type") != "response" or msg.get("id") != STATE_ID:
+                    continue
+                data = msg.get("data")
+                if not msg.get("success") or not isinstance(data, dict) or data.get("sessionId") != want:
+                    emit({"type": "error", "class": POLICY_VIOLATION,
+                          "message": "pi did not open the requested session id"})
+                    self.fail(st)
+                    break
+                if cancel_event.is_set() or not self._send(proc, prompt):
+                    break
+                awaiting_resume = False
             try:
                 self.handle(proc, msg, emit, st, cancel_event)
             except (ArithmeticError, RecursionError):  # numeric garbage that slipped past the field parsers
@@ -290,10 +305,6 @@ class Adapter(base.Adapter):
             if st["result"] is not None:
                 break
         self._close_stdin(proc)
-        try:
-            proc.wait(EXIT_WAIT)
-        except subprocess.TimeoutExpired:
-            pass
         return st["result"]
 
     def start(self, emit, st, native):

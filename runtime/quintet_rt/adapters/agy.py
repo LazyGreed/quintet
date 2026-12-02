@@ -61,7 +61,6 @@ WRITE_MODE = "accept-edits"
 # a boundary): never push, and for read roles no edits.
 DENY_ALL = ("command(git push)",)
 DENY_READ = ("edit(*)", "write(*)")
-EXIT_WAIT = 5.0
 
 
 def classify_error(text):
@@ -232,14 +231,12 @@ class _Session:
             self.proc.stdin.close()
         except (OSError, ValueError, AttributeError):
             pass
-        try:
-            self.proc.wait(EXIT_WAIT)
-        except (subprocess.TimeoutExpired, AttributeError, OSError):
-            pass
 
 
 class Adapter(base.Adapter):
     name = "agy"
+    shutdown_grace = 5.0
+    cancel_signal = signal.SIGINT  # agy reports an interrupted turn before the supervisor escalates
     # Conversations live in the host home. --conversation continues that native session. It is not task reconcile.
     RESUME_PERSISTED = True
 
@@ -270,19 +267,15 @@ class Adapter(base.Adapter):
         return out
 
     def credential_spec(self):
-        # No agy config-dir variable is documented. The placeholder is not set unless a binding account asks for it.
-        # GEMINI_API_KEY is inherited with the parent environment and redacted from journals.
-        return base.CredSpec("QUINTET_AGY_HOME", None, (), ("GEMINI_API_KEY",))
+        # agy uses the host login or the inherited Gemini API key. It exposes no config-dir variable.
+        return base.CredSpec(None, None, (), ("GEMINI_API_KEY",))
 
     def harness_effort_map(self):
         return {e: e for e in EFFORTS}
 
-    def tool_restriction(self, access):
+    def tool_restriction(self, access, permissions="role"):
         # --mode plan / permission rules are advisory; there is no enforced agy-side restriction.
-        return "advisory" if access in ("read", "write") else "none"
-
-    def readonly_paths(self):
-        return []
+        return "advisory" if permissions == "role" and access in ("read", "write") else "none"
 
     def settings(self, spec):
         s = {"permissions": {"deny": list(DENY_ALL) + (list(DENY_READ) if spec.access == "read" else [])}}
@@ -291,6 +284,8 @@ class Adapter(base.Adapter):
         return s
 
     def argv_env(self, spec):
+        if spec.account:
+            raise Blocked("adapter agy does not support account directory selection")
         if spec.access not in ("read", "write"):
             raise Blocked("agy adapter: unknown access %r" % (spec.access,))
         if spec.effort is not None and spec.effort not in self.harness_effort_map():
@@ -315,14 +310,3 @@ class Adapter(base.Adapter):
 
     def drive(self, proc, spec, emit, cancel_event):
         return _Session(self, proc, spec, emit, cancel_event).run()
-
-    def cancel(self, proc):
-        """SIGINT to the harness process group (agy ends the turn with INTERRUPTED); the supervisor escalates to
-        SIGTERM and SIGKILL. Never signals a group other than the child's own."""
-        try:
-            pgid = os.getpgid(proc.pid)
-            if pgid == proc.pid and pgid != os.getpgrp():
-                os.killpg(pgid, signal.SIGINT)
-        except (OSError, AttributeError, TypeError, ValueError):
-            pass
-        base.Adapter.cancel(self, proc)

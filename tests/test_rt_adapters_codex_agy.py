@@ -22,7 +22,7 @@ sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "runtime"))
 
-from quintet_rt import adapters, events, policy  # noqa: E402
+from quintet_rt import adapters, events, policy, supervisor  # noqa: E402
 from quintet_rt.adapters import agy, base, codex  # noqa: E402
 from quintet_rt.policy import Blocked  # noqa: E402
 
@@ -85,14 +85,17 @@ class Harness(unittest.TestCase):
 
     def reap(self):
         for p in self.procs:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except OSError:
-                pass
+            if p.returncode is None:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             try:
                 p.wait(5)
             except subprocess.TimeoutExpired:
-                pass
+                continue
+            for pipe in (p.stdin, p.stdout):
+                pipe.close()
 
     def fake_binary(self, name, body="echo '%s 1.2.3'", real=None):
         """An executable `name` on the fake PATH; with `real` it is a symlink to a differently named file."""
@@ -483,23 +486,43 @@ class CodexDriveTests(CodexHarness):
         self.assertEqual(em.of("session.started"), [], "no session may be announced under a rejected policy")
         return res, em
 
+    def test_writable_root_resolves_symlink_before_parent_segment(self):
+        work = os.path.join(self.tmp, "work")
+        outside = os.path.join(self.tmp, "outside")
+        leaf = os.path.join(outside, "leaf")
+        os.makedirs(work)
+        os.makedirs(leaf)
+        os.symlink(leaf, os.path.join(work, "link"))
+        root = os.path.join(work, "link", "..")
+        session = codex._Session(codex.Adapter(), None, spec_for("write", cwd=work), Emit(), threading.Event())
+        self.assertIn("writable root outside the worktree",
+                      session.roots_problem({"writableRoots": [root]}, "workspace-write"))
+        self.assertTrue(codex._same(root, outside))
+
     def test_writable_roots_must_be_the_worktree_only(self):
         for scenario in ("write_roots_extra", "write_roots_traversal", "write_roots_scratch"):
             self.assert_refused(scenario, "write", cwd="/work")
-        self.assert_refused("write_network", "write", cwd="/work")
         self.assert_refused("write_cwd_other", "write", cwd="/work")
         for scenario in ("write_ok", "write_roots_implicit", "write_roots_missing"):
             res, em, sent, _, _ = self.run_codex(scenario, "write", cwd="/work")
             self.assertEqual(res["status"], "completed", scenario)
             self.assertEqual(em.of("error"), [], scenario)
 
-    def test_bypass_requests_danger_full_access_and_network(self):
+    def test_turn_enables_network_after_legacy_workspace_write_start(self):
+        res, em, sent, _, _ = self.run_codex("write_network", access="write")
+        self.assertEqual(res["status"], "completed", em.of("error"))
+        turn = next(m["params"] for m in sent if m.get("method") == "turn/start")
+        self.assertEqual(turn["sandboxPolicy"], {"type": "workspaceWrite", "networkAccess": True,
+                                                 "writableRoots": ["/work"]})
+
+    def test_bypass_requests_danger_full_access(self):
         res, em, sent, _, _ = self.run_codex("bypass_ok", permissions="bypass")
         self.assertEqual(res["status"], "completed", em.of("error"))
         start = [m for m in sent if m.get("method") == "thread/start"][0]["params"]
         turn = [m for m in sent if m.get("method") == "turn/start"][0]["params"]
         self.assertEqual(start["sandbox"], "danger-full-access")
-        self.assertEqual(turn["sandboxPolicy"], {"type": "dangerFullAccess", "networkAccess": True})
+        self.assertEqual(turn["sandboxPolicy"], {"type": "dangerFullAccess"})
+        self.assertEqual(codex.Adapter().tool_restriction("read", "bypass"), "none")
 
     def test_read_role_must_report_no_writable_roots(self):
         self.assert_refused("read_roots")
@@ -531,6 +554,16 @@ class CodexDriveTests(CodexHarness):
         self.assertEqual(self.methods(sent), ["initialize", "initialized", "thread/resume", "turn/start"])
         p = [m for m in sent if m.get("method") == "thread/resume"][0]["params"]
         self.assertEqual((p["threadId"], p["sandbox"], p["approvalPolicy"]), (THREAD, "read-only", "never"))
+        turn = next(m["params"] for m in sent if m.get("method") == "turn/start")
+        self.assertEqual(turn["threadId"], THREAD)
+        self.assertEqual(turn["sandboxPolicy"], {"type": "readOnly", "networkAccess": True})
+
+    def test_resume_rejects_a_different_thread_before_sending_prompt(self):
+        self.assert_refused("resume", resume_id="0194f0aa-0000-7000-8000-000000000002")
+
+    def test_read_and_bypass_require_the_reported_cwd(self):
+        self.assert_refused("read_ok", cwd="/elsewhere")
+        self.assert_refused("bypass_ok", cwd="/elsewhere", permissions="bypass")
 
 
 # ------------------------------------------------------------------------------------------------- agy
@@ -623,9 +656,11 @@ class AgyArgvTests(Harness):
         a = agy.Adapter()
         for access in ("read", "write"):
             self.assertEqual(a.tool_restriction(access), "advisory")
-            self.assertNotEqual(a.tool_restriction(access), "enforced")
+            self.assertEqual(a.tool_restriction(access, "bypass"), "none")
         c = a.credential_spec()
-        self.assertEqual((c.files, tuple(c.api_env), c.default_dir), ((), ("GEMINI_API_KEY",), None))
+        self.assertEqual((c.env_var, c.files, tuple(c.api_env), c.default_dir), (None, (), ("GEMINI_API_KEY",), None))
+        with self.assertRaisesRegex(Blocked, "does not support account directory selection"):
+            self.argv(account="/configured/agy")
         cap = a.capabilities()
         self.assertTrue(cap["interrupt"] and cap["usage"])
         self.assertTrue(cap["resume"])
@@ -721,7 +756,7 @@ class AgyDriveTests(AgyHarness):
         def hook():
             until(lambda: holder.get("em") and holder["em"].of("text"), what="running agy")
             cancel.set()
-            holder["adapter"].cancel(holder["proc"])
+            supervisor._request_cancel(holder["adapter"], holder["proc"])
         adapter, emit = agy.Adapter(), Emit()
         proc = self.spawn([sys.executable, "-I", "-B", os.path.join(FIX, "agy", "fake_agy.py"),
                            os.path.join(FIX, "agy", "hang_sigint.jsonl")])
@@ -732,17 +767,10 @@ class AgyDriveTests(AgyHarness):
         self.assertEqual(proc.wait(10), 130, "the child saw SIGINT (its handler exits 130)")
 
     def test_cancel_never_signals_a_foreign_process_group(self):
-        seen = []
-        old = signal.signal(signal.SIGINT, lambda *a: seen.append(1))
-        self.addCleanup(signal.signal, signal.SIGINT, old)
-
-        class Pipe:
-            def close(self):
-                pass
-        fake = mock.Mock(pid=os.getpid(), stdin=Pipe())
-        agy.Adapter().cancel(fake)
-        time.sleep(0.1)
-        self.assertEqual(seen, [], "cancel() must only signal the child's own process group")
+        fake = mock.Mock(pid=os.getpid(), returncode=None)
+        with mock.patch.object(os, "killpg") as kill:
+            supervisor._request_cancel(agy.Adapter(), fake)
+        kill.assert_not_called()
 
 
 if __name__ == "__main__":

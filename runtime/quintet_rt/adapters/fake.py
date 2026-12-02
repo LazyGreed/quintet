@@ -4,7 +4,7 @@ import sys
 
 from . import base
 
-# Child program run inside the sandbox. Protocol: reads one JSON line on stdin, prints JSON lines.
+# The child reads one JSON line from stdin and prints JSON lines.
 CHILD = r'''
 import json, os, select, shlex, signal, subprocess, sys, time
 def out(**kw):
@@ -81,7 +81,7 @@ class Adapter(base.Adapter):
     def harness_effort_map(self):
         return {e: e for e in ("low", "medium", "high", "xhigh", "max")}
 
-    def tool_restriction(self, access):
+    def tool_restriction(self, access, permissions="role"):
         return "advisory"
 
     def argv_env(self, spec):
@@ -111,5 +111,5 @@ class Adapter(base.Adapter):
                 emit({"type": "error", "class": m["cls"], "message": m["message"]})
             elif k == "result":
                 result = {"status": m["status"], "result_text": m.get("text")}
-        proc.wait()
+                break
         return result

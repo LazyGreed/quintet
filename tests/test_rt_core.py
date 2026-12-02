@@ -72,21 +72,28 @@ class Base(unittest.TestCase):
 
     def cleanup(self):
         root = self.state
+        protected_pids = (os.getpid(), os.getpgrp())
         for sid in (os.listdir(os.path.join(root, "sessions")) if os.path.isdir(os.path.join(root, "sessions")) else []):
             try:
                 with open(os.path.join(root, "sessions", sid, "session.json")) as fh:
                     meta = json.load(fh)
             except (OSError, ValueError):
                 continue
-            for pid in ((meta.get("supervisor") or {}).get("pid"), meta.get("child_pid")):
-                if pid:
-                    try:
+            sup = meta.get("supervisor")
+            sup = sup if isinstance(sup, dict) else {}
+            for pid, token in ((sup.get("pid"), sup.get("token")), (meta.get("child_pid"), meta.get("child_token"))):
+                if type(pid) is not int or pid <= 1 or pid in protected_pids or not token:
+                    continue
+                try:
+                    pgid = os.getpgid(pid)
+                    if state.pid_token(pid) != token:
+                        continue
+                    if pgid == pid:
                         os.killpg(pid, signal.SIGKILL)
-                    except OSError:
-                        try:
-                            os.kill(pid, signal.SIGKILL)
-                        except OSError:
-                            pass
+                    else:
+                        os.kill(pid, signal.SIGKILL)
+                except (OSError, OverflowError):
+                    pass
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     # helpers
@@ -206,6 +213,13 @@ class ConfigTests(Base):
             "iris": {"harness": "claude", "account": "/srv/acct"}, "nora": {"harness": "claude"}}}))
         self.assertEqual([config.route(cfg, r) for r in config.ROLES], ["runtime", "runtime", "runtime", "native"])
         self.assertTrue(all(config.route(None, r) == "native" for r in config.ROLES))
+
+    def test_same_harness_bypass_routes_runtime_without_inheriting_main_permissions(self):
+        cfg = config.merge(config.validate({"version": 1, "main": {"harness": "codex", "permissions": "bypass"},
+                                          "agents": {"vera": {"harness": "codex", "permissions": "bypass"}}}))
+        self.assertEqual(config.route(cfg, "vera"), "runtime")
+        self.assertEqual(cfg["agents"]["nora"]["permissions"], "role")
+        self.assertEqual(config.route(cfg, "nora"), "native")
 
     def test_roles_fixed_access(self):
         self.assertEqual(config.ACCESS, {"felix": "write", "nora": "read", "vera": "read", "iris": "read"})
@@ -434,23 +448,61 @@ class SessionTests(Base):
         self.rt("cancel", slow)
         self.rt("wait", slow, "--timeout", 20)
 
+    def orphan_fixture(self):
+        pid_file = os.path.join(self.tmp, "orphan.pid")
+        stop_file = os.path.join(self.tmp, "stop-orphan")
+        script = self.brief("import os, pathlib, time\n"
+                            "pathlib.Path(%r).write_text(str(os.getpid()))\n"
+                            "stop = pathlib.Path(%r)\n"
+                            "for _ in range(1200):\n"
+                            "    if stop.exists():\n"
+                            "        break\n"
+                            "    time.sleep(0.05)\n" % (pid_file, stop_file), "orphan.py")
+        return "@fake sh %s %s" % (sys.executable, script), pid_file, stop_file
+
+    def pidfd_group_supported(self, pid):
+        try:
+            fd = os.pidfd_open(pid)
+            try:
+                signal.pidfd_send_signal(fd, 0, None, supervisor._PIDFD_SIGNAL_PROCESS_GROUP)
+            finally:
+                os.close(fd)
+        except (AttributeError, OSError, TypeError):
+            return False
+        return True
+
     def test_supervisor_sigkill_reconcile_crashed_then_resume_same_native_id(self):
         wt = self.wt("wf")
-        sid = self.dispatch("felix", "@fake sleep 60", wt, "--stream", "s9")
-        native = until(lambda: self.meta(sid)["native_session_id"], what="native id")
+        prompt, pid_file, stop_file = self.orphan_fixture()
+        sid = self.dispatch("felix", prompt, wt, "--stream", "s9")
+        until(lambda: os.path.isfile(pid_file) and os.path.getsize(pid_file), what="orphan fixture ready")
+        native = until(lambda: self.meta(sid)["native_session_id"], what="native session id")
         sup = self.meta(sid)["supervisor"]
         self.assertEqual(sup["token"], state.pid_token(sup["pid"]))
-        child = self.meta(sid)["child_pid"] or until(lambda: self.meta(sid)["child_pid"])
+        child = self.meta(sid)["child_pid"]
+        self.assertEqual(self.meta(sid)["child_token"], state.pid_token(child))
+        automatic = self.pidfd_group_supported(child)
         os.kill(sup["pid"], signal.SIGKILL)
         until(lambda: not pid_alive(sup["pid"]), what="supervisor gone")
+        self.assertTrue(pid_alive(child), "the test harness must survive until reconciliation")
+        code, data = self.rt("dispatch", "felix", "--cwd", wt, "--owned", "different/**",
+                             "--brief", self.brief("@fake text competing-writer"))
+        self.assertEqual(code, 3, data)
+        self.assertIn("lease", data["reason"])
         self.assertEqual(self.meta(sid)["status"], "running")  # stale until reconciled
+        if not automatic:
+            code, data = self.rt("reconcile")
+            self.assertEqual((code, data["crashed"]), (3, []), data)
+            self.assertIn("manually", data["recovery_blocked"][sid])
+            open(stop_file, "w").close()
+            until(lambda: not supervisor._group_alive(child), what="manually stopped orphan group")
         code, data = self.rt("reconcile")
-        self.assertEqual(data["crashed"], [sid])
+        self.assertEqual((code, data), (0, {"crashed": [sid]}))
         m = self.meta(sid)
         self.assertEqual((m["status"], m["native_session_id"]), ("crashed", native))
         fin = self.evs(sid)[-1]
         self.assertEqual((fin["type"], fin["status"], fin["native_session_id"]), ("session.finished", "crashed", native))
-        until(lambda: not pid_alive(child), what="harness child dies with its supervisor (die-with-parent)")
+        self.assertFalse(pid_alive(child), "reconcile must stop the orphan before publishing terminal status")
         self.assertEqual(self.rt("reconcile")[1]["crashed"], [])  # idempotent
         # lease died with the supervisor, so the same write slot can be resumed
         code, res = self.rt("resume", sid, "--brief", self.brief("@fake text resumed\n@fake result back"))
@@ -463,10 +515,59 @@ class SessionTests(Base):
         self.assertEqual(self.evs(new)[0]["native_session_id"], native)
         self.assertEqual(self.rt("result", new)[1]["result_text"], "back")
 
+    def test_normal_finish_stops_harness_group_members_before_releasing_claim(self):
+        _, wt1, wt2 = self.git_worktrees()
+        pid_file = os.path.join(self.tmp, "grandchild.pid")
+        script = self.brief("import pathlib, subprocess, sys\n"
+                            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+                            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                            "pathlib.Path(%r).write_text(str(child.pid))\n" % pid_file, "grandchild.py")
+        sid = self.run_to_end("felix", "@fake sh %s %s" % (sys.executable, script), wt1, "--owned", "shared/**")
+        self.assertEqual(self.meta(sid)["status"], "completed", self.evs(sid))
+        self.assertEqual(self.meta(sid)["exit_code"], 0)
+        with open(pid_file) as f:
+            grandchild = int(f.read())
+        self.assertFalse(pid_alive(grandchild), "the process group must stop before terminal publication")
+        replacement = self.run_to_end("felix", "@fake text replacement", wt2, "--owned", "shared/**")
+        self.assertEqual(self.meta(replacement)["status"], "completed", self.evs(replacement))
+
+    def test_reconcile_stops_harness_group_members_before_releasing_claim(self):
+        _, wt1, wt2 = self.git_worktrees()
+        prompt, pid_file, stop_file = self.orphan_fixture()
+        sid = self.dispatch("felix", prompt, wt1, "--owned", "shared/**")
+        until(lambda: os.path.isfile(pid_file) and os.path.getsize(pid_file), what="grandchild pid")
+        with open(pid_file) as f:
+            grandchild = int(f.read())
+        meta = self.meta(sid)
+        child = meta["child_pid"]
+        self.assertEqual(os.getpgid(grandchild), child)
+        automatic = self.pidfd_group_supported(child)
+        os.kill(meta["supervisor"]["pid"], signal.SIGKILL)
+        until(lambda: not pid_alive(meta["supervisor"]["pid"]), what="supervisor gone")
+        self.assertTrue(pid_alive(grandchild))
+        if not automatic:
+            code, data = self.rt("dispatch", "felix", "--cwd", wt2, "--owned", "shared/**",
+                                 "--brief", self.brief("@fake text replacement"))
+            self.assertEqual(code, 3, data)
+            self.assertIn("manually", data["reason"])
+            claim = os.path.join(meta["git"]["common"], "quintet-rt", "claims", sid + ".json")
+            self.assertTrue(os.path.isfile(claim))
+            self.assertEqual(self.meta(sid)["status"], "running")
+            open(stop_file, "w").close()
+            until(lambda: not supervisor._group_alive(child), what="manually stopped orphan group")
+        # A competing claim reconciles the old session before taking ownership.
+        new = self.run_to_end("felix", "@fake text replacement", wt2, "--owned", "shared/**")
+        self.assertEqual(self.meta(new)["status"], "completed", self.evs(new))
+        self.assertEqual(self.meta(sid)["status"], "crashed")
+        self.assertFalse(pid_alive(grandchild))
+
     def test_wait_notices_dead_supervisor(self):
         sid = self.dispatch("vera", "@fake sleep 60")
-        until(lambda: self.meta(sid)["child_pid"])
+        child = until(lambda: self.meta(sid)["child_pid"])
+        automatic = self.pidfd_group_supported(child)
         os.kill(self.meta(sid)["supervisor"]["pid"], signal.SIGKILL)
+        if not automatic:
+            until(lambda: not supervisor._group_alive(child), what="orphan exiting on stdin EOF")
         code, data = self.rt("wait", sid, "--timeout", 20)
         self.assertEqual((code, data["sessions"][0]["status"]), (1, "crashed"))
 
@@ -710,13 +811,18 @@ class BlockedTests(Base):
         self.assertEqual(doc["not_ready"], [])
         self.rt("wait", data["session"], "--timeout", 20)
 
-    def test_bypass_warning_names_pi_and_still_launches(self):
-        self.write_config("claude", {"felix": {"harness": "pi", "permissions": "bypass"}})
-        doc = self.rt("doctor", "--json")[1]
-        self.assertTrue(any("felix" in w and "bypass" in w and "pi" in w for w in doc["warnings"]), doc["warnings"])
-        wt = self.wt()
-        sid = self.run_to_end("felix", "@fake text ok", wt, "--owned", "x/**")
-        self.assertEqual(self.meta(sid)["status"], "completed", self.evs(sid))
+    def test_pi_bypass_blocks_plan_doctor_and_dispatch(self):
+        self.write_config("pi", {"vera": {"harness": "pi", "permissions": "bypass"}})
+        code, doc = self.rt("doctor", "--strict", "--json")
+        self.assertEqual(code, 3, doc)
+        self.assertTrue(any("vera" in w and "bypass" in w and "pi" in w for w in doc["warnings"]), doc["warnings"])
+        code, plan = self.rt("plan", "vera", "--cwd", self.cwd())
+        self.assertEqual((code, plan["route"], plan["permissions"]), (0, "runtime", "bypass"), plan)
+        self.assertIn("does not support permission bypass", plan["blocked"])
+        self.assertNotIn("argv", plan)
+        code, res = self.rt("dispatch", "vera", "--cwd", self.cwd(), "--brief", self.brief("x"))
+        self.assertEqual((code, res["reason"]), (3, plan["blocked"]))
+        self.assertEqual(self.rt("status")[1]["sessions"], [])
 
     def test_root_cwd_is_a_synchronous_block(self):
         code, data = self.rt("dispatch", "vera", "--cwd", "/", "--brief", self.brief("x"))
@@ -802,6 +908,41 @@ class StateTests(Base):
         self.default_config()
         code, data = self.rt("status")
         self.assertEqual((code, [x["id"] for x in data["sessions"]]), (0, [good]))
+
+    def test_status_and_reconcile_isolate_blocked_orphans(self):
+        st = state.Store(self.state)
+        dead_supervisor = {"pid": 2, "token": None}
+        blocked = self.fake_session(st, supervisor=dead_supervisor, child_pid=200)
+        gone = self.fake_session(st, supervisor=dead_supervisor)
+        with mock.patch.object(state, "pid_token", return_value=None), \
+                mock.patch.object(supervisor, "_group_alive", return_value=True) as group_alive, \
+                mock.patch.object(os, "killpg") as killpg:
+            code, data = self.rt("status", gone)
+            self.assertEqual(code, 0, data)
+            self.assertEqual([s["id"] for s in data["sessions"]], [gone])
+            self.assertEqual(data["sessions"][0]["status"], "crashed")
+            group_alive.assert_not_called()
+
+            another = self.fake_session(st, supervisor=dead_supervisor)
+            code, result = self.rt("reconcile")
+            self.assertEqual((code, result["crashed"]), (3, [another]), result)
+            reasons = result["recovery_blocked"]
+            self.assertEqual(list(reasons), [blocked])
+            self.assertIn("manually", reasons[blocked])
+
+            code, data = self.rt("status")
+            self.assertEqual(code, 0, data)
+            sessions = {session["id"]: session for session in data["sessions"]}
+            self.assertEqual(set(sessions), {gone, another, blocked})
+            self.assertEqual(sessions[blocked]["status"], "running")
+            self.assertEqual(sessions[blocked]["recovery_blocked"], reasons[blocked])
+            for sid in (gone, another):
+                self.assertEqual(sessions[sid]["status"], "crashed")
+                self.assertNotIn("recovery_blocked", sessions[sid])
+
+            group_alive.return_value = False
+            self.assertEqual(self.rt("reconcile"), (0, {"crashed": [blocked]}))
+            killpg.assert_not_called()
 
     def test_torn_trailing_journal_line_is_tolerated(self):
         p = os.path.join(self.tmp, "torn.jsonl")
@@ -1316,12 +1457,90 @@ class GitSymlinkAndOverlapTests(Base):
         self.rt("cancel", a)
         self.rt("wait", a, "--timeout", 20)
 
+    @needs_git
+    def test_f3_stale_writer_with_unregistered_child_keeps_its_claim_while_leased(self):
+        _, wt1, wt2 = self.git_worktrees()
+        common = policy.git_dirs(wt1)[1]
+        sid = "20200101T000000-aaaaaa"
+        store = state.Store(self.state)
+        store.create(sid, {"status": "running", "access": "write", "cwd": wt1, "child_pid": None,
+                           "supervisor": {"pid": os.getpid(), "token": "nonmatching-token"}}, "")
+        fd = supervisor._worktree_lease(common, wt1, sid)
+        try:
+            claim = supervisor.claim_owned(common, sid, self.state, ["src/**"], wt1)
+            for status in ("running", "crashed"):
+                store.update(sid, status=status)
+                code, data = self.rt("dispatch", "felix", "--cwd", wt2, "--owned", "src/a.py",
+                                     "--brief", self.brief("@fake text overlapping"))
+                self.assertEqual(code, 3, data)
+                self.assertIn(sid, data["reason"])
+                self.assertIn("lease", data["reason"])
+                self.assertTrue(os.path.isfile(claim))
+            disjoint = self.run_to_end("felix", "@fake text disjoint", wt2, "--owned", "docs/**")
+            self.assertEqual(self.meta(disjoint)["status"], "completed", self.evs(disjoint))
+            self.assertTrue(os.path.isfile(claim))
+        finally:
+            os.close(fd)
+        replacement = self.run_to_end("felix", "@fake text replacement", wt2, "--owned", "src/a.py")
+        self.assertEqual(self.meta(replacement)["status"], "completed", self.evs(replacement))
+        self.assertFalse(os.path.isfile(claim))
+
+    def test_claim_listing_requires_access(self):
+        store = state.Store(self.state)
+        common = self.cwd("common")
+        supervisor._owned_conflict(store, "new", ["src/**"], common)  # missing directory
+        with mock.patch.object(os, "listdir", side_effect=PermissionError(13, "access denied")):
+            with self.assertRaisesRegex(policy.Blocked, "cannot list ownership claims"):
+                supervisor._owned_conflict(store, "new", ["src/**"], common)
+
+    def test_unreadable_or_invalid_claim_survives_grace(self):
+        store = state.Store(self.state)
+        common = self.cwd("common")
+        path = supervisor.claim_owned(common, "old", self.state, ["src/**"], self.cwd())
+        stale = time.time() - 2 * supervisor.ACTIVE_GRACE
+        with mock.patch.object(supervisor, "_read_json", side_effect=PermissionError(13, "access denied")):
+            os.utime(path, (stale, stale))
+            with self.assertRaisesRegex(policy.Blocked, "cannot read ownership claim"):
+                supervisor._owned_conflict(store, "new", ["src/**"], common)
+        for data in ("{invalid", '{"sid": 42}', '{"sid":"old","owned":[]}'):
+            with self.subTest(data=data):
+                with open(path, "w") as f:
+                    f.write(data)
+                os.utime(path, (stale, stale))
+                with self.assertRaisesRegex(policy.Blocked, "ownership claim"):
+                    supervisor._owned_conflict(store, "new", ["src/**"], common)
+                self.assertTrue(os.path.isfile(path))
+
+    @needs_git
+    def test_legacy_terminal_claim_uses_session_worktree_before_reclaiming(self):
+        _, wt1, wt2 = self.git_worktrees()
+        common = policy.git_dirs(wt1)[1]
+        store = state.Store(self.state)
+        sid = "legacy-terminal"
+        store.create(sid, {"status": "completed", "access": "write", "cwd": wt1}, "")
+        path = supervisor.claim_owned(common, sid, self.state, ["src/**"], wt1)
+        with open(path) as f:
+            claim = json.load(f)
+        del claim["cwd"]
+        with open(path, "w") as f:
+            json.dump(claim, f)
+        fd = supervisor._worktree_lease(common, wt1, sid)
+        try:
+            with self.assertRaisesRegex(policy.Blocked, "lease"):
+                supervisor._owned_conflict(store, "new", ["src/a.py"], common)
+        finally:
+            os.close(fd)
+        replacement = self.run_to_end("felix", "@fake text replacement", wt2, "--owned", "src/a.py")
+        self.assertEqual(self.meta(replacement)["status"], "completed", self.evs(replacement))
+        self.assertFalse(os.path.exists(path))
+
     @needs_bwrap
     @needs_git
     def test_f3_a_claim_without_a_session_record_fails_closed_within_grace_then_expires(self):
         repo, wt1, _ = self.git_worktrees()
         common = policy.git_dirs(wt1)[1]
-        supervisor.claim_owned(common, "20200101T000000-aaaaaa", self.state, ["src/**"])  # dispatcher died before create
+        # Simulate a dispatcher dying before it records the session.
+        supervisor.claim_owned(common, "20200101T000000-aaaaaa", self.state, ["src/**"], wt1)
         code, data = self.rt("dispatch", "felix", "--cwd", wt1, "--stream", "f3c", "--owned", "src/a.py",
                              "--brief", self.brief("@fake text x"))
         self.assertEqual((code, data["status"]), (3, "blocked"), data)
