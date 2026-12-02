@@ -72,7 +72,7 @@ Links to the pages that describe the behavior.
 - The records describe decisions as of their date. The current behavior and its gaps are
   in [Runtime limitations](../runtime-limitations.md) and
   [Status and evidence](../status.md).
-- The records predate this template's Alternatives section. Their alternatives are
+- Records 0001-0007 predate this template's Alternatives section. Their alternatives are
   drawn only from the reasons already in each record's context and consequences.
 
 ## Related
