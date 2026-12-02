@@ -77,15 +77,19 @@ Heterogeneous runtime (optional): run a role on another harness through quintet-
   Environment: QUINTET_COORDINATOR, QUINTET_FELIX/VERA/IRIS/NORA (harness),
   QUINTET_<ROLE>_MODEL/_EFFORT/_ACCOUNT, QUINTET_WITH_RUNTIME=1; flags win.
   A role routes through the runtime when its harness differs from the coordinator's or it
-  has a model, effort, or account. Only then (or with --with-runtime) the installer writes
+  has a model, effort, or account. A worker binding with "permissions": "bypass" in
+  runtime.json also routes through the runtime, even on the coordinator's harness.
+  Use --with-runtime without binding options to keep an existing runtime.json.
+  A runtime-routed role or --with-runtime enables runtime installation. The installer manages
   runtime.json (global: ${XDG_CONFIG_HOME:-~/.config}/quintet; project: PROJECT/.quintet),
   copies the runtime and agent profiles to ${XDG_DATA_HOME:-~/.local/share}/quintet for both
   scopes (launcher: runtime/quintet-rt; a project install writes nothing else under PROJECT,
   so a write-role worker cannot change code the coordinator runs), adds a short routing section
   to the coordinator's instructions, and runs `quintet-rt doctor` (read-only; no model calls).
   A BLOCKED doctor keeps the config, writes .quintet-runtime-blocked beside the runtime, and
-  exits 3. All-native choices write nothing. quintet-rt refuses a config path inside a write
-  role's cwd, so a project runtime.json cannot serve a write role (Felix) whose cwd is the
+  exits 3. All-native choices without --with-runtime leave runtime files alone.
+  quintet-rt refuses a config path inside a write role's cwd, so a project runtime.json
+  cannot serve a write role (Felix) whose cwd is the
   project or a parent; use a cwd outside the project (a separate worktree) or a global install (read-only
   roles are unaffected).
   --routing-preview prints the resolved routing and exits. --uninstall-runtime removes only
@@ -467,7 +471,11 @@ def act_cfg_state(a):
     c = m and m["config"]
     if c and c[1] == cfg and os.path.isfile(cfg) and not os.path.islink(cfg):
         # "edited": our file, changed since we wrote it; the recorded backup is still the original.
-        print(("ours " if sha(cfg) == c[0] else "edited ") + (c[2] or "-"))
+        try:
+            digest = sha(cfg)
+        except OSError as e:
+            die("Cannot read %s: %s" % (cfg, e.strerror or e))
+        print(("ours " if digest == c[0] else "edited ") + (c[2] or "-"))
     else:
         print("foreign -")
 
@@ -651,6 +659,12 @@ rt_py() { python3 -I -B -c "$RT_PY" "$@"; }
 rt_norm() { if [[ "$1" == antigravity ]]; then printf agy; else printf '%s' "$1"; fi; }
 rt_coord=''
 rt_qroot=''; rt_qstop=''; rt_cfg=''; rt_cfgstop=''; rt_used=''; rt_blocked=0
+# Normalize the stop directories before comparing them to dirname output.
+rt_trim_slashes() {
+  local value="${!1}"
+  while [[ "$value" == */ && "$value" != / ]]; do value="${value%/}"; done
+  printf -v "$1" '%s' "$value"
+}
 # Runtime code, agent profiles, and records live only under the user's data directory,
 # for both scopes: a project directory is writable by a write-role worker, which must
 # not be able to change code the coordinator later runs. A project install writes only
@@ -661,15 +675,17 @@ rt_qroot=''; rt_qstop=''; rt_cfg=''; rt_cfgstop=''; rt_used=''; rt_blocked=0
 # the instruction text or the records). Returns 2 on any problem; callers exit.
 rt_paths() {
   local data cfgh home="${HOME-}"
+  rt_trim_slashes home
   data="${XDG_DATA_HOME-}"
   if [[ "$data" != /* ]]; then
     if [[ "$home" != /* ]]; then
       echo 'Cannot locate the user data directory: set HOME or XDG_DATA_HOME to an absolute path.' >&2
       return 2
     fi
-    data="$home/.local/share"
+    data="${home%/}/.local/share"
   fi
-  rt_qroot="$data/quintet"; rt_qstop="$data"
+  rt_trim_slashes data
+  rt_qroot="${data%/}/quintet"; rt_qstop="$data"
   if [[ "$scope" == global ]]; then
     cfgh="${XDG_CONFIG_HOME-}"
     if [[ "$cfgh" != /* ]]; then
@@ -677,11 +693,12 @@ rt_paths() {
         echo 'Cannot locate the user config directory: set HOME or XDG_CONFIG_HOME to an absolute path.' >&2
         return 2
       fi
-      cfgh="$home/.config"
+      cfgh="${home%/}/.config"
     fi
-    rt_cfg="$cfgh/quintet/runtime.json"; rt_cfgstop="$cfgh"
+    rt_trim_slashes cfgh
+    rt_cfg="${cfgh%/}/quintet/runtime.json"; rt_cfgstop="$cfgh"
   else
-    rt_cfg="$target/.quintet/runtime.json"; rt_cfgstop="$target"
+    rt_cfg="${target%/}/.quintet/runtime.json"; rt_cfgstop="$target"
   fi
   if [[ "$rt_qroot$rt_cfg" =~ [[:cntrl:]] ]]; then
     echo 'Invalid runtime path: control characters are not allowed in HOME, XDG_DATA_HOME, XDG_CONFIG_HOME, or the project path.' >&2
@@ -714,13 +731,58 @@ rt_coordinator_file() {
     *) return 1 ;;
   esac
 }
-# Refuse a symlink at path or at any parent below stop.
+# Refuse a symlink at path or at any parent below the normalized stop directory.
 rt_nolink() {
   local p="$1" stop="$2"
-  while [[ "$p" != "$stop" && "$p" != / && "$p" != . ]]; do
+  while [[ -n "$p" && "$p" != "$stop" && "$p" != / && "$p" != . ]]; do
     if [[ -L "$p" ]]; then printf 'Refusing symlinked path: %s\n' "$p" >&2; return 1; fi
     p="$(dirname -- "$p")"
   done
+}
+# Add owner bits (octal) without following a symlink. chmod(1) follows a link swapped in after the -L check.
+rt_chmod_add() {
+  local dst="$1" add="$2"
+  if ! command -v python3 >/dev/null; then
+    printf 'Cannot change the mode of %s without following a symlink: Python 3 is not available.\n' "$dst" >&2
+    return 1
+  fi
+  python3 -I -B - "$dst" "$add" <<'PY'
+import os, stat, sys
+path, add = sys.argv[1], int(sys.argv[2], 8)
+
+def mode_with_added_bits(st):
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("not a regular file")
+    return stat.S_IMODE(st.st_mode) | add
+
+def chmod_unreadable():
+    if sys.platform == "linux" and hasattr(os, "O_PATH"):
+        fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+        try:
+            mode = mode_with_added_bits(os.fstat(fd))
+            # procfs refers to the inode held open by fd even if path is replaced.
+            os.chmod(f"/proc/self/fd/{fd}", mode)
+        finally:
+            os.close(fd)
+    elif os.chmod in os.supports_follow_symlinks:
+        os.chmod(path, mode_with_added_bits(os.lstat(path)), follow_symlinks=False)
+    else:
+        raise NotImplementedError("no safe chmod method for unreadable files on this platform")
+
+try:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except PermissionError:
+        chmod_unreadable()
+    else:
+        try:
+            os.fchmod(fd, mode_with_added_bits(os.fstat(fd)))
+        finally:
+            os.close(fd)
+except (OSError, ValueError, NotImplementedError) as e:
+    print("Cannot change the mode of %s without following a symlink: %s" % (path, e), file=sys.stderr)
+    sys.exit(1)
+PY
 }
 # Like put, for files the runtime reads: atomic replace, explicit mode, backup of any
 # differing file, no symlinks. A fourth argument "transient" is for files Quintet itself
@@ -732,14 +794,15 @@ rt_put_atomic() {
   put_last_backup=''
   if [[ -L "$dst" ]]; then printf 'Refusing symlinked path: %s\n' "$dst" >&2; return 1; fi
   # An owner-unreadable file of ours cannot be compared or backed up; make it readable first.
-  if ((!dry)) && [[ -f "$dst" && ! -r "$dst" ]]; then chmod u+r -- "$dst" || return 1; fi
+  # chmod(1) would follow a symlink that replaced dst after the test above.
+  if ((!dry)) && [[ -f "$dst" && ! -r "$dst" ]]; then rt_chmod_add "$dst" 400 || return 1; fi
   if [[ -f "$dst" ]] && cmp -s "$src" "$dst"; then
     # Same content: do not rewrite it, and do not override a stricter mode the user chose.
     # Only restore an owner bit the runtime cannot work without (read, and execute for programs).
     if ((!dry)); then
       need=$((8#$mode & 8#500))
-      if [[ -z "$(find "$dst" -prune -perm "-$(printf '%o' "$need")")" ]]; then
-        chmod "u+$( ((need & 8#100)) && printf rx || printf r)" -- "$dst" || return 1
+      if ((need)) && [[ -z "$(find "$dst" -prune -perm "-$(printf '%o' "$need")")" ]]; then
+        rt_chmod_add "$dst" "$(printf '%o' "$need")" || return 1
       fi
     fi
     return 0
@@ -1911,6 +1974,10 @@ if ((rt_enabled)); then
   if ((dry)); then report 'RUNTIME doctor skipped (dry run)'; else rt_run_doctor; fi
 fi
 
+if [[ "$scope" == project && ! -L "$target/.quintet" &&
+      ( -L "$target/.quintet/runtime" || -d "$target/.quintet/runtime" ) ]]; then
+  report "NOTICE leaving obsolete project runtime directory in place: $target/.quintet/runtime"
+fi
 if ((with_web)) && { has_harness pi || has_harness claude || has_harness antigravity || has_harness agy; }; then
   report 'WEB: added worker tool grants for Nora/Felix/Vera. Runtime access depends on the harness and provider configuration.'
 fi

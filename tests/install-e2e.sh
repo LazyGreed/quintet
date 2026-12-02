@@ -2343,13 +2343,113 @@ rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
 [[ "$rt_rc" -eq 0 ]]
 rt_stat "${rt_files[@]}" > "$tmp/rt-stat-after"
 diff -u "$tmp/rt-stat-before" "$tmp/rt-stat-after"
-# A file that lost a bit the runtime needs is repaired.
-chmod 644 "${rt_files[1]}"
-rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+# A file that lost a bit the runtime needs is repaired, without chmod(1) (it follows symlinks).
+rt_chmod_log="$tmp/rt-chmod-log"
+mkdir -p "$tmp/rt-no-chmod"
+cat > "$tmp/rt-no-chmod/chmod" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "${RT_CHMOD_LOG:?}"
+PATH=${PATH#*:}
+exec chmod "$@"
+EOF
+chmod +x "$tmp/rt-no-chmod/chmod"
+: > "$rt_chmod_log"
+chmod 440 "${rt_files[1]}"
+PATH="$tmp/rt-no-chmod:$PATH" RT_CHMOD_LOG="$rt_chmod_log" rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
 [[ "$rt_rc" -eq 0 && -x "${rt_files[1]}" ]]
+[[ -n "$(find "${rt_files[1]}" -prune -perm 540 -print)" ]]
+assert_absent "${rt_files[1]}" "$rt_chmod_log"
+: > "$rt_chmod_log"
 chmod 000 "${rt_files[0]}"
-rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+PATH="$tmp/rt-no-chmod:$PATH" RT_CHMOD_LOG="$rt_chmod_log" rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
 [[ "$rt_rc" -eq 0 && -r "${rt_files[0]}" ]]
+python3 -I -B -c 'import os,sys; raise SystemExit(0 if (os.stat(sys.argv[1]).st_mode & 0o777) == 0o400 else 1)' "${rt_files[0]}"
+assert_absent "${rt_files[0]}" "$rt_chmod_log"
+# A symlink is still refused, and the target mode is not changed by a following chmod.
+rt_fresh
+rt_secret="$tmp/rt-mode-secret"
+printf 'secret\n' > "$rt_secret"
+chmod 000 "$rt_secret"
+mkdir -p "$rt_proj/.quintet"
+ln -s "$rt_secret" "$rt_proj/.quintet/runtime.json"
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -ne 0 ]]
+grep -Fq 'Refusing symlinked path' "$tmp/rt-err"
+python3 -I -B -c 'import os,sys; raise SystemExit(0 if (os.stat(sys.argv[1]).st_mode & 0o777) == 0 else 1)' "$rt_secret"
+chmod 600 "$rt_secret"
+# An unreadable runtime.json is a short error from cfg-state, not a traceback.
+rt_fresh
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -eq 0 ]]
+chmod 000 "$rt_proj/.quintet/runtime.json"
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+[[ "$rt_rc" -ne 0 ]]
+grep -Fq "Cannot read $rt_proj/.quintet/runtime.json" "$tmp/rt-err"
+assert_absent 'Traceback' "$tmp/rt-err"
+python3 -I -B -c 'import os,sys; raise SystemExit(0 if (os.stat(sys.argv[1]).st_mode & 0o777) == 0 else 1)' "$rt_proj/.quintet/runtime.json"
+chmod 600 "$rt_proj/.quintet/runtime.json"
+# Trailing slashes on HOME and the XDG roots must not make rt_nolink walk into an ancestor symlink.
+rt_fresh
+rt_zone="$tmp/rt-slash-$rt_case"
+mkdir -p "$rt_zone/real/data" "$rt_zone/real/cfg" "$rt_zone/real/home" "$rt_zone/elsewhere"
+ln -s real "$rt_zone/via"
+ln -s "$rt_zone/elsewhere" "$rt_zone/real/data/quintet"
+env HOME="$rt_zone/via/home/" XDG_DATA_HOME="$rt_zone/real/data/" XDG_CONFIG_HOME="$rt_zone/via/cfg///" \
+  PI_CODING_AGENT_DIR="$rt_zone/real/home/.pi/agent" \
+  "$root/install.sh" --no-tui --no-web --harness claude --scope project --target "$rt_proj" --felix codex \
+  > "$tmp/rt-out" 2> "$tmp/rt-err" && rt_rc=0 || rt_rc=$?
+[[ "$rt_rc" -ne 0 ]]
+grep -Fq 'Refusing symlinked path' "$tmp/rt-err"
+[[ -z "$(find "$rt_zone/elsewhere" -mindepth 1 -print -quit)" ]]
+rm "$rt_zone/real/data/quintet"
+env HOME="$rt_zone/via/home/" XDG_DATA_HOME="$rt_zone/via/data//" XDG_CONFIG_HOME="$rt_zone/via/cfg/" \
+  PI_CODING_AGENT_DIR="$rt_zone/real/home/.pi/agent" \
+  "$root/install.sh" --no-tui --no-web --harness claude --scope project --target "$rt_proj" --felix codex \
+  > "$tmp/rt-out" 2> "$tmp/rt-err" && rt_rc=0 || rt_rc=$?
+[[ "$rt_rc" -eq 0 ]]
+[[ -x "$rt_zone/real/data/quintet/runtime/quintet-rt" ]]
+assert_absent 'Refusing symlinked path' "$tmp/rt-err"
+rt_fresh
+env -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$rt_zone/via/home/" \
+  PI_CODING_AGENT_DIR="$rt_zone/real/home/.pi/agent" \
+  "$root/install.sh" --no-tui --no-web --harness claude --scope global --felix codex \
+  > "$tmp/rt-out" 2> "$tmp/rt-err" && rt_rc=0 || rt_rc=$?
+[[ "$rt_rc" -eq 0 ]]
+[[ -x "$rt_zone/real/home/.local/share/quintet/runtime/quintet-rt" ]]
+[[ -f "$rt_zone/real/home/.config/quintet/runtime.json" ]]
+assert_absent 'Refusing symlinked path' "$tmp/rt-err"
+# An old manifest can match the installed files. Preserve the entire legacy tree anyway.
+rt_fresh
+rt_proj="$(cd -- "$rt_proj" && pwd -P)"
+rt_legacy="$rt_proj/.quintet"
+mkdir -p "$rt_legacy/runtime" "$rt_legacy/agents"
+printf 'old-runtime\n' > "$rt_legacy/runtime/quintet-rt"
+printf 'old-agent\n' > "$rt_legacy/agents/felix.md"
+printf 'user note\n' > "$rt_legacy/agents/NOTES.txt"
+printf '{"version":1,"main":{"harness":"claude"},"agents":{"nora":{"harness":"claude","permissions":"bypass"}}}\n' \
+  > "$rt_legacy/runtime.json"
+chmod 400 "$rt_legacy/runtime.json"
+python3 -I -B - "$rt_legacy" <<'PY'
+import hashlib, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+with (root / ".quintet-runtime-manifest").open("w", encoding="utf-8") as manifest:
+    manifest.write("quintet-runtime-manifest\t1\n")
+    for rel in ("runtime/quintet-rt", "agents/felix.md"):
+        path = root / rel
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        manifest.write(f"file\t{digest}\t{path}\n")
+PY
+printf '# Keep me\n' > "$rt_proj/AGENTS.md"
+snapshot_tree "$rt_legacy" "$tmp/rt-legacy-before"
+rt_inst --harness claude --scope project --target "$rt_proj" --with-runtime
+[[ "$rt_rc" -eq 0 ]]
+grep -Fxq "NOTICE leaving obsolete project runtime directory in place: $rt_legacy/runtime" "$tmp/rt-out"
+snapshot_tree "$rt_legacy" "$tmp/rt-legacy-after"
+diff -u "$tmp/rt-legacy-before" "$tmp/rt-legacy-after"
+[[ -n "$(find "$rt_legacy/runtime.json" -prune -perm 400 -print)" ]]
+grep -Fqx '# Keep me' "$rt_proj/AGENTS.md"
 # S3R2-END
 
 export PATH="$rt_base_path"

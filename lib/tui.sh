@@ -9,7 +9,7 @@ quintet_tui() {
   fi
   exec 3<>/dev/tty || return 2
 
-  local ti_pi=0 ti_claude=0 ti_agy=0 ti_scope="$scope" ti_target="${target:-$PWD}"
+  local ti_pi=0 ti_claude=0 ti_agy=0 ti_codex=0 ti_scope="$scope" ti_target="${target:-$PWD}"
   local ti_workflow="$workflow" ti_web="$with_web"
   # Runtime routing, per role in order: coordinator felix vera iris nora. Seeded from
   # options/environment; the child installer then gets everything through flags only.
@@ -33,6 +33,7 @@ quintet_tui() {
       pi) ti_pi=1 ;;
       claude) ti_claude=1 ;;
       antigravity|agy) ti_agy=1 ;;
+      codex) ti_codex=1 ;;
     esac
   done
   local ti_focus=0 ti_message='' ti_preview='' ti_preview_file='' ti_key='' ti_next=''
@@ -63,28 +64,29 @@ quintet_tui() {
   _quintet_tui_draw() {
     printf '\033[?25l\033[H\033[J' >&3
     printf '%sQUINTET  /  INSTALL%s\n' "$ti_bold" "$ti_reset" >&3
-    printf 'Native Pi, Claude Code, and Antigravity CLI agents. No extra TUI dependencies.\n\n' >&3
+    printf 'Native Pi, Claude Code, Codex, and Antigravity CLI agents. No extra TUI dependencies.\n\n' >&3
     printf '%sHARNESS%s  (select one or more)\n' "$ti_bold" "$ti_reset" >&3
     _quintet_tui_line 0 "[$([[ $ti_pi -eq 1 ]] && echo x || echo ' ')] Pi"
     _quintet_tui_line 1 "[$([[ $ti_claude -eq 1 ]] && echo x || echo ' ')] Claude Code"
     _quintet_tui_line 2 "[$([[ $ti_agy -eq 1 ]] && echo x || echo ' ')] Antigravity CLI"
+    _quintet_tui_line 3 "[$([[ $ti_codex -eq 1 ]] && echo x || echo ' ')] Codex"
     printf '\n%sSCOPE%s\n' "$ti_bold" "$ti_reset" >&3
-    _quintet_tui_line 3 "($([[ "$ti_scope" == global ]] && echo '*' || echo ' ')) Global    (~/.pi/agent, ~/.claude, Antigravity)"
-    _quintet_tui_line 4 "($([[ "$ti_scope" == project ]] && echo '*' || echo ' ')) Project   (repo-local .pi, .claude, .agents)"
+    _quintet_tui_line 4 "($([[ "$ti_scope" == global ]] && echo '*' || echo ' ')) Global    (~/.pi/agent, ~/.claude, ~/.codex, Antigravity)"
+    _quintet_tui_line 5 "($([[ "$ti_scope" == project ]] && echo '*' || echo ' ')) Project   (repo-local .pi, .claude, .codex, .agents)"
     if [[ "$ti_scope" == project ]]; then
-      _quintet_tui_line 5 "Project directory: $ti_target"
+      _quintet_tui_line 6 "Project directory: $ti_target"
     else
       printf '   Project directory: (choose Project to edit)\n' >&3
     fi
     printf '\n%sWORKFLOW%s\n' "$ti_bold" "$ti_reset" >&3
-    _quintet_tui_line 6 "($([[ "$ti_workflow" == v1 ]] && echo '*' || echo ' ')) v1  Coordinator-sequenced handoffs"
-    _quintet_tui_line 7 "($([[ "$ti_workflow" == v2 ]] && echo '*' || echo ' ')) v2  Dependency graph and revision-bound review"
+    _quintet_tui_line 7 "($([[ "$ti_workflow" == v1 ]] && echo '*' || echo ' ')) v1  Coordinator-sequenced handoffs"
+    _quintet_tui_line 8 "($([[ "$ti_workflow" == v2 ]] && echo '*' || echo ' ')) v2  Dependency graph and revision-bound review"
     printf '\n%sOPTIONAL%s\n' "$ti_bold" "$ti_reset" >&3
-    _quintet_tui_line 8 "[$([[ $ti_web -eq 1 ]] && echo x || echo ' ')] Web search and fetch (Pi extension / Claude & Antigravity native tools)"
+    _quintet_tui_line 9 "[$([[ $ti_web -eq 1 ]] && echo x || echo ' ')] Web search and fetch (Pi extension / Claude & Antigravity native tools)"
     printf '   Runtime routing: %s  (press r to configure)\n' "$(_quintet_tui_rt_summary)" >&3
     printf '\n' >&3
-    _quintet_tui_line 9 'Review installation →'
-    _quintet_tui_line 10 'Cancel'
+    _quintet_tui_line 10 'Review installation →'
+    _quintet_tui_line 11 'Cancel'
     printf '\n↑/↓ or j/k navigate  ·  Space/Enter select  ·  r runtime routing  ·  Esc quit\n' >&3
     [[ -z "$ti_message" ]] || printf '\n%s\n' "$ti_message" >&3
   }
@@ -112,6 +114,7 @@ quintet_tui() {
     ((ti_pi)) && hs+=(pi)
     ((ti_claude)) && hs+=(claude)
     ((ti_agy)) && hs+=(antigravity)
+    ((ti_codex)) && hs+=(codex)
     local IFS=','
     printf '%s' "${hs[*]}"
   }
@@ -164,7 +167,7 @@ quintet_tui() {
       ti_focus_rt_line 6 'Back'
       printf '\nEnter/Space: cycle harness or toggle  ·  m model  ·  e effort  ·  a account  ·  Esc back\n' >&3
       printf '\n%sROUTING PREVIEW%s\n' "$ti_bold" "$ti_reset" >&3
-      if (( !ti_pi && !ti_claude && !ti_agy )); then
+      if (( !ti_pi && !ti_claude && !ti_agy && !ti_codex )); then
         printf '  Select at least one harness first.\n' >&3
       else
         _quintet_tui_args
@@ -197,7 +200,7 @@ quintet_tui() {
     else printf '   %s\n' "$txt" >&3; fi
   }
   _quintet_tui_review() {
-    if (( !ti_pi && !ti_claude && !ti_agy )); then
+    if (( !ti_pi && !ti_claude && !ti_agy && !ti_codex )); then
       ti_message='Select at least one harness.'; return 1
     fi
     if [[ "$ti_scope" == project && ! -d "$ti_target" ]]; then
@@ -265,8 +268,8 @@ quintet_tui() {
     _quintet_tui_readkey || return 2
     ti_message=''
     case "$ti_key" in
-      up|k) ti_focus=$(((ti_focus+10)%11)) ;;
-      down|j) ti_focus=$(((ti_focus+1)%11)) ;;
+      up|k) ti_focus=$(((ti_focus+11)%12)) ;;
+      down|j) ti_focus=$(((ti_focus+1)%12)) ;;
       escape) return 0 ;;
       r) _quintet_tui_runtime || return 2 ;;
       enter|' ')
@@ -274,9 +277,10 @@ quintet_tui() {
           0) ti_pi=$((1-ti_pi)) ;;
           1) ti_claude=$((1-ti_claude)) ;;
           2) ti_agy=$((1-ti_agy)) ;;
-          3) ti_scope=global ;;
-          4) ti_scope=project ;;
-          5)
+          3) ti_codex=$((1-ti_codex)) ;;
+          4) ti_scope=global ;;
+          5) ti_scope=project ;;
+          6)
             if [[ "$ti_scope" == project ]]; then
               printf '\033[?25h\nProject directory [%s]: ' "$ti_target" >&3
               local new_target=''
@@ -285,10 +289,10 @@ quintet_tui() {
               elif [[ "$new_target" == '~/'* ]]; then new_target="$HOME/${new_target:2}"; fi
               [[ -z "$new_target" ]] || ti_target="$new_target"
             fi ;;
-          6) ti_workflow=v1 ;;
-          7) ti_workflow=v2 ;;
-          8) ti_web=$((1-ti_web)) ;;
-          9)
+          7) ti_workflow=v1 ;;
+          8) ti_workflow=v2 ;;
+          9) ti_web=$((1-ti_web)) ;;
+          10)
             local review_status=0
             _quintet_tui_review || review_status=$?
             if ((review_status == 0)); then
@@ -296,7 +300,7 @@ quintet_tui() {
               printf '\033[?25h\033[H\033[J%sQUINTET  /  INSTALLING%s\n\n' "$ti_bold" "$ti_reset" >&3
               "$source_dir/install.sh" "${ti_args[@]}"; return $?
             elif ((review_status == 2)); then return 0; fi ;;
-          10) return 0 ;;
+          11) return 0 ;;
         esac ;;
     esac
   done
