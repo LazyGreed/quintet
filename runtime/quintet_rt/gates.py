@@ -1,7 +1,6 @@
 """Mechanical verification gates, check-graph.sh plan/evidence emitter, and verdict parser (Python 3.8+ stdlib)."""
 import os
 import re
-import stat
 import subprocess
 import tempfile
 
@@ -194,55 +193,26 @@ def _run_gate_cmd(argv):
     return {"ok": r.returncode == 0, "rc": r.returncode, "stdout": r.stdout.strip(), "stderr": r.stderr.strip()}
 
 
-def run_check_ownership(script, base_sha, owned, repo=None, head=None, worktree=None, require_changes=False):
-    argv = ["bash", script, "--base", base_sha]
-    if worktree:
-        argv += ["--worktree", worktree]
-    else:
-        if repo:
-            argv += ["--repo", repo]
-        if head:
-            argv += ["--head", head]
-    if require_changes:
-        argv.append("--require-changes")
-    argv.append("--")
-    argv.extend(owned)
-    return _run_gate_cmd(argv)
+def check_committed_ownership(script, repo, base, head, writes, cache):
+    version = os.stat(script)
+    key = (base, head, tuple(writes), script, version.st_dev, version.st_ino,
+           version.st_ctime_ns, version.st_mtime_ns, version.st_size)
+    argv = ["bash", script, "--repo", repo, "--base", base, "--head", head,
+            "--commits", "--require-changes", "--", *writes]
+    result = cache.get(key) if cache is not None else None
+    if result is None:
+        result = _run_gate_cmd(argv)
+        if cache is not None and result["ok"]:
+            cache[key] = result
+    return argv, result
 
 
 def require_clean_checkout(script, info):
     """Check a worktree against its own commit, including committed gitlinks."""
-    cwd, head = info["worktree"], info["head"]
-    _, entries, _ = worktrees.git(cwd, "ls-tree", "-r", "-z", head, "--", binary=True)
-    for entry in entries.split(b"\0"):
-        if not entry.startswith(b"160000 commit "):
-            continue
-        path = os.fsdecode(entry.split(b"\t", 1)[1])
-        directory = os.path.join(cwd, path)
-        try:
-            mode = os.lstat(directory).st_mode
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise RuntimeError("unreadable submodule path: %s" % path) from exc
-        if stat.S_ISDIR(mode) and os.access(directory, os.R_OK | os.X_OK):
-            try:
-                with os.scandir(directory) as contents:
-                    if next(contents, None) is None:
-                        continue
-            except OSError:
-                pass
-        raise RuntimeError("populated or unreadable submodule path: %s" % path)
-    result = run_check_ownership(script, head, (".",), worktree=cwd)
+    result = _run_gate_cmd(["bash", script, "--base", info["head"], "--worktree",
+                            info["worktree"], "--clean", "--", "."])
     if not result["ok"]:
         raise RuntimeError("worktree failed cleanliness check: %s" % (result["stderr"] or result["stdout"]))
-    if not info["clean"]:
-        raise RuntimeError("worktree is dirty: %s" % cwd)
-    _, gitdir, _ = worktrees.git(cwd, "rev-parse", "--absolute-git-dir")
-    if any(os.path.lexists(os.path.join(gitdir.strip(), marker)) for marker in (
-        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer",
-    )):
-        raise RuntimeError("worktree has a Git operation in progress: %s" % cwd)
 
 
 def run_readonly_snapshot(script, wt_dir, snap_path):

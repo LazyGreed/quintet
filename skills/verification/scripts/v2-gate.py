@@ -14,7 +14,6 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
 import subprocess
 import sys
 import tempfile
@@ -59,9 +58,9 @@ def _clean_git_env():
     return env
 
 
-def _run(cmd, cwd=None, *, text=True):
-    return subprocess.run(cmd, cwd=cwd, env=_clean_git_env(), capture_output=True, text=text,
-                          errors="surrogateescape" if text else None)
+def _run(cmd, cwd=None):
+    return subprocess.run(cmd, cwd=cwd, env=_clean_git_env(), capture_output=True, text=True,
+                          errors="surrogateescape")
 
 
 def _git(repo, *args):
@@ -116,32 +115,7 @@ def _worktree_ref(worktree):
     return branch_ref[len("refs/heads/"):], _git(worktree, "rev-parse", "--verify", "HEAD")
 
 
-def _check_head_gitlinks(worktree, head):
-    tree = _run(["git", "-C", worktree, "ls-tree", "-r", "-z", head, "--"], text=False)
-    if tree.returncode or tree.stderr:
-        raise GateError(f"worktree {worktree} committed tree unreadable:\n{os.fsdecode(tree.stderr)}")
-    # A staged gitlink deletion can hide a populated directory from an index scan.
-    for entry in tree.stdout.split(b"\0"):
-        if not entry.startswith(b"160000 commit "):
-            continue
-        path = Path(worktree) / os.fsdecode(entry.split(b"\t", 1)[1])
-        try:
-            mode = path.lstat().st_mode
-        except FileNotFoundError:
-            continue
-        except OSError as error:
-            raise GateError(f"unreadable submodule path: {path}") from error
-        try:
-            if stat.S_ISDIR(mode) and os.access(path, os.R_OK | os.X_OK):
-                with os.scandir(path) as entries:
-                    if next(entries, None) is None:
-                        continue
-        except OSError as error:
-            raise GateError(f"unreadable submodule path: {path}") from error
-        raise GateError(f"populated or unreadable submodule path is unsupported: {path}")
-
-
-def _check_clean_worktree(worktree):
+def _check_clean_worktree(worktree, *, scan=True):
     wt = Path(worktree)
     if not wt.is_dir():
         raise GateError(f"worktree does not exist: {worktree}")
@@ -150,16 +124,10 @@ def _check_clean_worktree(worktree):
     if top != real:
         raise GateError(f"worktree {worktree} is not a git worktree root (toplevel is {top})")
     branch, head = _worktree_ref(real)
-    _check_head_gitlinks(real, head)
-    # A literal dot cannot match a repository-relative path. Use the ownership
-    # scanner to reject every change and incomplete worktree scans.
-    scan = _run(["bash", str(OWNERSHIP_CHECKER), "--base", head, "--worktree", real, "--", "."])
-    if scan.returncode != 0:
-        raise GateError(f"worktree {real} is not clean:\n{scan.stderr or scan.stdout}")
-    status = _git(real, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "status",
-                  "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")
-    if status:
-        raise GateError(f"worktree {real} is not clean:\n{status}")
+    if scan:
+        result = _run(["bash", str(OWNERSHIP_CHECKER), "--base", head, "--worktree", real, "--clean", "--", "."])
+        if result.returncode != 0:
+            raise GateError(f"worktree {real} is not clean:\n{result.stderr or result.stdout}")
     common = os.path.realpath(os.path.join(real, _git(real, "rev-parse", "--git-common-dir")))
     return {"worktree": real, "branch": branch, "head": head, "common_dir": common}
 
@@ -495,7 +463,7 @@ def cmd_verify_stream(args):
         if args.plan or args.evidence or args.invalidate or args.upstream or args.allow_empty:
             raise GateError("--expected-ref is for a single, nonempty stream with no graph inputs", code=2)
 
-    info = _check_clean_worktree(args.worktree)
+    info = _check_clean_worktree(args.worktree, scan=not args.invalidate)
     wt = info["worktree"]
     base_sha, base_ref = _resolve_base(wt, args.base)
     if args.expected_ref is not None:
@@ -513,31 +481,24 @@ def cmd_verify_stream(args):
     if not writes:
         raise GateError("verify-stream requires --write or --plan with write patterns", code=2)
 
-    # Check linear history and per-commit ownership just like check-graph.sh.
-    hist_raw = _git(wt, "rev-list", "--parents", "--topo-order", f"{base_sha}..{info['head']}", "--")
-    commits = []
-    cur = info["head"]
-    for row in hist_raw.splitlines() if hist_raw else ():
-        parts = row.split()
-        if len(parts) != 2 or parts[0] != cur:
-            raise GateError(f"stream {args.stream} requires linear commits above BASE without merges")
-        commits.append((parts[0], parts[1]))
-        cur = parts[1]
-    if cur != base_sha:
-        raise GateError(f"stream {args.stream} history does not reach BASE {base_sha}")
-
-    own_cmd = ["bash", str(OWNERSHIP_CHECKER), "--repo", wt, "--base", base_sha, "--head", info["head"]]
+    own_cmd = ["bash", str(OWNERSHIP_CHECKER), "--repo", wt, "--base", base_sha,
+               "--head", info["head"], "--commits"]
     if not args.allow_empty:
         own_cmd.append("--require-changes")
-    own_cmd += ["--", *writes]
-    own = _run(own_cmd)
+    own = _run([*own_cmd, "--", *writes])
     if own.returncode != 0:
-        raise GateError(f"ownership check failed for {args.stream}:\n{own.stderr or own.stdout}")
-    for commit, parent in commits:
-        if parent != base_sha or commit != info["head"]:
-            sub = _run(["bash", str(OWNERSHIP_CHECKER), "--repo", wt, "--base", parent, "--head", commit, "--", *writes])
-            if sub.returncode != 0:
-                raise GateError(f"ownership check failed at commit {commit}:\n{sub.stderr or sub.stdout}")
+        detail = own.stderr or own.stdout
+        marker = detail.partition("\n")[0]
+        if marker == "ownership-range: merge":
+            raise GateError(f"stream {args.stream} requires linear commits above BASE without merges")
+        if marker.startswith("ownership-range: commit "):
+            raise GateError(f"ownership check failed at commit {marker.split()[-1]}:\n{detail}")
+        raise GateError(f"ownership check failed for {args.stream}:\n{detail}")
+    commit_output, _, ownership = ("\n" + own.stdout).partition("\nNET ")
+    if not ownership.startswith("OWNERSHIP PASS:"):
+        raise GateError("ownership checker did not report a net patch result")
+    commits = [line.split()[1] for line in commit_output.splitlines() if line.startswith("COMMIT ")]
+    ownership = ownership.rstrip("\n")
 
     readonly_out = None
     if args.readonly_snapshot or args.readonly_repo:
@@ -559,13 +520,15 @@ def cmd_verify_stream(args):
         f"BASE: {base_sha}",
         f"VERIFIED_AGAINST: {va}",
         f"WRITE OWNERSHIP: {', '.join(writes)}",
-        f"OWNERSHIP: {own.stdout.strip().splitlines()[0] if own.stdout.strip() else 'OWNERSHIP PASS'}",
+        f"OWNERSHIP: {ownership.splitlines()[0]}",
     ])
+    branch, head = _worktree_ref(wt)
+    if (branch, head) != (info["branch"], info["head"]):
+        raise GateError(f"stream {args.stream} worktree REF changed during checks: expected {ref} got {branch}@{head}")
     if base_ref is not None:
-        branch, head = _worktree_ref(wt)
-        if (branch, head) != (info["branch"], info["head"]):
-            raise GateError(f"stream {args.stream} worktree REF changed during checks: expected {ref} got {branch}@{head}")
         _check_target_tip(wt, base_ref.rpartition("@")[0], base_sha)
+    elif _resolve_base(wt, args.base)[0] != base_sha:
+        raise GateError(f"base ref changed during checks: {args.base}")
     return {
         "ok": True,
         "id": args.stream,
@@ -574,9 +537,9 @@ def cmd_verify_stream(args):
         "base": base_sha,
         "base_ref": base_ref,
         "landing": args.landing,
-        "commits": [c for c, _ in commits],
+        "commits": commits,
         "diff_stat": diff_stat,
-        "ownership": own.stdout.strip(),
+        "ownership": ownership,
         "readonly": readonly_out,
         "invalidate": invalidate_out,
         "vera_bindings": vera_bindings,

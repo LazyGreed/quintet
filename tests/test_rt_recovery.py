@@ -173,9 +173,13 @@ class RecoveryTests(orch.core.Base):
         script = gates.find_script('check-ownership.sh', quintet_root=orch.core.ROOT)
         os.makedirs(path)
         gates.require_clean_checkout(script, worktrees.checkout_info(repo))
-        with mock.patch.object(gates.os, 'scandir', side_effect=PermissionError('unreadable')):
-            with self.assertRaisesRegex(RuntimeError, 'populated or unreadable submodule path'):
-                gates.require_clean_checkout(script, worktrees.checkout_info(repo))
+        os.chmod(path, 0)
+        try:
+            if not os.access(path, os.R_OK | os.X_OK):
+                with self.assertRaisesRegex(RuntimeError, 'populated or unreadable submodule path'):
+                    gates.require_clean_checkout(script, worktrees.checkout_info(repo, check_status=False))
+        finally:
+            os.chmod(path, 0o755)
         with open(os.path.join(path, '.untracked'), 'w') as f:
             f.write('operator file')
         orch._git(repo, 'update-index', '--force-remove', '--', rel)

@@ -39,6 +39,7 @@ def parser():
         allow_abbrev=False,
     )
     cli.add_argument("--ledger", required=True, type=Path, help="durable path outside worker checkouts")
+    cli.add_argument("--all-scopes", action="store_true", help=argparse.SUPPRESS)
     commands = cli.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init", help="create a ledger and pin its per-scope retry limit")
     init.add_argument("--limit", type=positive, default=DEFAULT_LIMIT, help="retry limit (default: %(default)s)")
@@ -61,6 +62,8 @@ def parser():
         command.add_argument("scope", type=nonempty, help="original stream ID or the reserved integration scope")
         command.add_argument("--evidence", required=True, type=nonempty, help="observation or durable evidence reference")
         if name == "baseline":
+            command.add_argument("--record-observed", action="store_true", help=argparse.SUPPRESS)
+            command.add_argument("--operation", type=nonempty, help=argparse.SUPPRESS)
             command.add_argument("--limit", type=positive, default=None,
                                  help=f"retry limit when creating ledger lazily (default: {DEFAULT_LIMIT})")
         if name in ("begin", "finish"):
@@ -84,6 +87,7 @@ def parser():
                 "--incomparable", action="store_true", help="exclude this failure count from comparisons"
             )
         if name == "finish":
+            command.add_argument("--if-pending", action="store_true", help=argparse.SUPPRESS)
             command.add_argument("--result", choices=("pass", "fail", "abandoned"), required=True)
             command.add_argument(
                 "--progress-key", type=nonempty, help="stable ID for a clearer cause or measured advance"
@@ -256,6 +260,27 @@ def _uninitialized_status(scope):
     return {"limit": None, "stagnation_limit": STAGNATION_LIMIT, "scopes": {}, "initialized": False}
 
 
+def record_mutation(args, scope):
+    if getattr(args, "record_observed", False):
+        if args.operation:
+            suffix = f" [qrt-operation:{args.operation}]"
+            if scope and any(event["evidence"].endswith(suffix) for event in scope["history"]):
+                return None
+            args.evidence += suffix
+        if scope is not None:
+            if scope["state"] == "complete":
+                args = argparse.Namespace(**dict(vars(args), command="reopen", incomparable=False))
+            elif scope["state"] == "in_flight":
+                args = argparse.Namespace(**dict(vars(args), command="finish", attempt=scope["pending_attempt"],
+                                                 result="fail", incomparable=False, progress_key=None,
+                                                 progress_evidence=None))
+            else:
+                return None
+    if getattr(args, "if_pending", False) and (scope is None or scope["pending_attempt"] != args.attempt):
+        return None
+    return dict(record(args, scope), action=args.command, evidence=args.evidence)
+
+
 def run(db, args):
     if args.command == "init":
         if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
@@ -272,10 +297,10 @@ def run(db, args):
     if setting is None:
         raise RecoveryError("ledger has no pinned retry limit")
     limit = setting[0]
-    if args.command == "baseline" and args.limit is not None and args.limit != limit:
+    if args.command == "baseline" and not args.record_observed and args.limit is not None and args.limit != limit:
         raise RecoveryError(f"ledger already initialized with pinned limit {limit}")
     sql = "SELECT sequence, scope, recorded_at, data FROM events"
-    if args.scope is None:
+    if args.scope is None or args.all_scopes:
         rows = db.execute(sql + " ORDER BY sequence")
     else:
         rows = db.execute(sql + " WHERE scope = ? ORDER BY sequence", (args.scope,))
@@ -289,14 +314,14 @@ def run(db, args):
         if args.scope is not None and args.scope not in scopes:
             raise RecoveryError("unknown scope; check status without a scope for the original IDs")
     else:
-        event = record(args, scopes.get(args.scope))
-        event.update(action=args.command, evidence=args.evidence)
-        cursor = db.execute("INSERT INTO events (scope, data) VALUES (?, ?)", (args.scope, json.dumps(event)))
-        sequence = cursor.lastrowid
-        (recorded_at,) = db.execute("SELECT recorded_at FROM events WHERE sequence = ?", (sequence,)).fetchone()
-        event.update(sequence=sequence, recorded_at=recorded_at)
-        history = histories.get(args.scope, []) + [event]
-        scopes[args.scope] = view(history, limit)
+        event = record_mutation(args, scopes.get(args.scope))
+        if event is not None:
+            cursor = db.execute("INSERT INTO events (scope, data) VALUES (?, ?)", (args.scope, json.dumps(event)))
+            sequence = cursor.lastrowid
+            (recorded_at,) = db.execute("SELECT recorded_at FROM events WHERE sequence = ?", (sequence,)).fetchone()
+            event.update(sequence=sequence, recorded_at=recorded_at)
+            history = histories.get(args.scope, []) + [event]
+            scopes[args.scope] = view(history, limit)
     return {"limit": limit, "stagnation_limit": STAGNATION_LIMIT, "scopes": scopes}
 
 

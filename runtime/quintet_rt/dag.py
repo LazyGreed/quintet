@@ -1,4 +1,6 @@
 """Event-driven DAG and single-stream fast-path task orchestrator (Python 3.8+ stdlib)."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 import math
 import os
 import re
@@ -9,6 +11,7 @@ import time
 from . import config, events, gates, notify, policy, recovery, state, supervisor, worktrees
 
 _STREAM_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_OWNERSHIP_CACHE = ContextVar("task_ownership_cache", default=None)
 
 
 def _task_dir(store, tid):
@@ -264,11 +267,17 @@ def _load(store, tid):
     return doc, tstore, tdir
 
 
+@contextmanager
 def _task_lock(store, tid):
     tdir = _task_dir(store, tid)
     if not os.path.isfile(os.path.join(tdir, "task.sqlite3")):
         raise ValueError("unknown task %r" % tid)
-    return state.advance_guard(os.path.join(tdir, "advance.lock"))
+    with state.advance_guard(os.path.join(tdir, "advance.lock")):
+        token = _OWNERSHIP_CACHE.set({})
+        try:
+            yield
+        finally:
+            _OWNERSHIP_CACHE.reset(token)
 
 
 def _sha_matches(expected, observed, repo=None):
@@ -432,18 +441,6 @@ def _check_downstream_staleness(doc, tstore, updated_sid):
         tstore.record_failure(sid, detail, ["stale_upstream"], ref=ds["ref"], base_sha=base)
 
 
-def _check_committed_ownership(script, stream, base, head, require_changes=False):
-    result = gates.run_check_ownership(
-        script, base, stream["write"], repo=stream["worktree"], head=head, require_changes=require_changes,
-    )
-    argv = ["bash", script, "--base", base, "--repo", stream["worktree"], "--head", head]
-    if require_changes:
-        argv.append("--require-changes")
-    argv.extend(["--", *stream["write"]])
-    observed = {"argv": argv, "rc": result["rc"], "summary": result["stdout"].partition("\n")[0]}
-    return result, observed
-
-
 def _ownership_script(doc):
     return gates.find_script("check-ownership.sh", project=doc["project"], quintet_root=doc["quintet_root"])
 
@@ -451,27 +448,41 @@ def _ownership_script(doc):
 def _check_stream_history(doc, stream, head):
     base = doc["base"]["sha"]
     script = _ownership_script(doc)
-    result, observed = _check_committed_ownership(script, stream, base, head, require_changes=True)
-    checks = [observed]
+    argv, result = gates.check_committed_ownership(
+        script, stream["worktree"], base, head, stream["write"], _OWNERSHIP_CACHE.get(),
+    )
     if not result["ok"]:
-        raise RuntimeError("ownership check failed: %s" % (result["stderr"] or result["stdout"]))
-    _, history, _ = worktrees.git(stream["worktree"], "rev-list", "--parents", "--topo-order", base + ".." + head, "--")
-    current = head
-    for row in history.splitlines():
-        parts = row.split()
-        if len(parts) != 2 or parts[0] != current:
+        detail = result["stderr"] or result["stdout"]
+        marker = detail.partition("\n")[0]
+        if marker == "ownership-range: merge":
             raise RuntimeError("stream %s requires linear history without merge commits above BASE" % stream["id"])
-        commit, parent = parts
-        if (parent, commit) != (base, head):
-            result, observed = _check_committed_ownership(script, stream, parent, commit)
-            if not result["ok"]:
-                raise RuntimeError("ownership check failed at commit %s: %s" % (
-                    commit[:12], result["stderr"] or result["stdout"]))
-            checks.append(observed)
-        current = parent
-    if current != base:
-        raise RuntimeError("stream %s ownership history does not reach BASE" % stream["id"])
-    return checks
+        if marker.startswith("ownership-range: commit "):
+            raise RuntimeError("ownership check failed at commit %s: %s" % (marker.split()[-1][:12], detail))
+        raise RuntimeError("ownership check failed: %s" % detail)
+    branch_ref = "refs/heads/" + stream["branch"]
+    if stream.get("cleaned_up"):
+        ref = branch_ref
+    else:
+        _, actual_branch, _ = worktrees.git(stream["worktree"], "symbolic-ref", "HEAD")
+        if actual_branch.strip() != branch_ref:
+            raise RuntimeError("stream %s branch changed during the ownership check" % stream["id"])
+        ref = "HEAD"
+    _, actual_head, _ = worktrees.git(stream["worktree"], "rev-parse", "--verify", ref)
+    if actual_head.strip() != head:
+        raise RuntimeError("stream %s HEAD changed during the ownership check" % stream["id"])
+    _check_base_tip(doc)
+    commits, _, net = ("\n" + result["stdout"]).partition("\nNET ")
+    if not net.startswith("OWNERSHIP PASS:"):
+        raise RuntimeError("ownership checker did not report a net patch result")
+    summary = "\n".join([net.partition("\n")[0], *commits.strip().splitlines()])
+    return [{"argv": argv, "rc": result["rc"], "summary": summary}]
+
+
+def _check_base_tip(doc):
+    base = doc["base"]
+    _, tip, _ = worktrees.git(doc["repo"], "show-ref", "--verify", "--hash", "refs/heads/" + base["branch"])
+    if tip.strip() != base["sha"]:
+        raise RuntimeError("base ref stale: expected %s got %s@%s" % (base["ref"], base["branch"], tip.strip()))
 
 
 def _bound_stream_checkout(doc, stream):
@@ -578,7 +589,7 @@ def _process_vera_completion(doc, tstore, sid, attempt, session_id, status, resu
         info = _bound_stream_checkout(doc, s)
         _check_stream_history(doc, s, info["head"])
         if review_worktree and review_worktree != s["worktree"]:
-            gates.require_clean_checkout(_ownership_script(doc), worktrees.checkout_info(review_worktree))
+            gates.require_clean_checkout(_ownership_script(doc), worktrees.checkout_info(review_worktree, check_status=False))
     except (RuntimeError, ValueError, OSError, policy.Blocked) as exc:
         detail = str(exc)
         s.update(state="failed", evidence_status="FAIL", last_error=detail)
@@ -785,7 +796,7 @@ def _continue_dispatch(store, cfg, doc, tstore, tdir, sid):
                 info = worktrees.create_review_trial(doc["base"], doc["worktree_root"], doc["tid"], sid, att,
                                                      act["review_candidate"])
                 cwd = info["worktree"]
-            gates.require_clean_checkout(_ownership_script(doc), info)
+                gates.require_clean_checkout(_ownership_script(doc), info)
             act["review_worktree"] = cwd
             act["snap_path"] = _snapshot(doc, tdir, "%s-%d" % (sid, att), cwd)
             tstore.save_task(doc["tid"], doc)
@@ -880,7 +891,7 @@ def step_task(store, cfg, tid, wait=False, timeout=None, auto_retry=True):
     with _task_lock(store, tid):
         doc, tstore, tdir = _load(store, tid)
         dispatched.extend(_reconcile_task(store, doc, tstore, cfg=cfg, continue_dispatch=True))
-        scopes = tstore.recovery_status()["scopes"]
+        scopes = tstore.recovery_status(reuse=True)["scopes"]
         for sid in doc["order"]:
             s = doc["streams"][sid]
             stage = _next_stage(doc, s, scopes, auto_retry)
@@ -935,10 +946,11 @@ def _refresh_task_status(doc, scopes=None, auto_retry=False):
 
 
 def _save_summary(doc, tstore, auto_retry=False):
-    _refresh_task_status(doc, tstore.recovery_status()["scopes"], auto_retry=auto_retry)
+    recovery_status = tstore.recovery_status(reuse=True)
+    _refresh_task_status(doc, recovery_status["scopes"], auto_retry=auto_retry)
     doc["updated_at"] = events.now()
     tstore.save_task(doc["tid"], doc)
-    out = _summary_doc(doc, tstore)
+    out = _summary_doc(doc, tstore, recovery_status=recovery_status)
     out["native_ready"] = _native_handoffs(doc)
     return out
 
@@ -985,7 +997,7 @@ def attach_stream(store, tid, sid, stage="felix", cwd=None, ref=None, verdict=No
         else:
             if verdict or verdict_text:
                 raise ValueError("attach a verdict only for Vera")
-            info = worktrees.checkout_info(expected_cwd)
+            info = worktrees.checkout_info(expected_cwd, check_status=False)
             if ref and not _ref_matches(ref, info["branch"], info["head"], doc["repo"]):
                 raise ValueError("native Felix REF does not match prepared worktree")
             observed_ref = info["ref"]
@@ -1009,7 +1021,7 @@ def _accept_native_attachment(doc, tstore, stream):
                                      snap_path=act["snap_path"], review_worktree=act.get("review_worktree"))
         else:
             try:
-                info = worktrees.checkout_info(stream["worktree"])
+                info = worktrees.checkout_info(stream["worktree"], check_status=False)
                 if info["ref"] != attachment["ref"]:
                     raise RuntimeError("native Felix checkout changed after attachment")
             except (RuntimeError, OSError) as exc:
@@ -1100,9 +1112,9 @@ def _land_locked(store, cfg, doc, tstore, tdir, integration_branch=None, verdict
         try:
             _validate_landing_inputs(doc, tstore)
             fingerprint = "assembly"
-            _assemble_integration(doc, tstore)
+            info = _assemble_integration(doc, tstore)
             fingerprint = "integration_verification"
-            _check_integration_binding(doc)
+            _check_integration_binding(doc, info)
             _validate_landing_inputs(doc, tstore)
             if dag_mode:
                 snap = _snapshot(doc, tdir, "integration-%d" % attempt, integration["worktree"])
@@ -1126,7 +1138,7 @@ def _land_locked(store, cfg, doc, tstore, tdir, integration_branch=None, verdict
         integration["pending_verdict"] = verdict
         tstore.save_task(doc["tid"], doc)
     if verdict is not None:
-        _accept_combined(doc, tstore, tdir, verdict)
+        _accept_combined(doc, tstore, verdict)
     return _save_summary(doc, tstore)
 
 
@@ -1142,7 +1154,6 @@ def _integration_inputs(doc):
 
 
 def _validate_landing_inputs(doc, tstore):
-    worktrees.pin_base(doc["repo"], doc["base"]["ref"])
     if doc["mode"] == "dag":
         _require_gate(_graph_gate(doc, tstore.task_dir, "invalidate"), "invalidate")
         return
@@ -1164,24 +1175,34 @@ def _validate_landing_inputs(doc, tstore):
     _check_stream_history(doc, source, info["head"])
 
 
-def _check_integration_checkout(doc):
+def _integration_checkout_info(doc):
     integration = doc["integration"]
     cwd = integration["worktree"]
     info = worktrees.check_stream_worktree(cwd, doc["base"], integration["branch"])
     if info["worktree"] != cwd:
         raise RuntimeError("integration path changed: %s" % cwd)
+    return info
+
+
+def _check_integration_checkout(doc):
+    info = _integration_checkout_info(doc)
     gates.require_clean_checkout(_ownership_script(doc), info)
     return info
 
 
-def _check_integration_binding(doc):
+def _check_integration_binding(doc, info=None, *, check_tree=True):
     integration = doc["integration"]
-    info = _check_integration_checkout(doc)
+    if info is None:
+        info = _check_integration_checkout(doc) if check_tree else _integration_checkout_info(doc)
+    elif worktrees.checkout_info(info["worktree"], check_status=False)["ref"] != info["ref"]:
+        raise RuntimeError("integration ref changed during checks: %s" % info["worktree"])
     if info["ref"] != integration["ref"]:
         raise RuntimeError("integration ref changed (expected %s, current %s)" % (integration["ref"], info["ref"]))
     if integration["input_refs"] != _integration_inputs(doc):
         raise RuntimeError("integration inputs changed")
-    _check_integration_history(doc, info, integration["input_refs"])
+    if check_tree:
+        _check_integration_history(doc, info, integration["input_refs"])
+    return info
 
 
 def _check_integration_history(doc, info, inputs):
@@ -1204,26 +1225,28 @@ def _assemble_integration(doc, tstore):
     base = doc["base"]["sha"]
     if intent["inputs"] != _integration_inputs(doc):
         raise RuntimeError("integration inputs changed during assembly")
-    if integration["head"] is None:
+    creating = integration["head"] is None
+    if creating:
         worktrees.create_integration_worktree(doc["repo"], doc["worktree_root"], doc["tid"], base,
                                              integration["branch"], integration["create_operation"])
-        info = _check_integration_checkout(doc)
+    info = _integration_checkout_info(doc)
+    if creating:
         if info["head"] != base:
             raise RuntimeError("new integration worktree does not match BASE")
         integration.update(head=base, ref=info["ref"])
         intent["from_head"] = base
         tstore.save_task(doc["tid"], doc)
-    info = _check_integration_checkout(doc)
     _check_legacy_assembly(integration, info)
     if integration["input_refs"] == intent["inputs"]:
-        _check_integration_binding(doc)
-        return
+        gates.require_clean_checkout(_ownership_script(doc), info)
+        return info
     if "candidate" not in intent:
         if info["head"] != intent["from_head"]:
             unpublished = integration.get("unpublished_assembly")
-            if (unpublished and unpublished["inputs"] == intent["inputs"]
-                    and _reconcile_assembly(doc, tstore, unpublished)):
-                return
+            if unpublished and unpublished["inputs"] == intent["inputs"]:
+                reconciled = _reconcile_assembly(doc, tstore, unpublished)
+                if reconciled:
+                    return reconciled
             raise RuntimeError("restore the recorded integration ref %s before retrying" % integration["ref"])
         integration.pop("unpublished_assembly", None)
         entries = [_entry(doc, sid) for sid in doc["order"]]
@@ -1234,12 +1257,16 @@ def _assemble_integration(doc, tstore):
         intent.update(candidate=candidate, from_reflogs=reflogs)
         integration.pop("assembly_inputs", None)
         tstore.save_task(doc["tid"], doc)
-    if not _reconcile_assembly(doc, tstore, intent):
-        _validate_landing_inputs(doc, tstore)
-        worktrees.apply_integration_candidate(info["worktree"], intent["candidate"], intent["operation"],
-                                              intent["from_head"], integration["branch"], intent["from_reflogs"])
-        if not _reconcile_assembly(doc, tstore, intent):
-            raise RuntimeError("Git did not install the integration candidate")
+    reconciled = _reconcile_assembly(doc, tstore, intent)
+    if reconciled:
+        return reconciled
+    _validate_landing_inputs(doc, tstore)
+    worktrees.apply_integration_candidate(info["worktree"], intent["candidate"], intent["operation"],
+                                          intent["from_head"], integration["branch"], intent["from_reflogs"])
+    reconciled = _reconcile_assembly(doc, tstore, intent)
+    if not reconciled:
+        raise RuntimeError("Git did not install the integration candidate")
+    return reconciled
 
 
 def _reconcile_assembly(doc, tstore, intent):
@@ -1248,8 +1275,7 @@ def _reconcile_assembly(doc, tstore, intent):
         raise RuntimeError("integration inputs changed during assembly")
     info = _check_integration_checkout(doc)
     if integration["input_refs"] == intent["inputs"]:
-        _check_integration_binding(doc)
-        return True
+        return _check_integration_binding(doc, info)
     reflogs = worktrees.assembly_reflogs(info["worktree"], info["branch"])
     candidate = intent["candidate"]
     expected = "%s\tquintet assemble %s: updating HEAD" % (candidate, intent["operation"])
@@ -1263,7 +1289,7 @@ def _reconcile_assembly(doc, tstore, intent):
     integration.update(head=info["head"], ref=info["ref"], input_refs=intent["inputs"])
     integration.pop("unpublished_assembly", None)
     tstore.save_task(doc["tid"], doc)
-    return True
+    return info
 
 
 def _reconcile_integration(doc, tstore):
@@ -1282,12 +1308,18 @@ def _reconcile_integration(doc, tstore):
                 if info["ref"] != integration["ref"]:
                     raise RuntimeError("integration ref changed before the candidate was recorded")
             return
-        _validate_landing_inputs(doc, tstore)
-        _check_integration_binding(doc)
         if integration["status"] == "PASS" and doc["mode"] == "dag":
-            _require_gate(_graph_gate(doc, tstore.task_dir, "join", verdict=integration.get("verdict")), "join")
+            _verify_join(doc, tstore, integration.get("verdict"))
+        else:
+            _validate_landing_inputs(doc, tstore)
+            _check_integration_binding(doc)
     except (RuntimeError, ValueError, OSError, policy.Blocked) as exc:
         _integration_failure(doc, tstore, str(exc), "stale_integration")
+
+
+def _verify_join(doc, tstore, verdict):
+    _check_integration_binding(doc, check_tree=False)
+    _require_gate(_graph_gate(doc, tstore.task_dir, "join", verdict=verdict), "join")
 
 
 def _require_gate(result, phase):
@@ -1368,7 +1400,7 @@ def _combined_result(store, sid):
     return ""
 
 
-def _accept_combined(doc, tstore, tdir, verdict_text):
+def _accept_combined(doc, tstore, verdict_text):
     integration = doc["integration"]
     observed = gates.parse_join_verdict(verdict_text)
     base = doc["base"]["sha"]
@@ -1386,9 +1418,7 @@ def _accept_combined(doc, tstore, tdir, verdict_text):
         _integration_failure(doc, tstore, detail, "combined_readonly" if not result["ok"] else "combined_verdict")
         return
     try:
-        _validate_landing_inputs(doc, tstore)
-        _check_integration_binding(doc)
-        _require_gate(_graph_gate(doc, tdir, "join", verdict=observed), "join")
+        _verify_join(doc, tstore, observed)
     except (RuntimeError, ValueError, OSError, policy.Blocked) as exc:
         _integration_failure(doc, tstore, str(exc), "join")
         return
@@ -1454,7 +1484,7 @@ def _reconcile_task(store, doc, tstore, cfg=None, continue_dispatch=False):
             if doc["mode"] == "fast":
                 _bound_stream_checkout(doc, s)
             else:
-                info = worktrees.check_stream_worktree(s["worktree"], doc["base"], s["branch"])
+                info = worktrees.check_stream_worktree(s["worktree"], doc["base"], s["branch"], check_status=True)
                 if not info["clean"] or info["ref"] != s["ref"]:
                     raise RuntimeError("stream %s worktree changed (expected %s, current %s)" % (
                         s["id"], s["ref"], info["ref"]))
@@ -1466,7 +1496,7 @@ def _reconcile_task(store, doc, tstore, cfg=None, continue_dispatch=False):
     _reconcile_integration(doc, tstore)
     if integration.get("status") == "prepared":
         if "pending_verdict" in integration:
-            _accept_combined(doc, tstore, tstore.task_dir, integration["pending_verdict"])
+            _accept_combined(doc, tstore, integration["pending_verdict"])
         elif integration.get("dispatch_pending"):
             if continue_dispatch:
                 _dispatch_combined(store, cfg, doc, tstore)
@@ -1483,7 +1513,7 @@ def _reconcile_task(store, doc, tstore, cfg=None, continue_dispatch=False):
         supervisor.reconcile_one(store, session_id)
         status = store.read(session_id)["status"]
         if status == "completed":
-            _accept_combined(doc, tstore, tstore.task_dir, _combined_result(store, session_id))
+            _accept_combined(doc, tstore, _combined_result(store, session_id))
         elif status in events.TERMINAL:
             _integration_failure(doc, tstore, "combined review ended with status %s" % status, "combined_session_failed")
     return dispatched
@@ -1531,7 +1561,7 @@ def retry_task(store, tid, sid, evidence, brief=None, action="retry"):
         return _save_summary(doc, tstore)
 
 
-def _summary_doc(doc, tstore):
+def _summary_doc(doc, tstore, recovery_status=None):
     integration = doc.get("integration")
     if integration and "pending_verdict" in integration:
         integration = {key: value for key, value in integration.items() if key != "pending_verdict"}
@@ -1564,6 +1594,6 @@ def _summary_doc(doc, tstore):
             }
             for sid in doc["order"]
         },
-        "recovery": tstore.recovery_status(),
+        "recovery": tstore.recovery_status() if recovery_status is None else recovery_status,
         "approval_required_for_target_merge": doc.get("approval_required_for_target_merge", False),
     }

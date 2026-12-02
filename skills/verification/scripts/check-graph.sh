@@ -456,53 +456,10 @@ run_ownership() {
     "$ownership_checker" "$@" > /dev/null
 }
 
-unpopulated_gitlink() (
-  local path="$1"
-  [[ ! -L "$path" ]] || return 1
-  [[ -e "$path" ]] || return 0
-  [[ -d "$path" && -r "$path" && -x "$path" ]] || return 1
-  unset GLOBIGNORE
-  shopt -s nullglob dotglob
-  local -a entries=("$path"/*)
-  (( ! ${#entries[@]} ))
-)
-
 check_worktree_clean() {
-  local label="$1" dir="$2" head="$3" entry status path
-  if ! git -C "$dir" ls-files -v -z > "$git_output"; then
-    note_fail "$label index unreadable"
-    return 1
-  fi
-  while IFS= read -r -d '' entry; do
-    if [[ "$entry" == [a-zS]' '* ]]; then
-      note_fail "$label hidden index path: ${entry:2} (assume-unchanged or skip-worktree)"
-      return 1
-    fi
-  done < "$git_output"
-
-  if ! git -C "$dir" ls-tree -r -z "$head" -- > "$git_output"; then
-    note_fail "$label committed tree unreadable"
-    return 1
-  fi
-  while IFS= read -r -d '' entry; do
-    [[ "$entry" == '160000 commit '* ]] || continue
-    path="${entry#*$'\t'}"
-    if ! unpopulated_gitlink "$dir/$path"; then
-      note_fail "$label populated or unreadable submodule path is unsupported: $path"
-      return 1
-    fi
-  done < "$git_output"
-
-  # A literal dot cannot match any repository-relative Git path.
-  if ! run_ownership --base "$head" --worktree "$dir" -- .; then
+  local label="$1" dir="$2" head="$3"
+  if ! run_ownership --base "$head" --worktree "$dir" --clean -- .; then
     note_fail "$label dirty worktree or unreadable changes"
-    return 1
-  fi
-  if ! status="$(git -C "$dir" -c core.fsmonitor=false status --porcelain --untracked-files=all --ignore-submodules=none)"; then
-    note_fail "$label status unreadable"
-    return 1
-  elif [[ -n "$status" ]]; then
-    note_fail "$label dirty worktree"
     return 1
   fi
 }
@@ -530,6 +487,15 @@ check_checkout() {
   fi
   checkout_branch="${checkout_branch#refs/heads/}"
   check_worktree_clean "$label" "$dir" "$checkout_head"
+}
+
+check_current_ref() {
+  local label="$1" dir="$2" branch="$3" head="$4" actual_branch actual_head
+  if ! actual_branch="$(git -C "$dir" symbolic-ref HEAD 2>/dev/null)" ||
+    ! actual_head="$(git -C "$dir" rev-parse --verify HEAD 2>/dev/null)" ||
+    [[ "$actual_branch" != "refs/heads/$branch" || "$actual_head" != "$head" ]]; then
+    note_fail "$label ref changed during checks: expected $branch@$head"
+  fi
 }
 
 check_verdict_base() {
@@ -573,41 +539,29 @@ check_read_diff() {
 }
 
 check_owned_patch() {
-  local id="$1" dir="$2" head="$3" history commit parent current="$3"
+  local id="$1" dir="$2" head="$3" detail first_line
   if ! git -C "$dir" merge-base --is-ancestor "$base_sha" "$head"; then
     note_fail "stream $id ownership baseline is outside stream ancestry: $base_sha"
     return 1
   fi
-  local -a writes ancestry
+  local -a writes
   split_fields "${plan[$id:write]}" writes
   if (( ! ${#writes[@]} )); then
     note_fail "stream $id has no declared write ownership"
     return 1
   fi
-  if ! run_ownership --repo "$dir" --base "$base_sha" --head "$head" --require-changes -- "${writes[@]}"; then
-    note_fail "stream $id ownership check failed"
-    return 1
-  fi
-  if ! history="$(git -C "$dir" rev-list --parents --topo-order "$base_sha..$head" --)"; then
-    note_fail "stream $id ownership history unreadable"
-    return 1
-  fi
-  while IFS=' ' read -r -a ancestry; do
-    if (( ${#ancestry[@]} != 2 )) || [[ "${ancestry[0]}" != "$current" ]]; then
-      note_fail "stream $id ownership requires a patch without merge commits above BASE"
-      return 1
-    fi
-    commit="${ancestry[0]}"
-    parent="${ancestry[1]}"
-    if [[ "$parent" != "$base_sha" || "$commit" != "$head" ]] &&
-      ! run_ownership --repo "$dir" --base "$parent" --head "$commit" -- "${writes[@]}"; then
-      note_fail "stream $id ownership check failed at commit $commit"
-      return 1
-    fi
-    current="$parent"
-  done <<< "$history"
-  if [[ "$current" != "$base_sha" ]]; then
-    note_fail "stream $id ownership history does not reach BASE"
+  if ! detail="$(run_ownership --repo "$dir" --base "$base_sha" --head "$head" --commits --require-changes -- "${writes[@]}" 2>&1)"; then
+    first_line="${detail%%$'\n'*}"
+    case "$first_line" in
+      'ownership-range: commit '*)
+        note_fail "stream $id ownership check failed at commit ${first_line#ownership-range: commit }" ;;
+      'ownership-range: merge')
+        note_fail "stream $id ownership requires a patch without merge commits above BASE" ;;
+      'ownership-range: gap')
+        note_fail "stream $id ownership history does not reach BASE" ;;
+      *) note_fail "stream $id ownership check failed" ;;
+    esac
+    printf '%s\n' "$detail" >&2
     return 1
   fi
 }
@@ -884,5 +838,17 @@ git_output="$scratch/git-output"
 check_streams
 if [[ "$command" == join ]]; then
   check_join || finish
+fi
+if (( ${#failures[@]} == 0 )); then
+  for id in "${order[@]}"; do
+    [[ -n "${valid[$id]+x}" ]] || continue
+    check_current_ref "stream $id" "${evidence[$id:worktree]}" "${branches[$id]}" "${heads[$id]}"
+  done
+  if [[ "$command" == join ]]; then
+    check_current_ref integration "$integration_worktree" "$checkout_branch" "$checkout_head"
+  fi
+  if ! tip="$(git -C "${repo_dir:-.}" show-ref --verify --hash "refs/heads/$base_branch")" || [[ "$tip" != "$base_sha" ]]; then
+    note_fail "base ref stale: expected $base_ref got $base_branch@${tip:-unknown}"
+  fi
 fi
 finish

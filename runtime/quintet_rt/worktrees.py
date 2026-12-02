@@ -140,7 +140,6 @@ def create_integration_worktree(repo, wt_root, tid, base_sha, branch_name, opera
         raise RuntimeError("integration path is a symlink: %s" % wt_dir)
     if not os.path.lexists(wt_dir):
         git(repo, "worktree", "add", "--", wt_dir, branch_name)
-    return checkout_info(wt_dir)
 
 
 def integration_candidate(repo, base, entries, operation, timestamp):
@@ -191,9 +190,9 @@ def apply_integration_candidate(cwd, candidate, operation, from_head, branch, fr
         env_extra={"GIT_REFLOG_ACTION": "quintet assemble " + operation})
 
 
-def check_stream_worktree(cwd, base, branch=None):
+def check_stream_worktree(cwd, base, branch=None, *, check_status=False):
     _, common, _ = policy.require_linked_worktree(cwd)
-    info = checkout_info(cwd)
+    info = checkout_info(cwd, check_status=check_status)
     if (info["worktree"] != os.path.realpath(cwd) or os.path.realpath(common) != base["common"] or not info["branch"]
             or info["branch"] == base["branch"] or (branch and info["branch"] != branch)):
         raise ValueError("expected a separate linked worktree on the stream branch in the target repository: %s" % cwd)
@@ -202,8 +201,8 @@ def check_stream_worktree(cwd, base, branch=None):
     return info
 
 
-def checkout_info(wt_dir):
-    """Inspect a worktree: top path, current branch, HEAD sha, ref=branch@sha, clean bool."""
+def checkout_info(wt_dir, *, check_status=True):
+    """Read a worktree's branch and HEAD, with optional porcelain status."""
     real_dir = os.path.realpath(wt_dir)
     rc, top_out, err = git(real_dir, "rev-parse", "--show-toplevel", check=False)
     if rc != 0:
@@ -213,17 +212,14 @@ def checkout_info(wt_dir):
     branch = br_out.strip()[len("refs/heads/"):] if rc == 0 and br_out.strip().startswith("refs/heads/") else None
     _, head_out, _ = git(top, "rev-parse", "--verify", "HEAD")
     head = head_out.strip()
-    _, st_out, _ = git(top, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=all",
-                       "--ignore-submodules=none")
-    lines = [ln for ln in st_out.splitlines() if ln.strip()]
-    return {
-        "worktree": top,
-        "branch": branch,
-        "head": head,
-        "ref": ("%s@%s" % (branch, head)) if branch else None,
-        "clean": len(lines) == 0,
-        "status_lines": lines,
-    }
+    info = {"worktree": top, "branch": branch, "head": head,
+            "ref": ("%s@%s" % (branch, head)) if branch else None}
+    if check_status:
+        _, status, _ = git(top, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=all",
+                           "--ignore-submodules=none")
+        lines = [line for line in status.splitlines() if line.strip()]
+        info.update(clean=not lines, status_lines=lines)
+    return info
 
 
 def is_ancestor(repo, old_sha, new_sha):
@@ -271,7 +267,7 @@ def create_review_trial(base, wt_root, tid, sid, attempt, candidate):
     if not os.path.lexists(path):
         git(base["repo"], "worktree", "add", "--detach", "--", path, candidate)
     _, common, _ = policy.require_linked_worktree(path)
-    info = checkout_info(path)
+    info = checkout_info(path, check_status=False)
     if (info["worktree"] != path or os.path.realpath(common) != base["common"]
             or info["branch"] is not None or info["head"] != candidate):
         raise RuntimeError("review trial does not match prepared commit: %s" % path)

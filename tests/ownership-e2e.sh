@@ -427,4 +427,35 @@ printf 'hidden\n' > "$child_worktree/.leftover"
 expect_reject 2 "  $child_path" \
   "$checker" --base HEAD --worktree "$parent" -- owned
 
+range="$tmp/range"
+git init -q "$range"
+git -C "$range" config user.name 'Quintet Test'
+git -C "$range" config user.email 'quintet-test@example.com'
+git -C "$range" commit -q --allow-empty -m base
+range_base="$(git -C "$range" rev-parse HEAD)"
+path=$'\nfirst\tpath'
+printf 'owned\n' > "$range/$path"
+git -C "$range" add -- "$path"
+git -C "$range" commit -qm owned
+owned_tip="$(git -C "$range" rev-parse HEAD)"
+git -C "$range" commit -q --allow-empty -m empty
+range_tip="$(git -C "$range" rev-parse HEAD)"
+expect_pass 'NET OWNERSHIP PASS: 1 path(s) verified' \
+  "$checker" --repo "$range" --base "$range_base" --head "$range_tip" --commits --require-changes -- "$path"
+grep -Fxq "COMMIT $owned_tip OWNERSHIP PASS: 1 path(s) verified" "$tmp/out" || fail 'missing owned commit result'
+grep -Fxq "COMMIT $range_tip OWNERSHIP PASS: 0 changed paths" "$tmp/out" || fail 'missing empty commit result'
+
+printf 'foreign\n' > "$range/foreign"
+git -C "$range" add -- foreign
+git -C "$range" commit -qm foreign
+git -C "$range" rm -q -- foreign
+git -C "$range" commit -qm revert
+expect_fail '  foreign' \
+  "$checker" --repo "$range" --base "$range_base" --commits --require-changes -- "$path"
+
+mkdir "$range/.git/sequencer"
+expect_reject 2 'Git operation in progress: sequencer' "$checker" --worktree "$range" --base HEAD --clean -- .
+rmdir "$range/.git/sequencer"
+expect_pass 'OWNERSHIP PASS: 0 changed paths' "$checker" --worktree "$range" --base HEAD --clean -- .
+
 echo 'ownership E2E PASS: changed paths, Git scan overrides, and incomplete worktrees'

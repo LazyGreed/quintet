@@ -129,6 +129,31 @@ class GatesAndRecoveryUnitTests(unittest.TestCase):
             with self.assertRaises(recovery.RecoveryBlocked):
                 ts.begin_recovery_attempt("a", "edit", "blocked retry", session_id="s4")
 
+    def test_publish_batches_task_and_attempt_writes_and_reuses_ledger_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ts = recovery.TaskStore(tmp, quintet_root=core.ROOT)
+            ts.record_attempt("a", 1, None, "felix", "felix", None, None)
+            connect = ts._connect
+            statements = []
+
+            def traced_connect():
+                db = connect()
+                db.set_trace_callback(statements.append)
+                return db
+
+            doc = {"tid": "task-fixture"}
+            with (mock.patch.object(ts, "_connect", side_effect=traced_connect),
+                  mock.patch.object(ts, "_run_recovery", wraps=ts._run_recovery) as recovery_cli):
+                with ts.publish(doc) as outcome:
+                    outcome.bind_native_session("a", 1, "native-session")
+                    outcome.update_attempt("a", 1, "failed")
+                    outcome.record_failure("a", "observed failure", ["checks"])
+                self.assertEqual(ts.recovery_status(reuse=True)["scopes"]["a"]["state"], "ready")
+                self.assertEqual(recovery_cli.call_count, 1)
+            self.assertEqual(statements.count("BEGIN IMMEDIATE"), 1)
+            row = ts.attempts("a")[0]
+            self.assertEqual((row["session_id"], row["status"]), ("native-session", "failed"))
+
 
 class OrchestratorE2ETests(core.Base):
     def setUp(self):
@@ -427,12 +452,12 @@ class OrchestratorE2ETests(core.Base):
         self.assertIn("Run the acceptance checks in " + review["review_worktree"], brief)
         self.assertIn(verified["streams"]["api"]["ref"], brief)
         script = gates.find_script("check-ownership.sh", quintet_root=core.ROOT)
-        for parent, commit, required, paths in ((base, head, True, 2), (first, head, False, 1), (base, first, False, 1)):
-            argv = ["bash", script, "--base", parent, "--repo", consumer, "--head", commit]
-            if required:
-                argv.append("--require-changes")
-            argv.extend(["--", "b.txt", "c.txt"])
-            self.assertIn("    %s\n    Exit status 0\n    OWNERSHIP PASS: %d path(s) verified" % (shlex.join(argv), paths), brief)
+        argv = ["bash", script, "--repo", consumer, "--base", base, "--head", head,
+                "--commits", "--require-changes", "--", "b.txt", "c.txt"]
+        self.assertIn("    %s\n    Exit status 0\n    OWNERSHIP PASS: 2 path(s) verified" % shlex.join(argv), brief)
+        self.assertEqual(brief.count(script), 1)
+        for commit in (head, first):
+            self.assertIn("    COMMIT %s OWNERSHIP PASS: 1 path(s) verified" % commit, brief)
         rc, done = self.rt("wait", session, "--timeout", "15")
         self.assertEqual(rc, 0, done)
         self.assertEqual(self.tools(session).get("sh"), "ok")
