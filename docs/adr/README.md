@@ -8,8 +8,9 @@ to know why the heterogeneous runtime and Workflow v2 are built the way they are
 >
 > - Each record is one page: a Status, Date, Area and Index table, then Context,
 >   Decision, Consequences and Alternatives considered.
-> - All eight records are accepted. Records 0001-0007 describe the optional runtime
->   (`quintet-rt`). Record 0008 covers Workflow v2.
+> - Records 0002, 0003 and 0005 describe superseded runtime behavior. See
+>   [Runtime security](../runtime-security.md) for trusted host execution.
+>   Record 0008 covers adaptive Workflow V2.
 > - Dates are the day the record was first committed to the repository.
 
 ## Index
@@ -17,10 +18,10 @@ to know why the heterogeneous runtime and Workflow v2 are built the way they are
 | Record | Decision | Status |
 | --- | --- | --- |
 | [0001](0001-stdlib-python-no-daemon.md) | Standard-library Python, no daemon | Accepted, 2026-11-29 |
-| [0002](0002-bwrap-sandbox-fail-closed.md) | Role permissions come from a bubblewrap sandbox that fails closed | Accepted, 2026-11-29 |
-| [0003](0003-scratch-credential-home.md) | Per-session scratch credential home with guarded writeback | Accepted, 2026-11-29 |
+| [0002](0002-bwrap-sandbox-fail-closed.md) | Historical bubblewrap worker isolation | Superseded, recorded 2026-11-29 |
+| [0003](0003-scratch-credential-home.md) | Historical per-session credential home | Superseded, recorded 2026-11-29 |
 | [0004](0004-documented-protocols.md) | Drive harnesses through documented protocols, not terminal scraping | Accepted, 2026-11-29 |
-| [0005](0005-agy-api-key-only.md) | Antigravity CLI inside the sandbox authenticates with an API key only | Accepted, 2026-11-29 |
+| [0005](0005-agy-api-key-only.md) | Historical API-key-only Antigravity login | Superseded, recorded 2026-11-29 |
 | [0006](0006-routing-rule-and-compatibility.md) | A role uses the runtime only when it differs from the coordinator | Accepted, 2026-11-29 |
 | [0007](0007-recursion-guard.md) | Recursion guard: `QUINTET_WORKER` and `QUINTET_SESSION_DIR` | Accepted, 2026-11-29 |
 | [0008](0008-v2-low-ceremony.md) | Low-ceremony adaptive Workflow v2 | Accepted, 2026-12-01 |
@@ -31,7 +32,7 @@ to know why the heterogeneous runtime and Workflow v2 are built the way they are
 | --- | --- |
 | Proposed | Written and under discussion. Not yet in effect. |
 | Accepted | In effect. The code and documentation follow it. |
-| Superseded | Replaced by a later record. Link to the replacement. |
+| Superseded | Replaced by a later decision. The record links to current behavior. |
 
 ## Template
 

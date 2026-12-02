@@ -1,21 +1,13 @@
 # quintet-rt
 
-`quintet-rt` runs a Quintet worker role (Felix, Vera, Iris or Nora) on a harness other
-than the coordinator's, inside a bubblewrap sandbox, and records what it did as
-normalized events. This page is the operator guide: how to install it, configure
-routing and run sessions.
+`quintet-rt` launches routed workers as trusted processes under the operator's
+account and records normalized events. It also provides optional V3 task orchestration
+for the V2 workflow gates.
 
-> [!NOTE]
-> **TL;DR**
->
-> - It is optional. Roles that stay on the coordinator's harness with no model, effort
->   or account override remain native subagents and do not use it.
-> - It needs Linux and `bwrap`. If the sandbox cannot be built, `dispatch` and `doctor`
->   exit 3 (`BLOCKED`). There is no unsandboxed mode.
-> - No live session has run on the final code, live `agy` is `BLOCKED`, resume is
->   unsupported on real adapters, and the network is not enforced. See
->   [Status and evidence](../docs/status.md) and
->   [Runtime limitations](../docs/runtime-limitations.md).
+> [!CAUTION]
+> Workers inherit the host environment and share access to host files and the network
+> subject to OS and harness controls. Workflow guards coordinate worktree ownership
+> and review. See [Runtime security](../docs/runtime-security.md).
 
 It is Python 3 standard library only and has no daemon. Each session gets one detached
 supervisor process, and every command is a short process that reads the state directory.
@@ -29,6 +21,7 @@ supervisor process, and every command is a short process that reads the state di
 - [Commands](#commands)
   - [Exit codes](#exit-codes)
   - [Typical flow](#typical-flow)
+  - [Direct session continuation](#direct-session-continuation)
   - [V3 task orchestration](#v3-task-orchestration)
   - [Leases and ownership claims](#leases-and-ownership-claims)
 - [Session states and errors](#session-states-and-errors)
@@ -38,12 +31,12 @@ supervisor process, and every command is a short process that reads the state di
 
 ## Requirements
 
-- Linux with `bwrap` (bubblewrap) that can create user namespaces. macOS and other
-  platforms are unsupported.
-- `python3` (3.8 or later by the code's syntax; see
-  [Runtime compatibility](../docs/runtime-compatibility.md)).
-- The harness executables you route to, on `PATH`: `pi`, `claude`, `codex` and `agy`.
-  Each must already be logged in on the host (`agy` needs `GEMINI_API_KEY`).
+- A Unix-like host with Git and Python 3.8 or newer. Prior observations are from
+  Linux. Native Python 3.8 and macOS checks are `NOT RUN`.
+  See [Runtime compatibility](../docs/runtime-compatibility.md).
+- The routed executables on `PATH` (`pi`, `claude`, `codex` or `agy`) with usable
+  host authentication. `agy` can inherit `GEMINI_API_KEY` or use its host login
+  environment, whose behavior in a runtime-launched turn remains unverified.
   Minimum versions are `claude` 2.1.259, `codex` 0.172.0 and `agy` 1.5.20. `doctor`
   checks them. `dispatch` does not.
 - For Felix, a linked git worktree (`git worktree add`). A main checkout is refused.
@@ -60,9 +53,9 @@ supervisor process, and every command is a short process that reads the state di
 
 - The launcher is `${XDG_DATA_HOME:-~/.local/share}/quintet/runtime/quintet-rt` for
   both scopes. The role profiles it reads are in `.../quintet/agents/`.
-- A project install writes only `PROJECT/.quintet/runtime.json` inside the project, so
-  a write-role worker cannot change code the coordinator runs.
-- A native-only choice needs no runtime paths and writes nothing.
+- New project runtime installs write `.quintet/runtime.json` inside the project and
+  put runtime code under the user data directory. Older project-local copies can remain.
+- A native-only install without `--with-runtime` writes no runtime files.
 - In a source checkout the launcher is `runtime/quintet-rt` and the profiles come from
   `agents/`.
 
@@ -92,9 +85,10 @@ Installer flags and rollback are in
 | `harness` | `pi`, `claude`, `codex` or `agy`. Required in every binding. |
 | `model` | Passed to the harness as its model. A string that does not start with `-` and has no whitespace. `null` or absent keeps the harness default. |
 | `effort` | `low`, `medium`, `high`, `xhigh`, `max` or `null`. A harness that cannot map it is `BLOCKED` at dispatch. |
-| `account` | An absolute directory without `..` or control characters. The harness's credential files are copied from here instead of the default directory (`~/.claude`, `~/.pi/agent`, `~/.codex`). In a project `.quintet/runtime.json`, `account` is accepted only if the identical absolute path appears in the global config's bindings or global `accounts` allow-list. It must exist at dispatch. `agy` copies no credential files. All configured/allowed `account` dirs are masked (`tmpfs`) inside the sandbox so workers see only `/tmp/qhome`. |
+| `account` | An existing absolute host directory without `..` or control characters. It sets `CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR` or `CODEX_HOME`. Antigravity uses host authentication because its CLI has no verified account-directory override. A project may use only an identical path in a global binding or in `accounts`. An unset binding keeps the inherited host configuration. |
+| `permissions` | `role` (default) or `bypass`. Set `"permissions": "bypass"` in a routed binding only when you want that harness's permission bypass. Controls vary by [adapter](../docs/runtime-security.md#host-accounts-and-permissions). |
 
-Unknown keys anywhere are rejected, and the config is read-only to workers.
+Unknown keys are rejected. Treat the config as operator-owned.
 
 | Scope | Path |
 | --- | --- |
@@ -118,13 +112,14 @@ Unknown keys anywhere are rejected, and the config is read-only to workers.
 
 ### Routing: native or runtime
 
-A role is native when its harness equals `main`'s harness and its model, effort and
-account are all null. Otherwise it routes through the runtime.
+A role is native when its harness equals `main`'s harness, its model, effort and
+account are all null, and it uses `role` permissions. Other bindings route through
+the runtime.
 
 - `quintet-rt plan <role>` prints the decision.
 - `quintet-rt dispatch` on a native role exits 2.
-- Roles are fixed: Felix has write access to his working directory, and Vera, Iris and
-  Nora are read-only. Access is not configurable.
+- Role labels are fixed. Felix implements changes, and Vera, Iris and Nora receive
+  read-only role instructions. The binding's permissions affect the harness controls.
 - Four harnesses for each of five bindings (`main` plus four roles) is 4^5 = 1024
   combinations. All of them validate and route (the core tests enumerate them).
 
@@ -136,15 +131,15 @@ directory holding `agents/<role>.md`).
 
 | Command | What it does |
 | --- | --- |
-| `doctor [--json] [--strict]` | Checks the sandbox (write-denial probe plus positive control), loads the config, probes each adapter (runs the harness binary with its own `--version`, checks for credentials), and prints the per-role matrix and `dispatch_ready`. `--strict` exits 3 whenever `dispatch_ready` is false. No model call. |
-| `plan ROLE [--cwd DIR] [--json]` | Prints route, access, harness argv, env variable names and the `bwrap` argv for a role, without starting anything. A native role prints a note. |
+| `doctor [--json] [--strict]` | Loads config and probes adapters for binary, version and passive auth hints. Prints the role matrix and `dispatch_ready` without calling a model. `--strict` exits 3 when readiness is false. |
+| `plan ROLE [--cwd DIR] [--json]` | Prints route and access, plus adapter arguments, permission mode and relevant environment variable names for a routed role. |
 | `dispatch ROLE --cwd DIR --brief FILE [--stream ID] [--owned PATH ...] [--timeout SEC]` | Starts a session and returns at once with its id. `--brief -` reads stdin. `--owned` may repeat and takes path patterns. Felix needs at least one non-empty pattern (`**` claims the whole worktree). The paths go into the prompt and into an ownership claim that blocks an overlapping dispatch (see below). `--timeout` defaults to 3600 and must be positive and finite. |
 | `wait ID... [--any \| --all] [--timeout SEC]` | Blocks on local state until the sessions finish. The default is all. |
 | `status [ID...]` | Session summaries (all sessions in this project's state directory if no id). Reconciles first. |
 | `events ID [--after SEQ] [--follow]` | Prints normalized events as JSON lines. `--follow` waits until the session finishes. |
 | `result ID` | Final status, `result_text`, native session id, error and usage events of a finished session. |
 | `cancel ID` | Requests cancellation. Prints `requested` or `already_finished`. |
-| `resume ID --brief FILE [--timeout SEC]` | Continues a finished session. Currently `BLOCKED` for every real adapter, because none supports resume. Only the test fake does. |
+| `resume ID --brief FILE [--timeout SEC]` | Starts a new runtime record continuing the finished session's stored native ID with the same harness and working directory. Use the same host account so the harness can find the session. See [Direct session continuation](#direct-session-continuation). |
 | `reconcile` | Marks sessions whose supervisor has disappeared as `crashed` and lists them. |
 
 The brief is read from a file (or stdin), never passed on argv. The worker prompt is
@@ -163,13 +158,13 @@ and `events` prints one JSON object per line. Errors are
 | 0 | Success. For `dispatch` this means the session started, not that it passed. |
 | 1 | `wait` saw a finished session that is not `completed`, or `result` was called on one. |
 | 2 | Usage or config error: a bad flag, an invalid or missing config, a native role, an unfinished session for `result`, an unreadable brief, or a `--timeout` that is not positive and finite. |
-| 3 | `BLOCKED`, a policy or capability refusal. Causes: no sandbox, the recursion guard (`dispatch`, `resume`, `cancel`, `reconcile`), a duplicate lease, an overlapping `--owned` claim, an empty `--owned` for a write role, an unsupported effort, an adapter error, a missing adapter executable, or no resume support. `doctor` returns 3 only when the sandbox is unavailable; `doctor --strict` returns 3 whenever `dispatch_ready` is false. Default `doctor` leaves other problems as `dispatch_ready: false` with exit 0 (`install.sh` expects this). There is no override. |
+| 3 | `BLOCKED`, a policy or capability refusal, such as a recursion marker, conflicting lease or ownership claim, missing binary, unsupported effort or absent native ID for resume. `doctor --strict` returns 3 when `dispatch_ready` is false. Default `doctor` reports readiness with exit 0. |
 | 124 | `wait` timed out with sessions still running. |
 
 ### Typical flow
 
 ```sh
-quintet-rt doctor                       # sandbox ok, adapters installed, config sources
+quintet-rt doctor --strict              # config and adapter readiness
 quintet-rt plan felix --cwd ../wt-parser    # what would run
 id=$(quintet-rt dispatch felix --cwd ../wt-parser --stream parser --owned 'src/**' \
        --brief brief.md | python3 -c 'import sys,json;print(json.load(sys.stdin)["session"])')
@@ -177,7 +172,19 @@ quintet-rt wait "$id" --timeout 1800    # 0 completed, 1 failed, 124 still runni
 quintet-rt result "$id"
 ```
 
-Session ids look like `20261129T101530-a1b2c3`.
+Session IDs look like `20261129T101530-a1b2c3`.
+
+### Direct session continuation
+
+The adapters pass a native ID using Claude Code `--resume ID`, Pi `--session ID`,
+Codex app-server `thread/resume`, or Antigravity `--conversation ID`. Pi opens the
+saved session by native ID and checks that the harness opened it before sending the
+brief. Continuation requires a terminal session with a valid native ID and the same
+harness and host account. Evidence is limited to source and offline fixtures. Live
+continuation is `NOT RUN`.
+
+`task resume` reconciles V3 task, session and checkout state. It advances stages with
+`--run` and can dispatch a fresh session during recovery.
 
 ### V3 task orchestration
 
@@ -229,11 +236,8 @@ state before retrying a blocked stream.
 - `--owned` is checked only at dispatch. Inside a session it is a prompt instruction,
   and the ownership gates check the result.
 
-For Felix the sandbox gives git a private copy of `refs/` and `logs/`. `git commit`
-works, but only the branch checked out at dispatch is written back to the real
-repository, by compare-and-swap with `git update-ref`. A change to any other ref is
-dropped, and the session ends `failed` with `policy_violation`. See
-[Runtime security](../docs/runtime-security.md).
+Git uses the real worktree and shared repository metadata. Ownership checks inspect
+commits and diffs afterward. See [Runtime security](../docs/runtime-security.md).
 
 ## Session states and errors
 
@@ -253,22 +257,18 @@ derive a reset time. Details are in [Runtime architecture](../docs/runtime-archi
 | `XDG_CONFIG_HOME` | Global config location. |
 | `XDG_STATE_HOME`, `QUINTET_STATE_DIR` | State root. The default is `$XDG_STATE_HOME/quintet/<16 hex chars of the project path hash>` (`~/.local/state` if unset). `QUINTET_STATE_DIR` names the directory itself. |
 | `QUINTET_RT_GRACE` | Seconds between cancel stages (default 5). |
-| `QUINTET_WORKER`, `QUINTET_SESSION_DIR` | Recursion-guard markers set inside every sandboxed worker. Any non-empty value counts, including `0`. `dispatch`, `resume`, `cancel` and `reconcile` exit 3 when either is set. |
-| `GEMINI_API_KEY` | Passed to `agy` workers. It is the only way `agy` authenticates in the sandbox. |
-| `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` (and lowercase) | Passed through. |
+| `QUINTET_WORKER`, `QUINTET_SESSION_DIR` | Recursion markers set on runtime-launched workers. Any non-empty value, including `0`, blocks guarded session commands and task mutations. |
+| `GEMINI_API_KEY` | Inherited by `agy`. If present, the adapter selects the `gemini` provider. |
 | `QUINTET_RT_TESTING=1` with `QUINTET_RT_FAKE_ADAPTER=1` | Tests only. Every harness becomes a scripted fake that calls no model. `doctor` prints a warning. |
 
-Workers receive an allowlisted environment only (`PATH`, locale, `TERM`, the proxy
-variables, and for `agy` the API key), plus `HOME` and the harness config-dir variable
-pointing at a scratch home.
+Workers inherit the parent environment. A binding can set the harness config
+variable, and adapters can add their own environment values.
 
 ## Limits
 
-- The network is not enforced, and a worker can read its own harness credentials from
-  the scratch home. See [Runtime limitations](../docs/runtime-limitations.md).
-- `doctor` reports `dispatch_ready` true when a harness binary is absent. The gap shows
-  only in the `binary` field.
-- Evidence labels are defined in [Evidence labels](../docs/evidence-labels.md).
+`doctor` checks prerequisites and config. Provider access, live adapter behavior and
+macOS operation remain unverified. See [Runtime limitations](../docs/runtime-limitations.md)
+and [Status and evidence](../docs/status.md).
 
 ## Related
 

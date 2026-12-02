@@ -2,7 +2,12 @@
 
 | Status | Date | Area | Index |
 | --- | --- | --- | --- |
-| Accepted | 2026-11-29 | Runtime (`quintet-rt`) | [Decision records](README.md) |
+| Superseded | 2026-11-29 | Runtime (`quintet-rt`) | [Decision records](README.md) |
+
+> [!IMPORTANT]
+> Historical record. Since `5cda565`, Antigravity inherits the host login
+> environment. The runtime's use of that login remains unverified. See
+> [Runtime compatibility](../runtime-compatibility.md#protocol-evidence-per-harness).
 
 ## Context
 

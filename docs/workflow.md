@@ -1,17 +1,19 @@
 # Workflow
 
-This page explains how Quintet's two workflows (`v1` and `v2`) run a task, for users
-who choose a workflow and for coordinators who follow it.
+Quintet installs two native coordinator workflows, V1 and V2. The optional V3
+runtime can drive task stages and V2 gates.
 
 > [!NOTE]
 > **TL;DR**
 >
-> - Choose `v2` (the installer default) for revision-bound verification and per-scope
->   recovery. Choose `v1` for simpler sequencing.
-> - Both workflows use the same four roles, ownership rules and evidence labels. Only the
->   coordination method differs.
-> - The live comparison of `v1` and `v2` has not run, and the `v2` retry limits are policy
->   defaults without live validation. See [the README status box](../README.md#status).
+> - V1 sequences named handoffs in the native coordinator.
+> - V2 (the default) adapts from a single-stream fast path to whole-plan or dependency
+>   gates, with revision-bound verification and per-scope recovery.
+> - Optional V3 (`quintet-rt task`) provisions worktrees, advances stages, runs V2 gates
+>   and preserves recovery state. Native stages still use coordinator-launched workers
+>   and attached evidence. See the [runtime guide](../runtime/README.md#v3-task-orchestration).
+> - Live workflow comparisons and validation of V2 retry defaults are `NOT RUN`.
+>   See [Status and evidence](status.md#not-run-or-blocked).
 
 Terms used here:
 

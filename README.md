@@ -7,8 +7,8 @@
 <a href="docs/install.md"><img alt="Harnesses: Pi, Claude Code, Antigravity, Codex" src="https://img.shields.io/badge/harnesses-Pi%20%7C%20Claude%20Code%20%7C%20Antigravity%20%7C%20Codex-informational"></a>
 <a href="docs/workflow.md"><img alt="Default workflow: v2" src="https://img.shields.io/badge/default%20workflow-v2-informational"></a>
 <a href="docs/runtime-limitations.md"><img alt="Runtime: experimental" src="https://img.shields.io/badge/runtime-experimental-orange"></a>
-<a href="docs/runtime-compatibility.md"><img alt="Runtime platform: Linux with bwrap" src="https://img.shields.io/badge/runtime%20platform-Linux%20%2B%20bwrap-lightgrey"></a>
-<a href="docs/adr/0001-stdlib-python-no-daemon.md"><img alt="Runtime: Python 3 standard library only" src="https://img.shields.io/badge/runtime-Python%203%20stdlib-blue"></a>
+<a href="docs/runtime-security.md"><img alt="Runtime: trusted host execution" src="https://img.shields.io/badge/runtime-trusted%20host-lightgrey"></a>
+<a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-blue"></a>
 
 [Quickstart](docs/quickstart.md) · [Install](#install) · [Workflows](#choose-a-workflow) · [Runtime](#optional-heterogeneous-runtime) · [Docs](docs/README.md)
 
@@ -22,18 +22,10 @@ is not a hosted service, and it does not replace your harness or its model setti
 ## Status
 
 > [!WARNING]
-> - Native-only use (the default) is covered by the offline tests: installers, terminal
->   UI and ownership gates. **NOT RUN:** Pi native-only byte-compatibility with the
->   pre-runtime installer ([status](docs/status.md)).
-> - The optional runtime (`quintet-rt`) needs Linux and `bwrap` and has known gaps. Treat
->   it as experimental.
-> - **NOT RUN:** no live harness session has run on the runtime's final code, and the
->   live `v1` versus `v2` comparison has not run.
-> - **BLOCKED:** live Antigravity (`agy`) checks were not completed.
-> - Resume is unsupported on every real adapter. The sandbox does not enforce the network.
->
-> Evidence: [Status and evidence](docs/status.md). Labels:
-> [Evidence labels](docs/evidence-labels.md).
+> Offline coverage includes the installer, ownership gates and scripted runtime adapters.
+> Live sessions and native continuation on the trusted-host runtime, the live workflow
+> comparisons, and macOS validation are `NOT RUN`. The earlier Antigravity live trial
+> was `BLOCKED`. See [Status and evidence](docs/status.md).
 
 ## Install
 
@@ -93,7 +85,7 @@ flowchart TD
   I2 --> R
 ```
 
-*Figure: the shared task path and both workflows. Final merge, push and deployment need
+*Native workflow paths. Final merge, push and deployment need
 your explicit approval.*
 
 ## Choose a workflow
@@ -101,16 +93,20 @@ your explicit approval.*
 | Task | Workflow | What it does |
 | --- | --- | --- |
 | Routine single stream | Either | Felix implements. Review is by risk. |
-| Parallel work with simple handoffs | [`v1`](workflows/v1.md) | The coordinator sequences named handoffs and reviews actual diffs. |
-| Parallel work with dependencies | [`v2`](workflows/v2.md) | A dependency graph with `ready`, `invalidate` and `join` gates and a recovery ledger. |
+| Coordinator-sequenced work | [V1](workflows/v1.md) | The native coordinator sequences named handoffs and checks actual diffs. |
+| Adaptive verification (default) | [V2](workflows/v2.md) | The native coordinator uses a single-stream fast path, whole-plan gates for independent streams, or dependency gates and scoped recovery as needed. |
+| Runtime-managed tasks (optional) | [V3](runtime/README.md#v3-task-orchestration) | `quintet-rt task` advances stages and runs V2 gates. The coordinator launches any native roles and attaches their evidence. |
 
-Details: [Workflow](docs/workflow.md) and [Model guide](docs/model-guide.md).
+The installer accepts `--workflow v1` or `--workflow v2`. V3 is available through
+`--with-runtime` or a routed install. See [Workflow](docs/workflow.md) and
+[Model guide](docs/model-guide.md).
 
 ## Optional: heterogeneous runtime
 
-By default every role is a native subagent of the coordinator's harness. The runtime,
-`quintet-rt`, lets a role run on a different harness, model, effort or account (for
-example, Claude Code coordinating with Felix on Pi) inside a sandbox that fails closed.
+By default every role is a native subagent of the coordinator's harness. The optional
+`quintet-rt` launches workers as trusted host processes and lets a binding select a
+harness, model, effort or host account. For example, Claude Code can coordinate with
+Felix on Pi.
 
 > [!IMPORTANT]
 > Read [Runtime limitations](docs/runtime-limitations.md) first, then the
@@ -119,9 +115,11 @@ example, Claude Code coordinating with Felix on Pi) inside a sandbox that fails 
 ## Limitations and security
 
 > [!CAUTION]
-> The sandbox enforces filesystem scope only. The network is shared, and a worker can read
-> its own harness credentials. Read-only roles use native tool controls that are advisory
-> or unverified on some harnesses, and path ownership is advisory inside a session.
+> Routed workers inherit the operator's environment and network access. `permissions`
+> defaults to `role`. Harness controls vary, and `bypass` opts a routed binding into
+> the harness's supported bypass mode. Worktree leases, ownership gates and the recursion
+> guard coordinate trusted workers. Host filesystem isolation depends on controls outside
+> these guards.
 
 See [Runtime limitations](docs/runtime-limitations.md),
 [Runtime security](docs/runtime-security.md) and
@@ -137,9 +135,9 @@ python3 tests/live-graph.py --self-test
 python3 -m unittest discover -s tests -p 'test_rt_*.py'
 ```
 
-These run offline (Pi mocked, fake adapters) and call no model. Live scripts and the
-benchmark are opt-in and spend a shared budget. See
-[Runtime testing and benchmarks](docs/runtime-testing-and-benchmarks.md).
+These checks use offline fixtures and call no model. See
+[Runtime testing and benchmarks](docs/runtime-testing-and-benchmarks.md) for the live
+budget, historical measurements and benchmark compatibility.
 
 ## Documentation and license
 
@@ -149,5 +147,4 @@ benchmark are opt-in and spend a shared budget. See
   including Alien Science Ideation (installed by default, loaded only on explicit
   request) and the weight-space network audit.
 
-> [!NOTE]
-> License: the repository has no license file. Do not assume a license.
+[Apache License, Version 2.0](LICENSE) · [Copyright notice](NOTICE)

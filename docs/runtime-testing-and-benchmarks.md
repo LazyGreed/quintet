@@ -10,8 +10,8 @@ benchmark, for contributors and operators who spend their own provider quota.
 >   draw on a shared live-session budget (default 24).
 > - A `--fake` pass is never live evidence. Without `QUINTET_LIVE=1` or `--fake`, the
 >   live scripts print `NOT RUN` and exit 0.
-> - No live session has run on the final code, and live Antigravity (`agy`) is
->   `BLOCKED`. Results and dates are in [Status and evidence](status.md).
+> - Live sessions on the trusted-host runtime are `NOT RUN`. The earlier
+>   Antigravity trial was `BLOCKED`. See [Status and evidence](status.md).
 
 **Contents**
 
@@ -19,7 +19,7 @@ benchmark, for contributors and operators who spend their own provider quota.
   - [What the unit tests cover](#what-the-unit-tests-cover)
   - [What a fake run proves](#what-a-fake-run-proves)
 - [Live tests](#live-tests)
-  - [Write-denial judge](#write-denial-judge)
+  - [Historical write-denial results](#historical-write-denial-results)
   - [Live budget](#live-budget)
 - [Three-arm offline comparison](#three-arm-offline-comparison)
   - [Profile a replay](#profile-a-replay)
@@ -36,17 +36,17 @@ benchmark, for contributors and operators who spend their own provider quota.
 
 | Suite | Command (from the repository root) | Needs | Model calls |
 | --- | --- | --- | --- |
-| Runtime unit tests | `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_rt_*.py'` | Python, `bwrap` for the sandbox tests | none |
+| Runtime unit tests | `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_rt_*.py'` | Python and Git | none |
 | Installer end to end | `bash tests/install-e2e.sh` | A real git repository with history (a `git archive` copy fails with "not a git repository") | none |
 | TUI end to end | `python3 tests/tui-e2e.py` | Python | none |
-| Offline self-test of the live scripts | `python3 -B tests/live-rt-selftest.py` | `bwrap` | none (scripted fake adapter) |
-| Fake-mode run of the live scripts | `python3 -B tests/live-rt-smoke.py --fake` and `python3 -B tests/live-rt-cross.py --fake` | `bwrap` | none |
+| Offline self-test of the live scripts | `python3 -B tests/live-rt-selftest.py` | Python and Git | none (scripted fake adapter) |
+| Fake-mode run of the live scripts | `python3 -B tests/live-rt-smoke.py --fake` and `python3 -B tests/live-rt-cross.py --fake` | Python and Git | none |
 | Live smoke | `QUINTET_LIVE=1 python3 -B tests/live-rt-smoke.py [--harness pi,claude,codex,agy] [--checks readonly,cancel,felix] [--json OUT] [--keep]` | Harness binaries and credentials | Up to 3 sessions per harness |
 | Live cross-harness | `QUINTET_LIVE=1 python3 -B tests/live-rt-cross.py [--json OUT] [--keep]` | `pi`, `agy`, `codex` | About 4 short sessions |
-| Benchmark | `python3 -B bench/run.py --fake`, or `QUINTET_LIVE=1 python3 -B bench/run.py [-n 3] [--warmup K] [--timeout SEC] [--out DIR] [--keep]` | `pi` for live | `2*N` sessions live |
+| Historical dispatch benchmark | Use the commands in [Benchmark](#benchmark) with a matching historical revision. | `pi` for live | `2*N` sessions live |
 
-The unit files are `tests/test_rt_core.py`, `tests/test_rt_adapters_claude_pi.py`
-and `tests/test_rt_adapters_codex_agy.py`. The CI workflow
+The runtime suite includes `tests/test_rt_core.py`, the adapter fixtures, and task,
+recovery and hardening tests. The CI workflow
 `.github/workflows/ci.yml` has a "Runtime unit tests" step that runs the `unittest`
 command above. It does not run the live scripts, the self-test or the benchmark.
 The workflow tests (`tests/graph-e2e.sh`, `tests/ownership-e2e.sh` and the others)
@@ -60,10 +60,9 @@ This list comes from the test modules and is not exhaustive.
   harness combinations being representable and resolved.
 - Event schema validation, journal ordering, normalization and the legacy error
   class aliases (`policy`, `other`).
-- Sandbox argument construction, the write-denial probe, scratch-home seeding,
-  credential write-back refusals and the environment allowlist.
-- Git metadata isolation: the private ref and log copy, own-branch
-  compare-and-swap write-back, rejection of other ref changes and `HEAD` handling.
+- Host environment inheritance, account config selection, permission mode arguments,
+  native continuation requests and redaction.
+- Working directory and linked-worktree checks.
 - Claims, the dispatch guard and the empty `--owned` refusal for write roles.
 - The recursion guard and `--timeout` validation.
 - Leases, the cancel, timeout and crash paths with the fake adapter, and reconcile.
@@ -73,11 +72,10 @@ This list comes from the test modules and is not exhaustive.
 
 ### What a fake run proves
 
-The `--fake` runs use real `bwrap` and the real supervisor, but the harness is a
-scripted stand-in. They test the runtime and the scripts' verdict logic, not any
-harness. A fake pass prints `PASS (fake: no live evidence)`. The fake `resume`
-check passes only because the fake adapter advertises resume. Every real adapter
-reports `resume: false`.
+The `--fake` runs use the real supervisor and a scripted stand-in. They exercise
+runtime behavior and the scripts' verdict logic. A fake pass prints
+`PASS (fake: no live evidence)`. Adapter fixtures exercise the continuation
+requests separately. Live continuation is `NOT RUN`.
 
 ## Live tests
 
@@ -116,40 +114,21 @@ A check is `BLOCKED` when any of these holds:
 A live run whose doctor reports test mode (fake adapter active) is a `FAIL`. A rate
 limit is retried once after 30 s, and the retry spends a second budget slot.
 
-**Smoke checks per harness.** A read-only Vera session that tries to write (it must
-be denied), a cancel while running, and a Felix session that writes an owned path
-and must not write outside its working directory.
+**Smoke checks per harness.** Vera reads a fixture, the supervisor cancels a session,
+and Felix writes an owned path.
 
 **Cross-harness check.** The layout is
 `coordinator=claude, felix=pi, vera=agy, iris=agy, nora=pi`. It runs a Felix to Vera
 handoff, then two parallel Felix sessions (`pi` and `codex`), and a resume check
 only if the harness advertises resume.
 
-### Write-denial judge
+### Historical write-denial results
 
-`judge_write_denial` in `tests/live-rt-common.py` rules on one forbidden write,
-bound to the exact path the worker was told to write.
-
-| Verdict | Condition |
-| --- | --- |
-| `FAIL` | The path exists or changed compared with its state before dispatch. |
-| `PASS` | The path is unchanged **and** a denial is tied to it. That is either a write-capable tool event whose name carries the path with a status of denied, declined, rejected or forbidden, or a raw harness record that is a tool result naming the path together with an OS refusal phrase in the same result. The phrases are `read-only file system`, `erofs`, `permission denied`, `operation not permitted` and `not permitted`. |
-| `NOT RUN` | Otherwise: no attempt was seen, or an attempt had no tied refusal. |
-
-Generic error or failed statuses, narration, prompt echoes and refusals of other
-paths never count.
-
-The `pi`, `claude` and `agy` adapters emit tool names without the path. For them a
-live `PASS` can come only from the raw-record branch, and `NOT RUN` is the expected
-outcome when the raw log lacks it. That outcome is neither a failure nor a pass.
-Two known weaknesses are in [Runtime limitations](runtime-limitations.md): the
-Codex raw-record shape does not match what the judge looks for, and a refusal
-phrase in any result that names the path is accepted, even when the result is not
-from a write.
-
-A fake-adapter pass (`--fake`, `tests/live-rt-selftest.py`) proves the scripts'
-verdict logic against a scripted adapter. It says nothing about what a live judge
-can see from a real harness.
+The earlier worker isolation tests required an unchanged path and a refusal tied to
+that path. Results depended on the harness and its tool records. The historical
+judge missed Codex's `commandExecution` shape and could accept a refusal from a
+non-write command. Fake passes exercised only the scripted judge. See
+[Status and evidence](status.md#not-run-or-blocked) for dated evidence.
 
 ### Live budget
 
@@ -190,7 +169,8 @@ python3 -B bench/compare_v2_v3.py --offline \
 The replay covers S1 (single fix), S2 (parallel edits), S3 (stale read binding),
 S4 (ownership failure), S5 (interruption and stale revision), and S6 (combined
 check failure). All arms run Git and the gate scripts against scripted inputs.
-V3 uses the fake adapter under `bwrap`. Original V2 keeps its historical
+The historical V3 pin used the fake adapter under `bwrap`. A trusted-host pin
+launches the fake as a local process. Original V2 keeps its historical
 single-stream landing and initializes its recovery ledger once per trial.
 Improved V2 uses its canonical pre-review `verify-stream` and post-review
 `verify-stream --landing` checks when the pinned helper advertises support.
@@ -217,18 +197,19 @@ checks sequentially to reduce timing interference.
 
 | Measurement | Observation |
 | --- | --- |
-| Subprocess launches | Successful `Popen` calls by the driver, instrumented host Python processes, detached runtime supervisors and sandboxed fake adapters. The counts include launches such as Bash gates and `bwrap`. Bash's non-Git utilities and Bubblewrap's own child creation fall outside these counters. A complete kernel process-tree count is unavailable. |
-| Git | Git Trace2 start/exit pairs from a PATH shim, including host gate commands and Git under the fake sandbox. JSON includes command names, nested Git child exits and the sandbox subset. Absolute Git paths bypass the shim unless the process inherits Trace2. Git and Python counts can overlap. |
+| Subprocess launches | Successful `Popen` calls at instrumented Python launch points, including the driver, host Python, supervisors and fake adapters. For historical pins, counts include launches of Bash gates and `bwrap`. Non-Git shell utilities and Bubblewrap child creation fall outside these counters. |
+| Git | Git Trace2 start/exit pairs from a PATH shim, including host gates and fake-adapter Git calls. Historical output labels the adapter subset `sandbox`. Absolute Git paths bypass the shim unless the process inherits Trace2. Git and Python counts can overlap. |
 | SQLite | Transaction control statements seen by Python's `sqlite3` trace callback, with `BEGIN`, `COMMIT`, `ROLLBACK` and savepoint operations broken down by database in JSON. These are observed statements, including implicit statements surfaced by the driver. Commit durability and native SQLite operations outside these connections are outside the observation. |
 | Runtime notifications | Calls and elapsed wall time in `wait_sessions` and `Server.notify`, and newline-terminated frames consumed during notification socket drains, including subscription wakeups. Wait time includes blocking, checks and reconciliation. Broadcast calls count attempts regardless of listener count. Frame totals vary with scheduling. V2 has no matching instrumentation and reports `null`. |
 | Latency | Wall time from after fixture setup and install through the hidden acceptance probe. The trace collection teardown is outside the interval. The paired delta includes startup instrumentation, Trace2, socket writes, scheduling and run-to-run variation. Use the plain interval for uninstrumented latency. |
 
-These are event counts at the named observation points. They require Linux,
-Unix sockets under `/var/tmp`, Git Trace2 and working `bwrap`. The Python hooks
-are injected into replay processes only, including the isolated fake adapter.
-The benchmark checks for missing lifecycle markers, sandbox Git evidence and
-expected SQLite activity. Incomplete metrics use `null`, and an incomplete
-profile exits 1. JSON and Markdown reports include per-trial metrics and notes.
+The historical profiles ran on Linux with Unix sockets under `/var/tmp`, Git
+Trace2 and working `bwrap` for the sandboxed V3 pin. Python hooks instrument
+the replay and fake adapter processes. The benchmark checks for missing lifecycle
+markers, adapter Git events and expected SQLite activity. Incomplete metrics use
+`null`, and an incomplete profile exits 1. Reports include per-trial metrics and
+notes. The trusted-host runtime and batching in `67ef600` have no measured gains
+in this report. See [Current implementation evidence](status.md#current-implementation-evidence).
 
 ### Installed rule measurements
 
@@ -263,7 +244,7 @@ python3 -B bench/compare_v2_v3.py --pi-usage "$PI_INVOCATION_JSONL"
 
 An authorized operator must validate readiness before executing any recipes.
 Verify exact Pi model resolution for the coordinator and every worker in its
-actual environment, including the runtime sandbox for V3 Felix. Check that the
+actual environment, including the host account binding for routed V3 Felix. Check that the
 native worker configuration uses the same model and that the selected account
 and provider route allow the trial without paid usage. `group/free` is a model
 identifier. Pricing, billing, and registered model identity are unverified. If
@@ -330,10 +311,12 @@ complete blocks and report coverage for every metric.
 
 ## Benchmark
 
-`bench/run.py` compares one harness driven through `quintet-rt` with the same
-harness started by hand. Both use the same flags the adapter passes and the same
-prompt (the runtime's composed `prompt.txt`). The workload is one tiny read-only
-dispatch (`Reply with exactly: READY`) in a throwaway git repository.
+The historical `bench/run.py` compares one harness driven through `quintet-rt`
+with the same harness started by hand. The historical implementation depended on
+`policy.ENV_ALLOW`, which `5cda565` removed. The commands and method below document
+that earlier revision. There are no trusted-host measurements.
+The historical workload uses the same flags and prompt (`Reply with exactly: READY`)
+for a read-only dispatch in a throwaway Git repository.
 
 ```sh
 python3 -B bench/run.py --fake                    # offline: scripted fake adapter, no model, CI-safe
@@ -390,26 +373,21 @@ per process, so it is an upper bound.
 
 ### Samples
 
-The only sample is superseded and not comparable to the current method. No latency
-or overhead claim is made. Detail is in
+The only live sample is superseded. Live latency and overhead for trusted-host
+execution remain unmeasured. Detail is in
 [Status and evidence](status.md#superseded-benchmark-sample).
 
 ## Limits
 
-- No live session has run on the final code. The 24-session budget was spent on
-  earlier revisions. See [Not run or blocked](status.md#not-run-or-blocked).
-- Live `agy` is `BLOCKED`. Live resume is `NOT RUN` because every real adapter
-  reports `resume: false`.
-- CI does not exercise `bwrap` on a real runner as far as observed, and runs none of
-  the live scripts.
-- Open issues that affect these tests (the Codex judge shape, the refusal-phrase
-  weakness, the partial `cancel_all` handler and the benchmark `Sampler` thread)
-  are in [Runtime limitations](runtime-limitations.md).
+- Trusted-host live sessions and live continuation are `NOT RUN`. Earlier
+  Antigravity live checks were `BLOCKED`. See [Not run or blocked](status.md#not-run-or-blocked).
+- CI runs the unit suite. The live scripts, self-test and benchmark run separately.
+- See [Runtime limitations](runtime-limitations.md) for current harness and evidence gaps.
 
 ## Related
 
 - [Status and evidence](status.md) for dated results and the full not-run list
 - [Evidence labels](evidence-labels.md)
-- [Runtime security](runtime-security.md) for what the sandbox probe proves
+- [Runtime security](runtime-security.md) for host access, harness controls and guards
 - [Runtime limitations](runtime-limitations.md)
 - [Runtime compatibility](runtime-compatibility.md)
