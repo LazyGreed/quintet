@@ -1,11 +1,12 @@
 """Automated Git linked-worktree, branch, and integration assembly helpers (Python 3.8+ stdlib)."""
+from contextlib import ExitStack
 import importlib.util
 import os
 import re
 import subprocess
 import tempfile
 
-from . import policy, state
+from . import policy, state, supervisor
 
 _HEX_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
@@ -29,14 +30,14 @@ def clean_git_env(extra=None):
     return env
 
 
-def git(cwd, *args, check=True, env_extra=None, binary=False):
+def git(cwd, *args, check=True, env_extra=None, binary=False, pass_fds=()):
     r = subprocess.run(
         ["git", "-C", cwd] + list(args),
         env=clean_git_env(env_extra),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         universal_newlines=not binary, errors=None if binary else "surrogateescape",
-        pass_fds=state.ADVANCE_FDS.get(),
+        pass_fds=state.ADVANCE_FDS.get() + pass_fds,
     )
     if check and r.returncode != 0:
         detail = r.stderr.strip() or r.stdout.strip()
@@ -53,6 +54,11 @@ _placement_spec.loader.exec_module(placement_rules)
 
 def project_root(path, *, required=False):
     return placement_rules.project_root(path, git, required=required)
+
+
+def default_worktree_root(repo):
+    """Return the primary checkout's canonical worktree root without creating it."""
+    return placement_rules.Placement(repo, git=git).canonical_root
 
 
 def validate_state_root(project, state_root, *, worktree_root=None):
@@ -272,7 +278,9 @@ def remove_worktree(repo, wt_path, expected_ref, integrated_head, check_clean):
     """Remove a clean, integrated checkout and keep its branch."""
     try:
         placement = placement_rules.Placement(repo, git=git)
-        with placement.locked():
+        with placement.locked(), ExitStack() as cleanup:
+            lease = supervisor._worktree_lease(placement.common, wt_path, "worktree-cleanup")
+            cleanup.callback(os.close, lease)
             branch, expected = parse_branch_ref(expected_ref)
             if not branch:
                 return False, "missing verified stream REF for cleanup: %s" % wt_path
@@ -290,7 +298,7 @@ def remove_worktree(repo, wt_path, expected_ref, integrated_head, check_clean):
                 return False, "worktree contains untracked or ignored files: %s" % wt_path
             if placement_rules.verify_checkout(repo, wt_path, git)["ref"] != expected_ref:
                 return False, "worktree moved during cleanup: %s" % wt_path
-            rc, _, err = git(repo, "worktree", "remove", "--", wt_path, check=False)
+            rc, _, err = git(repo, "worktree", "remove", "--", wt_path, check=False, pass_fds=(lease,))
             return rc == 0, err.strip()
-    except (ValueError, RuntimeError, OSError) as exc:
+    except (policy.Blocked, ValueError, RuntimeError, OSError) as exc:
         return False, str(exc)

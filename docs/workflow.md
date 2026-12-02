@@ -133,6 +133,14 @@ creation. An operator may authorize an external `create --root DIR` outside
 existing checkouts. Git scratch indexes, plans and evidence can use temporary
 storage outside worker checkouts.
 
+For native V1 and V2, remove a completed checkout only after its workers and
+verification have finished, the clean checkout still matches its pinned ref, and
+the landed or authorized integration contains that tip. Run
+`git -C "$checkout" ls-files --others` without exclusion flags to check for
+untracked files, including ignored files. If the output is empty, run
+`git worktree remove -- "$checkout"` from the primary checkout. Keep legacy,
+external, or unlanded checkouts unless the operator explicitly authorizes removal.
+
 ## v1 coordinator sequencing
 
 Name the required handoff in `DEPENDENCIES`. Denia schedules the dependent work once the

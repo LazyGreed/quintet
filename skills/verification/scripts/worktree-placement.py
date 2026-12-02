@@ -90,8 +90,15 @@ def project_root(path, git=run_git, *, required=False):
     _linked_metadata(top, git_dir)
     primary = registrations[0]
     root = primary.get("worktree")
-    if root and "bare" not in primary and _location(root, git) == (root, common, common):
-        return root
+    if root and "bare" not in primary:
+        if _location(root, git) == (root, common, common):
+            return root
+        if root == common:
+            # Git lists the metadata directory for a primary initialized with --separate-git-dir.
+            for parent in Path(top).parents:
+                ancestor = str(parent)
+                if (parent / ".git").is_file() and _location(ancestor, git) == (ancestor, common, common):
+                    return ancestor
     raise ValueError("cannot locate the primary checkout from %s; pass its path explicitly (--project or --repo)" % top)
 
 

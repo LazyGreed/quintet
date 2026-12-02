@@ -154,7 +154,11 @@ def submit_task(store, cfg, spec, project, quintet_root, tid=None, force_dag=Fal
 def _submit_task(store, cfg, spec, project, quintet_root, tid, force_dag):
     streams, order = validate_spec(spec)
     project = worktrees.project_root(project)
-    placement = worktrees.placement_rules.Placement(spec.get("repo") or project, spec.get("worktree_root"), worktrees.git)
+    target = spec.get("repo") or project
+    root = spec.get("worktree_root")
+    if root is None:
+        root = worktrees.default_worktree_root(target)
+    placement = worktrees.placement_rules.Placement(target, root, worktrees.git)
     repo, wt_root = placement.repo, placement.root
     base = worktrees.pin_base(repo, spec.get("base"))
     worktrees.validate_state_root(repo, store.root, worktree_root=wt_root)
@@ -805,9 +809,16 @@ def _guard_task_checkout(store, doc, cwd, access):
 
 
 def _new_worktree_root(doc):
+    saved_root = doc["worktree_root"]
     if "worktree_root_explicit" in doc:
-        return doc["worktree_root"]
-    return os.path.join(worktrees.project_root(doc["repo"], required=True), ".wt")
+        return saved_root
+    old_repo = doc["repo"]
+    sibling = os.path.realpath(os.path.join(os.path.dirname(old_repo), ".quintet-worktrees"))
+    # The old temp parent came from tempfile.gettempdir() and could differ on resume.
+    temp_name = "quintet-wt-" + state.digest(old_repo)
+    if saved_root == sibling or os.path.basename(saved_root) == temp_name:
+        return worktrees.default_worktree_root(old_repo)
+    return saved_root
 
 
 def _claim_migrated_namespace(doc, tstore, root):

@@ -7,7 +7,7 @@ import sys
 from unittest import mock
 
 import test_rt_orchestrator as orch
-from quintet_rt import recovery, state, worktrees
+from quintet_rt import recovery, state, supervisor, worktrees
 
 
 class PlacementTests(orch.core.Base):
@@ -27,7 +27,7 @@ class PlacementTests(orch.core.Base):
                                 capture_output=True, text=True)
         if check:
             self.assertEqual(result.returncode, 0, result.stderr)
-            return json.loads(result.stdout)
+            return result.stdout.rstrip("\n") if args[-1] == "project" else json.loads(result.stdout)
         self.assertEqual(result.returncode, 1, result)
         return result.stderr
 
@@ -46,6 +46,8 @@ class PlacementTests(orch.core.Base):
         return path
 
     def test_native_default_placement_from_primary_and_nested_worktree(self):
+        self.assertEqual(worktrees.default_worktree_root(self.primary / "src"), str(self.primary / ".wt"))
+        self.assertFalse((self.primary / ".wt").exists())
         stream = self._place("parser", "parse", cwd=self.primary / "src")
         root = self.primary / ".wt/parser"
         self.assertEqual(stream["worktree"], str(root / "parse"))
@@ -100,7 +102,7 @@ class PlacementTests(orch.core.Base):
             self.assertIn("runtime state", refused["error"])
             self.assertFalse(path.exists())
 
-    def test_separate_git_directory_uses_primary_when_explicit(self):
+    def test_separate_git_directory_resolves_its_primary_ancestor(self):
         primary = Path(self.tmp, "separate")
         primary.mkdir()
         common = Path(self.tmp, "metadata")
@@ -108,11 +110,19 @@ class PlacementTests(orch.core.Base):
         sha = orch._commit(primary, "file", "base", "initial")
         result = self._native("create", "stream", "--task", "separate", "--stream", "one", "--commit", sha, cwd=primary)
         self.assertEqual(result["worktree"], str(primary / ".wt/separate/one"))
-        self.assertIn("cannot locate the primary checkout", self._native("project", cwd=result["worktree"], check=False))
-        verified = self._native("--repo", primary, "verify", "--path", result["worktree"], "--commit", sha,
-                                "--branch", result["branch"], cwd=result["worktree"])
+        checkout = Path(result["worktree"])
+        subdir = checkout / "subdir"
+        subdir.mkdir()
+        self.assertEqual(self._native("project", cwd=subdir), str(primary))
+        verified = self._native("verify", "--path", checkout, "--commit", sha,
+                                "--branch", result["branch"], cwd=subdir)
         self.assertEqual(result, verified)
+        self.assertEqual(worktrees.default_worktree_root(subdir), str(primary / ".wt"))
         self.assertIn("/.wt/", (common / "info/exclude").read_text())
+        unrelated = self.primary / "external"
+        orch._git(primary, "worktree", "add", "-b", "outside", str(unrelated), sha)
+        self.assertIn("cannot locate the primary checkout", self._native("project", cwd=unrelated, check=False))
+        self.assertEqual(self._native("--repo", primary, "project", cwd=unrelated), str(primary))
 
     def test_reject_unsafe_ids_overlapping_roots_and_occupied_paths(self):
         for task, stream in (("..", "good"), ("foo/bar", "good"), ("good", "foo/bar"), ("good", ".GIT"),
@@ -236,30 +246,47 @@ class PlacementTests(orch.core.Base):
         self.assertFalse((self.primary / ".wt").exists())
 
     def test_unbound_legacy_allocations_default_to_canonical_without_moving_streams(self):
-        external = Path(self.tmp, ".quintet-worktrees")
+        old_subdir = str(self.primary / "src")
+        for name, external, old_repo in (
+            ("sibling", Path(self.tmp, ".quintet-worktrees"), self.repo),
+            ("fallback", Path(self.tmp, "old-temp", "quintet-wt-" + state.digest(old_subdir)), old_subdir),
+        ):
+            with self.subTest(name=name):
+                self._check_legacy_allocation(external, self.primary / ".wt", name, old_repo)
+
+    def test_custom_legacy_root_stays_usable_with_tracked_wt(self):
+        self.base = orch._commit(self.primary, ".wt/keep", "keep", "project-owned .wt")
+        external = Path(self.tmp, "custom-root")
+        self._check_legacy_allocation(external, external, "custom", self.repo)
+        self.assertEqual((self.primary / ".wt/keep").read_text(), "keep")
+
+    def _check_legacy_allocation(self, external, new_root, tid, old_repo):
+        # Prepare streams in the external root, then persist the fields an older task recorded.
         spec = self._spec({"id": "a", "write": ["a.txt"]}, {"id": "b", "write": ["b.txt"], "depends": ["a"]},
                           worktree_root=str(external))
-        rc, task = self.rt("task", "submit", "--spec", spec, "--tid", "migrate")
+        rc, task = self.rt("task", "submit", "--spec", spec, "--tid", tid)
         self.assertEqual(rc, 0, task)
         tid = task["task_id"]
         task_store = recovery.TaskStore(os.path.join(self.state, "tasks", tid))
         doc = task_store.load_task(tid)
         del doc["worktree_root_explicit"]
+        doc["repo"] = doc["base"]["repo"] = old_repo
         task_store.save_task(tid, doc)
         for sid in ("a", "b"):
-            self.assertEqual(self.rt("task", "step", tid)[0], 0)
+            rc, step = self.rt("task", "step", tid)
+            self.assertEqual(rc, 0, step)
             path = external / tid / sid
-            self.assertEqual(task["streams"][sid]["worktree"], str(path))
+            self.assertEqual(step["streams"][sid]["worktree"], str(path))
             orch._commit(path, sid + ".txt", sid, "implement " + sid)
             self.assertEqual(self.rt("task", "attach", tid, sid)[0], 0)
             rc, step = self.rt("task", "step", tid)
             self.assertEqual(rc, 0, step)
             if sid == "b":
-                self.assertEqual(step["native_ready"][0]["worktree"], str(self.primary / ".wt/migrate/.review/b-2"))
+                self.assertEqual(step["native_ready"][0]["worktree"], str(new_root / tid / ".review/b-2"))
             self.assertEqual(self._attach_vera(tid, step, sid, "assert open(%r).read() == %r" % (sid + ".txt", sid))[0], 0)
         rc, prepared = self.rt("task", "land", tid)
         self.assertEqual(rc, 0, prepared)
-        self.assertEqual(prepared["integration"]["worktree"], str(self.primary / ".wt/migrate/_integration"))
+        self.assertEqual(prepared["integration"]["worktree"], str(new_root / tid / "_integration"))
         self.assertEqual(task_store.load_task(tid)["worktree_root"], str(external))
         self.assertTrue((external / tid / "b/.git").is_file())
 
@@ -290,6 +317,17 @@ class PlacementTests(orch.core.Base):
         self.assertEqual(self.rt("task", "step", tid)[0], 0)
         sha = orch._commit(cwd, "a.txt", "a", "implement")
         self.assertEqual(self.rt("task", "attach", tid, "a")[0], 0)
+        common = str(self.primary / ".git")
+        lease = supervisor._worktree_lease(common, cwd, "test-writer")
+        try:
+            rc, landed = self.rt("task", "land", tid, "--cleanup")
+            self.assertEqual(rc, 0, landed)
+            self.assertIn("lease", landed["streams"]["a"]["cleanup_error"])
+            self.assertIn("test-writer", landed["streams"]["a"]["cleanup_error"])
+            self.assertFalse(landed["streams"]["a"]["cleaned_up"])
+            self.assertEqual(orch._git(cwd, "rev-parse", "HEAD"), sha)
+        finally:
+            os.close(lease)
         exclude = self.primary / ".git/info/exclude"
         with exclude.open("a") as handle:
             handle.write("/ignored.log\n")

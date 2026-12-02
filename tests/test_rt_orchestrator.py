@@ -15,7 +15,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import test_rt_core as core  # noqa: E402
-from quintet_rt import dag, gates, recovery, worktrees  # noqa: E402
+from quintet_rt import dag, gates, recovery, supervisor, worktrees  # noqa: E402
 
 
 def _git(repo, *args):
@@ -159,6 +159,8 @@ class GatesAndRecoveryUnitTests(unittest.TestCase):
 
 
 class OrchestratorE2ETests(core.Base):
+    pidfd_group_supported = core.SessionTests.pidfd_group_supported
+
     def setUp(self):
         super().setUp()
         self.default_config()
@@ -676,17 +678,16 @@ class OrchestratorE2ETests(core.Base):
         tid2 = self.rt("task", "submit", "--spec", spec2_p)[1]["task_id"]
         st_step = self.rt("task", "step", tid2)[1]
         sid = st_step["dispatched"][0]["session"]
-        core.until(lambda: self.meta(sid).get("child_pid"), what="child_pid")
-        os.kill(self.meta(sid)["supervisor"]["pid"], signal.SIGKILL)
-        core.until(lambda: not core.pid_alive(self.meta(sid)["supervisor"]["pid"]), what="sup dead")
+        child = core.until(lambda: self.meta(sid).get("child_pid"), what="child_pid")
+        automatic = self.pidfd_group_supported(child)
+        sup = self.meta(sid)["supervisor"]["pid"]
+        os.kill(sup, signal.SIGKILL)
+        core.until(lambda: not core.pid_alive(sup), what="supervisor gone")
+        if not automatic:
+            core.until(lambda: not supervisor._group_alive(child), what="orphan exiting on stdin EOF")
 
         rc, res2 = self.rt("task", "resume", tid2)
-        if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
-            self.assertEqual(rc, 3, res2)
-            self.assertIn("Python pidfd signaling is unavailable", res2["reason"])
-            self.assertTrue(core.pid_alive(self.meta(sid)["child_pid"]))
-            return
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 1, res2)
         self.assertEqual(res2["streams"]["b"]["state"], "failed")
         self.assertTrue(res2["recovery"]["initialized"])
         self.assertEqual(res2["recovery"]["scopes"]["b"]["state"], "ready")

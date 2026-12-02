@@ -245,17 +245,22 @@ landing prepares the integration branch for separate target-merge approval.
 
 Use `task resume "$tid"` to reconcile session and checkout state, or add `--run`
 to continue advancing available stages. Saved tasks retain their bound paths,
-including external stream, integration, and prepared review worktrees. New
-allocations use the canonical root unless the task records an explicit override.
-If an older invocation selected state by a noncanonical
-subdirectory or linked checkout, set `QUINTET_STATE_DIR` to that existing state
-folder to recover its records. If Git cannot resolve the primary checkout from a
-linked checkout, pass its path with `--project`.
+including external stream, integration, and prepared review worktrees. For tasks
+created before `.wt` became the default, future allocations migrate from the old
+automatic sibling or temporary root to `.wt`. The runtime recognizes those old
+locations from the saved repo path and the old temporary directory name. Other
+saved roots and recorded explicit overrides remain in use. If an older invocation
+selected state by a noncanonical subdirectory or linked checkout, set
+`QUINTET_STATE_DIR` to that existing state folder to recover its records. If Git
+cannot resolve the primary checkout from a linked checkout, pass its path with
+`--project`.
 
 After successful fast-path landing, `--cleanup` can remove a runtime-created stream
 checkout if it still matches the integrated ref and contains no changed, untracked
-or ignored files. The branch and task ledger stay available. Review worktrees and
-recovery state before retrying a blocked stream.
+or ignored files. Cleanup holds the checkout's writer lease through removal. If a
+writer holds the lease, the checkout stays intact and cleanup can be retried. The
+branch and task ledger stay available. Review worktrees and recovery state before
+retrying a blocked stream.
 
 ### Leases and ownership claims
 
