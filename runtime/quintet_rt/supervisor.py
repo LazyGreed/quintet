@@ -797,7 +797,8 @@ def _group_alive(pgid):
                     with open("/proc/%s/stat" % name) as f:
                         line = f.read()
                     fields = line[line.rindex(")") + 2:].split()
-                    if int(fields[2]) == pgid and fields[0] not in ("Z", "X"):
+                    # An exited leader can still have other threads (num_threads is field 20).
+                    if int(fields[2]) == pgid and (fields[0] not in ("Z", "X") or int(fields[17]) > 1):
                         return True
                 except (FileNotFoundError, ProcessLookupError):
                     continue
