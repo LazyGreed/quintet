@@ -37,8 +37,8 @@ supervisor process, and every command is a short process that reads the state di
 - The routed executables on `PATH` (`pi`, `claude`, `codex` or `agy`) with usable
   host authentication. `agy` can inherit `GEMINI_API_KEY` or use its host login
   environment, whose behavior in a runtime-launched turn remains unverified.
-  Minimum versions are `claude` 2.1.259, `codex` 0.172.0 and `agy` 1.5.20. `doctor`
-  checks them. `dispatch` does not.
+  Minimum versions are `claude` 2.1.259, `codex` 0.172.0 and `agy` 1.5.20. Both
+  `doctor` and `dispatch` probe the applicable minimum versions.
 - For Felix, a linked git worktree (`git worktree add`). A main checkout is refused.
 
 ## Install
@@ -58,6 +58,10 @@ supervisor process, and every command is a short process that reads the state di
 - A native-only install without `--with-runtime` writes no runtime files.
 - In a source checkout the launcher is `runtime/quintet-rt` and the profiles come from
   `agents/`.
+- Runtime installs bundle `check-graph.sh`, `check-ownership.sh`, `check-readonly.sh`
+  and `check-recovery.py` under `skills/verification/scripts/` alongside the runtime.
+  Existing V3 tasks use the helpers shipped with the running `quintet-rt` after an
+  upgrade. Their saved `quintet_root` still locates role profiles.
 
 Installer flags and rollback are in
 [Runtime compatibility](../docs/runtime-compatibility.md#installer).
@@ -139,8 +143,8 @@ directory holding `agents/<role>.md`).
 | `events ID [--after SEQ] [--follow]` | Prints normalized events as JSON lines. `--follow` waits until the session finishes. |
 | `result ID` | Final status, `result_text`, native session id, error and usage events of a finished session. |
 | `cancel ID` | Requests cancellation. Prints `requested` or `already_finished`. |
-| `resume ID --brief FILE [--timeout SEC]` | Starts a new runtime record continuing the finished session's stored native ID with the same harness and working directory. Use the same host account so the harness can find the session. See [Direct session continuation](#direct-session-continuation). |
-| `reconcile` | Marks sessions whose supervisor has disappeared as `crashed` and lists them. |
+| `resume ID --brief FILE [--timeout SEC]` | Starts a new runtime record continuing the finished session's stored native ID with the same harness and working directory. See [Direct session continuation](#direct-session-continuation). |
+| `reconcile` | Checks sessions whose supervisor has disappeared, cleans up identifiable orphan harnesses and lists the sessions it updates. |
 
 The brief is read from a file (or stdin), never passed on argv. The worker prompt is
 the role profile plus a header (role, access, stream, owned paths and a no-delegation
@@ -180,8 +184,10 @@ The adapters pass a native ID using Claude Code `--resume ID`, Pi `--session ID`
 Codex app-server `thread/resume`, or Antigravity `--conversation ID`. Pi opens the
 saved session by native ID and checks that the harness opened it before sending the
 brief. Continuation requires a terminal session with a valid native ID and the same
-harness and host account. Evidence is limited to source and offline fixtures. Live
-continuation is `NOT RUN`.
+harness and account binding. Keep the same host account and effective harness config
+directory so the harness can find the session. The runtime checks the config directory
+when the previous record contains it. Evidence is limited to source and offline
+fixtures. Live continuation is `NOT RUN`.
 
 `task resume` reconciles V3 task, session and checkout state. It advances stages with
 `--run` and can dispatch a fresh session during recovery.
@@ -231,8 +237,11 @@ state before retrying a blocked stream.
   serialized by `dispatch.guard` in the same directory. A dispatch whose `--owned`
   patterns overlap (glob-aware) the claim of another active write session on the same
   repository exits 3, even when the sessions use different state directories.
-- A session without a supervisor, or a claim without a session record, counts as active
-  for 30 s. Claims of finished or dead sessions are pruned.
+- A starting session without a recorded supervisor, or a claim without a readable
+  session record, counts as active for 30 s. Dispatch checks orphan cleanup and the
+  prior worktree lease before reclaiming overlapping paths. An orphan with a live
+  child PID but no recorded process identity, or a surviving group without a
+  verifiable leader, may require operator cleanup. See [Crash and reconcile](../docs/runtime-architecture.md#cancel-timeout-crash-and-reconcile).
 - `--owned` is checked only at dispatch. Inside a session it is a prompt instruction,
   and the ownership gates check the result.
 

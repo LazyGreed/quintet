@@ -22,15 +22,20 @@ coordination and verification. See [Runtime security](runtime-security.md).
 - **`doctor` checks launch prerequisites.** Routed roles with missing binaries,
   unsupported versions or failed probes make `dispatch_ready` false. Probe auth
   hints may reflect the default configuration. The runtime does not check provider
-  access or quota. Dispatch also checks the executable and validates its run spec.
-- **Harness controls vary.** Pi offers its role tool list. Codex validates the thread
-  policy echo and requests network access for the turn in role mode. The echo can
-  omit `cwd`, and read-only permits absent or empty writable roots. A live turn
-  under these controls is `NOT RUN`.
+  access or quota. Dispatch probes the routed harness, checks its minimum version
+  when one is defined and validates the run spec.
+- **Harness controls vary.** Pi offers its role tool list. Codex requires the thread
+  reply to echo the requested working directory (`cwd`) and sandbox type. Read-only
+  permits absent or empty writable roots. In role mode, `turn/start` requests
+  network access. A live turn under these controls is `NOT RUN`.
 - **Claims and the recursion guard cover Quintet commands.** `--owned` blocks
   overlapping dispatches. Prompt instructions and post-run ownership gates cover
   writes. Direct harness launches and native subagents fall outside the recursion
   guard. See [Runtime security](runtime-security.md#workflow-guards).
+- **Orphaned write sessions.** After supervisor loss, a legacy session with a live
+  child PID and no recorded process identity, or a surviving process group without
+  a verifiable leader, may require operator cleanup before an overlapping dispatch
+  can proceed.
 - **Config and logs.** A write-role working directory cannot contain a global or
   project runtime config. A separate linked worktree outside the project works with
   project scope. Log redaction covers known literals and cannot cover every secret
