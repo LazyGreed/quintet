@@ -44,7 +44,10 @@ supervisor process, and every command is a short process that reads the state di
 ## Install
 
 `install.sh` installs the runtime when a role routes through it (or with
-`--with-runtime`), writes `runtime.json`, and runs `quintet-rt doctor`.
+`--with-runtime`), writes `runtime.json`, and runs `quintet-rt doctor`. You can
+install before provisioning routed workers. The installer reports their readiness
+and succeeds when only readiness checks fail. `quintet-rt doctor --strict` exits
+3 if a configured runtime worker's adapter or binary is missing or unsupported.
 
 ```sh
 ./install.sh --harness claude --scope global --coordinator claude --felix pi --vera codex

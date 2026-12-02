@@ -129,7 +129,7 @@ Rules for the flags:
 - Flags win over these environment seeds: `QUINTET_COORDINATOR`, `QUINTET_FELIX`,
   `QUINTET_VERA`, `QUINTET_IRIS`, `QUINTET_NORA`, `QUINTET_<ROLE>_MODEL`,
   `QUINTET_<ROLE>_EFFORT`, `QUINTET_<ROLE>_ACCOUNT` and `QUINTET_WITH_RUNTIME=1`.
-- The TUI in installer revision `2826937` includes Codex as an install target.
+- The installer TUI includes Codex as an install target.
   The routing screen (`r`) cycles through inherit, `pi`, `claude`, `codex` and `agy`.
 
 ### What gets written
@@ -194,10 +194,14 @@ runtime is missing from .../runtime" if the checkout has no `runtime/` directory
 - **Failed install.** The installer rolls back the files written during that run
   (created files removed, replaced files restored). If rollback cannot restore a
   file, it says so.
-- **Blocked doctor.** On config or routed-adapter readiness errors the installer
-  keeps the config, writes `.quintet-runtime-blocked`, and exits 3. Its diagnostic
-  identifies the config or adapter to check.
-- **Installer path handling.** Revision `2826937` trims trailing slashes before
+- **Blocked doctor.** If `doctor` reports a config error, produces no usable
+  report, or exits unexpectedly, the installer keeps the config, writes
+  `.quintet-runtime-blocked`, and exits 3. If only dispatch readiness checks
+  fail, the installer reports `dispatch_ready=False` and succeeds so you can
+  provision workers later. Run `quintet-rt doctor --strict` to check readiness.
+  It exits 3 when a configured runtime worker's adapter or binary is missing
+  or unsupported.
+- **Installer path handling.** The installer trims trailing slashes before
   path checks, reports unreadable runtime configs, and uses a file descriptor
   for owner-mode changes without following a swapped symlink.
 - **Uninstall.** `./install.sh --uninstall-runtime [--scope ...] [--target ...]`
