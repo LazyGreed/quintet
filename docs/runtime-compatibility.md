@@ -7,16 +7,13 @@ other harnesses. Native-only installs are unaffected by anything here.
 > [!NOTE]
 > **TL;DR**
 >
-> - The runtime needs Linux with `bwrap`. Python 3.8 or newer is the stated floor
->   but was not run on a real 3.8. macOS is unsupported.
-> - The installer's runtime options are additive. They do nothing unless a role is
->   routed to another harness or you pass `--with-runtime`.
-> - Gaps: Python 3.8, macOS, CI with `bwrap` and live `agy` are `NOT RUN` or `BLOCKED`.
->   See [Status and evidence](status.md#not-run-or-blocked). Labels are defined in
->   [Evidence labels](evidence-labels.md).
+> - The runtime launches trusted host processes with Python and Git. The available
+>   observations are from Linux. Native Python 3.8 and macOS checks are `NOT RUN`.
+> - Install it with a routed role or `--with-runtime`. See [Status and evidence](status.md)
+>   for dated installer, adapter and benchmark evidence.
 
-Operator commands are in the [runtime guide](../runtime/README.md). Sandbox detail
-is in [Runtime security](runtime-security.md).
+See the [runtime guide](../runtime/README.md) for commands and
+[Runtime security](runtime-security.md) for host access and harness controls.
 
 **Contents**
 
@@ -35,26 +32,25 @@ is in [Runtime security](runtime-security.md).
 
 | Item | Requirement | Status |
 | --- | --- | --- |
-| OS | Linux with `bwrap` (bubblewrap) in `PATH` and unprivileged user namespaces | Otherwise `doctor` reports `BLOCKED` (exit 3). macOS and other platforms are not supported. |
+| OS | Unix-like host with local process groups, file locks and Unix sockets | Dated observations are from Linux. macOS is `NOT RUN`. |
 | Python | 3.8 or newer, stdlib only | Python 3.14.10 `observed`. A unit test parses every runtime source with `ast.parse(..., feature_version=(3, 8))`, which checks syntax only. The runtime was **not run on a real Python 3.8**. |
-| git | Needed for write-role git binds. Felix needs a linked worktree (`.git` and `HEAD` regular files). | `git` is called with `GIT_*` variables removed. |
+| Git | Needed for Felix and V3 task orchestration. Felix needs a linked worktree (`.git` and `HEAD` regular files). | The runtime's Git directory lookup removes `GIT_*` variables for that call. |
 | Harness binaries | Only for the harnesses a role is bound to | See the next table. |
 
 ### Harness versions
 
-| Harness | Transport | `MIN_VERSION` in adapter | Enforced? | Observed on host |
-| --- | --- | --- | --- | --- |
-| `claude` | `stream-json` | 2.1.259 | `doctor` only | 2.1.332 |
-| `pi` | `--mode rpc` | none declared | No | 1.7.0 |
-| `codex` | `app-server --listen stdio://` | 0.172.0 | `doctor` only | 0.172.0 |
-| `agy` | `stream-json` | 1.5.20 | `doctor` only | 1.5.20 |
+| Harness | Transport | `MIN_VERSION` in adapter | Observed on host |
+| --- | --- | --- | --- |
+| `claude` | `stream-json` | 2.1.259 | 2.1.332 |
+| `pi` | `--mode rpc` | none declared | 1.7.0 |
+| `codex` | `app-server --listen stdio://` | 0.172.0 | 0.172.0 |
+| `agy` | `stream-json` | 1.5.20 | 1.5.20 |
 
 `MIN_VERSION` is checked in each adapter's `probe()`. `quintet-rt doctor` runs the
 probes and reports `dispatch_ready: false` for a harness below its minimum.
-`dispatch` does not probe. It calls the adapter's `validate_spec` and the sandbox,
-and fails closed (exit 3, `BLOCKED`) when an adapter reports an error or cannot be
-built. A binary below its minimum can therefore still be started by `dispatch`
-if `doctor` was not run.
+Dispatch validates the run spec and probes the routed adapter for executable
+and version readiness. `doctor` reports passive auth hints. A successful report
+leaves a bound account's provider access, quota and billing unverified.
 
 > [!TIP]
 > Run `doctor` after you upgrade or downgrade a harness.
@@ -64,7 +60,9 @@ The runtime's own Pi minimum is not declared.
 
 ### Protocol evidence per harness
 
-This comes from the adapter docstrings (`code-read`, not re-run here).
+These are dated protocol observations from adapter notes and offline fixtures.
+Direct continuation for all four adapters is implemented and exercised offline.
+See the [continuation flags](../runtime/README.md#direct-session-continuation).
 
 - **`claude`:** flags checked against `claude --help` 2.1.332. One fixture (an auth
   failure) was recorded from the real binary. The rest are hand-written from the
@@ -73,13 +71,12 @@ This comes from the adapter docstrings (`code-read`, not re-run here).
   installed docs, and the adapter fixtures are synthetic. A dated benchmark sample
   recorded live Pi sessions through the runtime. It is superseded, see
   [Status and evidence](status.md#superseded-benchmark-sample).
-- **`codex`:** the handshake, `thread/start` and `thread/resume` were exchanged with
-  the 0.172.0 binary without a model call. The notification stream of a real turn
-  is covered by synthetic fixtures only. Whether Codex's own sandbox starts nested
-  inside the runtime's `bwrap` is `unverified`.
-- **`agy`:** from vendor documentation only, and **`unverified` against the binary**
-  in a live turn. The live `agy` checks are `BLOCKED` because the available
-  `GEMINI_API_KEY` is capped. See [Status and evidence](status.md#not-run-or-blocked).
+- **`codex`:** an earlier handshake, `thread/start` and `thread/resume` exchanged
+  messages with 0.172.0 without a model call. Current policy and turn handling use
+  offline fixtures. Live enforcement remains unverified.
+- **`agy`:** message shapes follow vendor documentation and offline fixtures. The
+  earlier live checks were `BLOCKED` by a capped `GEMINI_API_KEY`. Live host login
+  and continuation remain unverified. See [Status and evidence](status.md#not-run-or-blocked).
 
 ## Installer
 
@@ -132,15 +129,14 @@ Rules for the flags:
 - Flags win over these environment seeds: `QUINTET_COORDINATOR`, `QUINTET_FELIX`,
   `QUINTET_VERA`, `QUINTET_IRIS`, `QUINTET_NORA`, `QUINTET_<ROLE>_MODEL`,
   `QUINTET_<ROLE>_EFFORT`, `QUINTET_<ROLE>_ACCOUNT` and `QUINTET_WITH_RUNTIME=1`.
-- The interactive TUI has a routing screen (`r`) that cycles each role through
-  inherit, `pi`, `claude`, `codex` and `agy`. Its harness checkboxes have no Codex
-  entry yet. See [Runtime limitations](runtime-limitations.md#p3).
+- The TUI in installer revision `2826937` includes Codex as an install target.
+  The routing screen (`r`) cycles through inherit, `pi`, `claude`, `codex` and `agy`.
 
 ### What gets written
 
-A role routes through the runtime when its harness differs from the coordinator's,
-or it has a model, effort or account. Only then, or with `--with-runtime`, the
-installer does these steps:
+Select a different role harness or set a model, effort or account in the installer
+to enable routing. `--with-runtime` also installs the runtime. You can set binding
+permissions in `runtime.json` after installation. The installer does these steps:
 
 1. It writes `runtime.json`. Global scope uses `${XDG_CONFIG_HOME:-~/.config}/quintet/`.
    Project scope uses `PROJECT/.quintet/`.
@@ -153,10 +149,10 @@ installer does these steps:
    heading. Without a routed role or `--with-runtime`, neither change is made.
 4. It runs `quintet-rt doctor` (read-only, no model calls).
 
-A project-scope install writes nothing runtime-related under `PROJECT/` except
-`.quintet/runtime.json`, so a write-role worker cannot change code the coordinator
-later runs. The runtime paths come from `XDG_DATA_HOME` or `HOME` (absolute, else
-exit 2). All-native choices without `--with-runtime` write nothing runtime-related
+New project-scope installs put only `.quintet/runtime.json` under `PROJECT/` for
+runtime setup. Keeping the launcher in the user data directory reduces accidental
+edits in the project. A trusted worker can still have host write access. The runtime
+paths come from `XDG_DATA_HOME` or `HOME` (absolute, else exit 2). All-native choices without `--with-runtime` write nothing runtime-related
 and never read `HOME` or the XDG variables for the runtime, so a missing or relative
 `HOME` does not break them. A native-only Antigravity install wrote no
 `.quintet*` files and no `runtime.json` (`observed`, see
@@ -198,9 +194,12 @@ runtime is missing from .../runtime" if the checkout has no `runtime/` directory
 - **Failed install.** The installer rolls back the files written during that run
   (created files removed, replaced files restored). If rollback cannot restore a
   file, it says so.
-- **Blocked doctor** (no `bwrap`, probe failure). The config is kept,
-  `.quintet-runtime-blocked` is written, and the installer exits 3. Fix the sandbox
-  and rerun the install, or uninstall.
+- **Blocked doctor.** On config or routed-adapter readiness errors the installer
+  keeps the config, writes `.quintet-runtime-blocked`, and exits 3. Its diagnostic
+  identifies the config or adapter to check.
+- **Installer path handling.** Revision `2826937` trims trailing slashes before
+  path checks, reports unreadable runtime configs, and uses a file descriptor
+  for owner-mode changes without following a swapped symlink.
 - **Uninstall.** `./install.sh --uninstall-runtime [--scope ...] [--target ...]`
   removes only what this scope added.
   - Files whose SHA-256 differs from the manifest are kept and reported
@@ -214,10 +213,8 @@ runtime is missing from .../runtime" if the checkout has no `runtime/` directory
   - `--dry-run` prints the plan.
   - Rerun the plain install to refresh the coordinator's instructions without the
     runtime section.
-- **Earlier project installs** from an intermediate installer build placed runtime
-  code inside the project. The later layout does not migrate them, and you can
-  delete them by hand. Only trees built from that build are affected
-  ([limitation 24](runtime-limitations.md#p3)).
+- **Earlier project installs** from an intermediate build placed runtime code
+  inside the project. Older project-local copies can remain after reinstall.
 - **Native-only users** need no migration.
 
 ### Instruction size limits
@@ -245,10 +242,8 @@ suggests a shorter personality or `XDG_DATA_HOME` path. It does not truncate.
 
 ## Limits
 
-- Python 3.8, macOS and CI with a real `bwrap` are `NOT RUN` or `BLOCKED`. Live
-  `agy` is `BLOCKED`. See [Status and evidence](status.md#not-run-or-blocked).
-- `MIN_VERSION` is enforced by `doctor` only
-  ([limitation 9](runtime-limitations.md#p2)).
+- Native Python 3.8, macOS and live trusted-host sessions are `NOT RUN`.
+  See [Status and evidence](status.md#not-run-or-blocked).
 - Byte-for-byte compatibility of native-only Pi installs with the pre-runtime
   installer is `NOT RUN`.
 

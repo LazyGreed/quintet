@@ -41,7 +41,8 @@ cd quintet
 ```
 
 In a terminal, use the arrow keys and Enter or Space to select the harness,
-scope and workflow. Review the choices before the installer writes anything.
+scope and workflow. Installer revision `2826937` includes Codex alongside Pi,
+Claude Code and Antigravity CLI. Review the choices before the installer writes.
 
 For scripts, pass flags. Omitting `--workflow` selects `v2`.
 
@@ -181,9 +182,6 @@ global Antigravity display name. The four workers keep their roles.
   user instructions and any Antigravity legacy rules carried over. A long custom
   personality can exceed these limits. See
   [Instruction size limits](runtime-compatibility.md#instruction-size-limits).
-- The terminal installer's harness checkboxes list Pi, Claude Code and
-  Antigravity CLI only. To install for Codex, pass `--harness codex`
-  ([limitation 23](runtime-limitations.md#p3)).
 
 ## Related
 

@@ -23,7 +23,7 @@ This page lists every Quintet document, grouped by what you want to do.
 
 | Page | Use it to |
 | --- | --- |
-| [Workflow](workflow.md) | Choose and follow `v1` or `v2`, including the dependency graph and `v2` recovery. |
+| [Workflow](workflow.md) | Choose coordinator-sequenced V1 or adaptive V2. |
 | [Peer messaging](peer-messaging.md) | See which harnesses support direct worker handoffs. |
 | [Read-only verification](read-only-verification.md) | Understand how read-only roles are restricted and how check evidence is supplied. |
 | [Glossary](glossary.md) | Look up a term. |
@@ -34,9 +34,9 @@ The runtime is optional. Native-only installs do not use it.
 
 | Page | Use it to |
 | --- | --- |
-| [Runtime guide](../runtime/README.md) | Configure routing and run `quintet-rt` commands. |
-| [Runtime limitations](runtime-limitations.md) | Read the known gaps, ranked by priority, before relying on the runtime. |
-| [Runtime security](runtime-security.md) | See the threat model, what is enforced and the residual risks. |
+| [Runtime guide](../runtime/README.md) | Configure host account bindings and permissions. Run direct sessions or optional V3 tasks. |
+| [Runtime limitations](runtime-limitations.md) | Check harness behavior, installer limits and evidence gaps. |
+| [Runtime security](runtime-security.md) | Understand host access, harness controls and workflow guards. |
 | [Runtime compatibility](runtime-compatibility.md) | Check requirements, harness versions, and installer flags and rollback. |
 | [Runtime testing and benchmarks](runtime-testing-and-benchmarks.md) | Run the test suites, live tests and benchmark. |
 
@@ -45,7 +45,7 @@ The runtime is optional. Native-only installs do not use it.
 | Page | Use it to |
 | --- | --- |
 | [Runtime architecture](runtime-architecture.md) | Learn the components, adapters, session lifecycle and error classes. |
-| [Workflow evaluation](evaluation.md) | See how `v2` is benchmarked against `v1`. |
+| [Workflow evaluation](evaluation.md) | See the V1/V2 trial design and evidence limits. |
 | [Status and evidence](status.md) | See what was observed, what was not run and what is blocked. |
 | [Evidence labels](evidence-labels.md) | Learn what `observed`, `code-read`, `unverified`, `NOT RUN` and `BLOCKED` mean. |
 

@@ -2,7 +2,11 @@
 
 | Status | Date | Area | Index |
 | --- | --- | --- | --- |
-| Accepted | 2026-11-29 | Runtime (`quintet-rt`) | [Decision records](README.md) |
+| Superseded | 2026-11-29 | Runtime (`quintet-rt`) | [Decision records](README.md) |
+
+> [!IMPORTANT]
+> Historical record. `5cda565` replaced this design with trusted host execution.
+> See [Runtime security](../runtime-security.md) for current guards and permissions.
 
 ## Context
 

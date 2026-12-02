@@ -36,11 +36,9 @@ Provider output is also kept in `raw.jsonl`.
   were checked against `agy --help` (1.5.20), but its event shapes come from
   vendor documentation only and are unverified against the binary.
   See [compatibility](../runtime-compatibility.md).
-- A protocol change in a harness release can break its adapter. Each adapter
-  declares a `MIN_VERSION` (claude 2.1.259, codex 0.172.0, agy 1.5.20), checked
-  in `probe()`. `doctor` reports an older or unparseable version as not usable
-  and `dispatch_ready` false; `dispatch` does not probe and does not refuse an
-  older binary.
+- A protocol change in a harness release can break its adapter. See
+  [Harness versions](../runtime-compatibility.md#harness-versions) for current probe
+  and dispatch behavior.
 
 ## Alternatives considered
 

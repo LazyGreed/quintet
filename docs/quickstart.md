@@ -1,8 +1,6 @@
 # Quickstart
 
-This page walks a new user from a fresh checkout to a first Quintet task in
-about five minutes, using native subagents only. No runtime, sandbox or extra
-service is involved.
+Install Quintet and run a first task in about five minutes using native subagents.
 
 > [!NOTE]
 > **TL;DR**
@@ -77,9 +75,8 @@ What to expect (`code-read`, from the coordinator contract in
 ## 4. Optional: preview routing to another harness
 
 Role routing is off by default. `--routing-preview` prints which roles would use
-the runtime. It writes no files (observed). The `ROUTING` lines below were
-observed with `claude`, `pi` and `codex` replaced by stub executables, and no
-model was called.
+the runtime and exits without writing files. The example shows the trusted-host
+routing message from the installer source.
 
 ```sh
 ./install.sh --harness claude --scope global --coordinator claude \
@@ -88,21 +85,17 @@ model was called.
 
 ```text
 COORDINATOR harness=claude route=host
-ROUTING felix harness=pi route=runtime access=write note=quintet-rt sandbox: ...
-ROUTING vera harness=codex route=runtime access=read-only note=quintet-rt sandbox: ...
+ROUTING felix harness=pi route=runtime access=write note=quintet-rt: trusted host execution; ...
+ROUTING vera harness=codex route=runtime access=read-only note=quintet-rt: trusted host execution; ...
 ROUTING iris harness=claude route=native access=read-only note=native subagent; ...
 ROUTING nora harness=claude route=native access=read-only note=native subagent; ...
 RUNTIME runtime.json: /home/you/.config/quintet/runtime.json
 ```
 
-After a real routed install, `quintet-rt doctor` checks the sandbox and adapters
-without calling a model. On the development host with stub harness binaries it
-printed `sandbox: ok`, one `adapter` line per harness, one line per role and
-`dispatch_ready: True` (observed).
-
-> [!WARNING]
-> The runtime needs Linux and `bwrap`. Read
-> [Runtime limitations](runtime-limitations.md) before you use it.
+After a routed install, `quintet-rt doctor` checks config and adapter readiness
+without calling a model. Routed workers inherit host access. See
+[Runtime security](runtime-security.md) and the [runtime guide](../runtime/README.md)
+for account bindings, permissions and optional V3 task orchestration.
 
 ## Limits
 

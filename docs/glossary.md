@@ -21,7 +21,7 @@ to the project.
 | Stream | One unit of implementation work with one writer, a checkout and acceptance checks. |
 | Write ownership | The path patterns one stream may change. Each path has at most one active writer. |
 | Worktree | A Git working directory created with `git worktree add`. Parallel streams each use their own. |
-| Workflow `v1` and `v2` | The two coordinator contracts the installer offers. See [Workflow](workflow.md). |
+| V1 and V2 | The native workflows offered by the installer. V1 sequences handoffs. V2 adapts its verification and recovery to the task. See [Workflow](workflow.md). |
 | DAG | Directed acyclic graph. In `v2`, streams are nodes and dependencies are edges that point from provider to dependent. No cycles are allowed. |
 | Hard dependency | A stream needs another stream's verified output before it starts. |
 | Read-only dependency | A stream reads another stream's paths but does not need its output to be final. |
@@ -42,18 +42,18 @@ The [runtime](../runtime/README.md) is optional. See
 | Term | Meaning |
 | --- | --- |
 | Runtime (`quintet-rt`) | A Python program that runs a worker role on a different harness, model, effort or account than the coordinator. |
-| Native route | A role that stays a native subagent. A role is native when its harness equals the coordinator's and its model, effort and account are all null. |
+| Native route | A role that stays a native subagent when its harness matches the coordinator's and it has no model, effort, account or bypass override. |
 | Runtime route | A role started through `quintet-rt`. |
 | `runtime.json` | The routing configuration, version 1. |
 | Adapter | The module that speaks one harness's machine protocol and turns it into normalized events. |
-| Sandbox | The `bwrap` (bubblewrap) container each runtime worker runs in. It fails closed: without it, nothing is dispatched. |
+| V3 | Optional task orchestration via `quintet-rt task`. It drives V2 gates and accepts native handoff evidence. |
 | Session | One dispatched worker run, with a state directory holding its record and events. |
 | Supervisor | The detached process that runs one session. There is no daemon. |
 | Lease | A `flock` lock that stops two sessions from using the same working directory or the same role and stream at once. |
 | Ownership claim | A record of a write session's `--owned` patterns. It blocks an overlapping dispatch on the same repository. |
-| Scratch home | A per-session home directory, mounted at `/tmp/qhome`, holding only the harness's credential files. |
-| `doctor` | The `quintet-rt` command that checks the sandbox, config and adapters. It makes no model call. |
-| Recursion guard | The check that makes `dispatch`, `resume`, `cancel` and `reconcile` exit 3 inside a worker. |
+| Host account binding | An optional absolute directory the runtime supplies as a harness config directory. See [Runtime security](runtime-security.md#host-accounts-and-permissions). |
+| `doctor` | The `quintet-rt` command that checks config and adapters without calling a model. |
+| Recursion guard | The runtime CLI refuses guarded commands when either worker marker is set. |
 
 ## Evidence terms
 

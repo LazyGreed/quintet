@@ -12,10 +12,10 @@ must not change that path, and it must be obvious which roles go where.
 ## Decision
 
 `runtime.json` binds `main` (the coordinator's harness) and optionally each of
-`felix`, `vera`, `iris`, `nora` to `{harness, model, effort, account}`. A role
-routes `native` when its harness equals `main`'s and its model, effort and
-account are all null. Otherwise it routes `runtime`. Roles not listed default
-to the main harness with null overrides, so they are native.
+`felix`, `vera`, `iris`, `nora` to `{harness, model, effort, account, permissions}`.
+A role routes `native` when its harness matches `main`, its model, effort and
+account are null, and it uses `role` permissions. Otherwise it routes `runtime`.
+Roles without a binding default to the native route.
 
 With no `runtime.json`, `quintet-rt` reports everything native and the
 installer writes no runtime files. The installer copies the runtime and writes a
@@ -33,7 +33,8 @@ combinations. Every one validates and routes.
   instruction section. `tests/install-e2e.sh` asserts this for the all-native
   case in global and project scope.
 - Adding a model or effort override to a role on the main harness also moves
-  it to the runtime, with the sandbox and its limits.
+  it to the runtime. See [Host accounts and permissions](../runtime-security.md#host-accounts-and-permissions)
+  for current binding behavior.
 - The coordinator's instruction file gets a short `## Runtime` section only
   when routing is active. It counts toward the Antigravity rules budget (24,000
   bytes). The routed install had a 10-byte margin in the superseded 2026-11-30

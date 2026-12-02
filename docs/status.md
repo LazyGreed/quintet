@@ -9,17 +9,17 @@ claim and link here for the detail. Label meanings are in
 > [!NOTE]
 > **TL;DR**
 >
-> - No live harness session has run on the final code. Live agy is `BLOCKED`.
->   Resume has no live evidence, and no real adapter supports it.
-> - Offline checks passed on one Linux host on 2026-11-30 / 2026-12-01: 271
->   runtime unit tests (`dev/rt-hardening`) and the fake-mode runs of `live-rt-*`,
->   `tui-e2e.py`, and `graph-e2e.sh`. A fake pass is not live evidence. `install-e2e.sh`
->   exits 1 at the pre-existing `--scope project --account` case awaiting integration update.
-> - The network is not enforced by the sandbox.
+> - Trusted host execution (`5cda565`) uses host account bindings and harness
+>   permission controls. Source and offline fixtures cover direct continuation and
+>   permission modes. Live sessions, live continuation and macOS checks are `NOT RUN`.
+> - The dated observations below describe earlier Linux revisions. The historical
+>   Antigravity live trial was `BLOCKED`. See [Runtime security](runtime-security.md)
+>   for current controls.
 
 **Contents**
 
 - [Host and revisions](#host-and-revisions)
+- [Current implementation evidence](#current-implementation-evidence)
 - [Observed results](#observed-results)
   - [Hardening round (reviewer findings fixed)](#hardening-round-reviewer-findings-fixed)
   - [Harness versions seen on the host](#harness-versions-seen-on-the-host)
@@ -34,11 +34,10 @@ claim and link here for the detail. Label meanings are in
 
 ## Host and revisions
 
-All observations come from one development host: Linux, Python 3.14.10, with
-`bwrap` available. Checks were observed on 2026-11-30 unless another date is given.
-The current Antigravity rules file size sample is dated 2026-12-02, and the
-superseded benchmark sample below is dated 2026-11-29. They are dated samples, not
-guarantees for other hosts or harness versions.
+The historical observations come from one Linux development host running Python
+3.14.10 with `bwrap` available. Checks were observed on 2026-11-30 unless another
+date is given. The Antigravity rules sample is dated 2026-12-02, and the superseded
+benchmark sample is dated 2026-11-29.
 
 The runtime was built in separate checkouts and then integrated. The ids below
 are the internal stream names and commits of the reviewed code.
@@ -53,10 +52,21 @@ are the internal stream names and commits of the reviewed code.
 
 The combined trial used a clean integration worktree at `23f0f6d` that merged the
 five commits. Earlier project installs from the intermediate installer commit
-`f04d72b` kept runtime code inside the project. The later installer does not
-migrate them ([limitation 24](runtime-limitations.md#p3)).
+`f04d72b` kept runtime code inside the project. Older copies can remain.
+
+## Current implementation evidence
+
+- `5cda565` launches workers on the host and adds per-binding permission modes.
+  The offline unit fixtures cover host environment, native continuation commands,
+  Codex protocol exchanges, permission arguments and runtime guards.
+- Installer revision `2826937` adds Codex to the TUI, handles path slashes and
+  unreadable configuration, and uses safer file-mode changes (`code-read`).
+- `67ef600` batches per-commit Git ownership proofs and task recovery publications
+  (`code-read`). The change has no measured latency, throughput, token or cost result.
 
 ## Observed results
+
+The table records historical runs before trusted host execution.
 
 | Check | Result | Date | Where |
 | --- | --- | --- | --- |
@@ -158,17 +168,17 @@ This is the only full list. Other pages summarize it in one line.
 
 | Item | Label | Reason |
 | --- | --- | --- |
-| Live sessions on the final code for Pi, Claude Code and Codex | `NOT RUN` | The 24-session live budget was spent on earlier revisions. The spent cap was reported, not re-observed: the default ledger path does not exist on the documenting host. No live result covers the Git-ref isolation, ownership claims or error classes. |
-| Live Antigravity CLI sessions | `BLOCKED` | The Google-account login is in the OS keyring, which the sandbox hides. The only usable credential is `GEMINI_API_KEY`, and the key available was capped (HTTP 429). |
-| Live resume | `NOT RUN` | Every real adapter reports `resume: false`. Only the fake adapter exercises resume. `resume` exits 3 for real harnesses. |
+| Live sessions on trusted-host code | `NOT RUN` | The 24-session cap was reported spent on earlier revisions. The documenting host had no default ledger to recheck the count. |
+| Earlier Antigravity CLI live trial | `BLOCKED` | The historical sandbox hid the OS login. The available `GEMINI_API_KEY` was capped (HTTP 429). Host-login behavior remains unverified. |
+| Live direct continuation | `NOT RUN` | All four adapters have source and offline evidence for [direct continuation](../runtime/README.md#direct-session-continuation). |
 | Python 3.8 interpreter | `NOT RUN` | None installed. Only the `feature_version=(3, 8)` syntax parse ran. |
-| macOS | `BLOCKED` | `bwrap` is Linux-only. Never run on macOS. |
-| CI with real `bwrap` | `NOT RUN` | The CI step exists, but no CI run was observed. GitHub-hosted runners may not allow unprivileged user namespaces (`unverified`). CI does not run the live scripts, the self-test or the benchmark. |
+| macOS | `NOT RUN` | Historical observations were on Linux. |
+| Historical sandbox-enabled CI | `NOT RUN` | No runner observation was recorded for the earlier revision. CI does not run the live scripts, self-test or benchmark. |
 | Byte-for-byte compatibility of native-only Pi installs with the pre-runtime installer | `NOT RUN` | No comparison was made on the s3 installer. |
 | Live comparison of workflow `v1` and `v2` | `NOT RUN` | The benchmark has offline fixtures and a trial plan only. See [Workflow evaluation](evaluation.md). |
-| Codex live write-denial `PASS` | `NOT RUN` | The current judge cannot reach `PASS` for Codex ([limitation 4](runtime-limitations.md#p1)). The live outcome is `NOT RUN`. |
+| Historical Codex live write-denial | `NOT RUN` | The historical judge missed the Codex result shape. Earlier denial evidence was specific to the harness and test setup. |
 | Pi result shapes against the real stream | `unverified` | The Pi adapter and fixtures are synthetic. |
-| Codex's own sandbox nested inside the runtime's bwrap | `unverified` | Adapter docstring only. `bwrap` remains the boundary. |
+| Codex policy in a live trusted-host turn | `NOT RUN` | Offline fixtures check the policy request and echo. |
 | Steering (`steer`) | `NOT RUN` | Only the Pi adapter advertises it, and no CLI command calls it. |
 
 ### Live budget
@@ -188,9 +198,8 @@ used about 0.05 s CPU and 22 MB peak RSS, and the dispatch CLI about 0.07 s CPU.
 
 > [!WARNING]
 > The sample is **superseded**. It ran the direct arm with the operator's real `HOME`
-> and `~/.pi/agent`, which the current script no longer does. It is kept only for the
-> order of magnitude. No sample with the current method exists, and no latency or
-> overhead claim is made.
+> and `~/.pi/agent`. A later benchmark revision changed that method. There is no
+> measured latency or overhead result for the trusted-host runtime.
 
 ## Workflow benchmark baseline revision
 

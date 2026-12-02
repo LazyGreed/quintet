@@ -2,7 +2,11 @@
 
 | Status | Date | Area | Index |
 | --- | --- | --- | --- |
-| Accepted | 2026-11-29 | Runtime (`quintet-rt`) | [Decision records](README.md) |
+| Superseded | 2026-11-29 | Runtime (`quintet-rt`) | [Decision records](README.md) |
+
+> [!IMPORTANT]
+> Historical record. `5cda565` replaced credential seeding and writeback with
+> [host account bindings](../runtime-security.md#host-accounts-and-permissions).
 
 ## Context
 
