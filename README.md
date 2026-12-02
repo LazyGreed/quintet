@@ -39,7 +39,9 @@ Choose harness, scope and workflow (`v2` is the default) in the terminal UI. For
 pass `--harness pi|claude|antigravity|codex`, `--scope global|project` and
 `--workflow v1|v2`, and add `--dry-run` to preview. Restart the harness afterward. Pi
 needs Pi 1.1.0 or later, Python 3 and two pinned packages. Options, paths, Pi
-prerequisites and rollback are in [Install Quintet](docs/install.md).
+prerequisites and rollback are in [Install Quintet](docs/install.md). Name, project
+identity, and the optional private profile are in
+[Coordinator name and style](docs/install.md#coordinator-name-and-style).
 
 ### First task in five minutes
 

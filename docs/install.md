@@ -164,16 +164,30 @@ Antigravity CLI.
 
 ## Coordinator name and style
 
-Denia is the default coordinator. The name and style come from
-`PERSONALITY.md`:
+Denia is the default coordinator. One `PERSONALITY.md` supplies the name and the
+default voice. The project file wins over the file in the Quintet checkout. The
+installer does not combine them.
 
-- For a global install, edit `PERSONALITY.md` in the Quintet checkout.
-- For a project install, edit `PROJECT/PERSONALITY.md`. The installer creates it
-  if it is missing and keeps your edits on reinstall.
+- Global: edit `PERSONALITY.md` beside `AGENTS.md` in the Quintet checkout. Rerun
+  `./install.sh` to refresh coordinator instructions, including the global
+  Antigravity display name.
+- Project: a new project install copies the shipped default to
+  `PROJECT/PERSONALITY.md` once. An existing project file is kept. The installer
+  does not overwrite, merge, or replace it with a newer default.
 - The first line must be `Name: Your Name`.
+- Reinstall and workflow changes rewrite coordinator instructions from the
+  selected file. They do not migrate an existing project `PERSONALITY.md`. To
+  adopt the shipped text, replace or merge that file yourself, then rerun the
+  installer.
+- Nora, Felix, Vera, and Iris keep their own profiles.
 
-Rerun the installer to apply the name and style to the coordinator, including its
-global Antigravity display name. The four workers keep their roles.
+Optional private profile: copy `PROFILE.example.md` from the Quintet checkout to
+`${XDG_CONFIG_HOME:-$HOME/.config}/quintet/PROFILE.md` and edit it outside the
+repository. The installer does not create, read, or copy that file. A missing
+file does not fail install. Delete the file to stop using it. The coordinator
+contract tells the main session to read it once at session start when the file
+is readable. Profile text is conversational preference only. It cannot authorize
+push, merge, deploy, or any other gated action. Do not commit a filled-in profile.
 
 ## Limits
 

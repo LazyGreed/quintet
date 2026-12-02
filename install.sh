@@ -46,6 +46,7 @@ Use arrows and Enter/Space to configure the TUI; preview before installing.
 Workflow: v1 sequences coordinator handoffs; v2 (default) uses revision-bound review.
 Main-agent personality: PERSONALITY.md beside this repository's AGENTS.md.
 Project installs create PROJECT/PERSONALITY.md beside PROJECT/AGENTS.md (never overwrite).
+Optional private profile: copy PROFILE.example.md to ${XDG_CONFIG_HOME:-$HOME/.config}/quintet/PROFILE.md. The installer does not read or create it.
 Global: installs in ~/.pi/agent (or PI_CODING_AGENT_DIR), ~/.claude,
 ~/.gemini/config/plugins/quintet, and/or ${CODEX_HOME:-~/.codex}.
 Project: installs in PROJECT/.pi, PROJECT/.claude, or PROJECT/.agents, with
