@@ -59,13 +59,9 @@ class Adapter:
         """effort level -> native value. Efforts absent here are rejected (fail closed)."""
         return {}
 
-    def tool_restriction(self, access):
-        """'enforced' | 'advisory' | 'none': whether the harness itself restricts tools for this access."""
+    def tool_restriction(self, access, permissions="role"):
+        """'enforced' | 'advisory' | 'none': whether the harness restricts tools for this binding."""
         return "none"
-
-    def readonly_paths(self):
-        """Extra paths an adapter wants noted. Host execution does not re-mount them."""
-        return []
 
     def argv_env(self, spec):
         raise NotImplementedError

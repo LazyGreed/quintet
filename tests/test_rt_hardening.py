@@ -247,6 +247,66 @@ class DoctorStrictAndDispatchReadinessTests(core.Base):
         self.assertEqual(self.rt("status")[1]["sessions"], [])
 
 
+class LaunchValidationTests(core.Base):
+    def test_dispatch_probes_once_and_doctor_probes_fresh(self):
+        os.environ.pop("QUINTET_RT_FAKE_ADAPTER")
+        bindir = self.cwd("bin")
+        binary = os.path.join(bindir, "agy")
+        calls = os.path.join(self.tmp, "version-calls")
+        version = os.path.join(self.tmp, "version")
+        with open(version, "w") as f:
+            f.write("1.5.20\n")
+        with open(binary, "w") as f:
+            f.write('#!/bin/sh\nif [ "$1" = --version ]; then\n'
+                    '  printf "probe\\n" >> "$QRT_PROBE_CALLS"\n'
+                    '  IFS= read -r version < "$QRT_PROBE_VERSION"\n'
+                    '  printf "agy %s\\n" "$version"\n  exit 0\nfi\n'
+                    'IFS= read -r prompt\n'
+                    'printf \'%s\\n\' \'{"event":"result","result":{"status":"SUCCESS","response":"stub"}}\'\n')
+        os.chmod(binary, 0o755)
+        self.write_config("agy", {"vera": {"harness": "agy", "effort": "low"}})
+        with mock.patch.dict(os.environ, {"PATH": bindir, "QRT_PROBE_CALLS": calls, "QRT_PROBE_VERSION": version}):
+            sid = self.run_to_end("vera", "hello")
+            self.assertEqual(self.meta(sid)["status"], "completed", self.evs(sid))
+            with open(calls) as f:
+                self.assertEqual(f.read().splitlines(), ["probe"])
+            with open(version, "w") as f:
+                f.write("1.5.19\n")
+            code, report = self.rt("doctor", "--strict", "--json")
+            self.assertEqual(code, 3, report)
+            self.assertEqual(report["adapters"]["agy"]["probe"]["version"], "1.5.19")
+            code, res = self.rt("dispatch", "vera", "--cwd", self.cwd(), "--brief", self.brief("hello"))
+            self.assertEqual(code, 3, res)
+            self.assertIn("minimum supported", res["reason"])
+            with open(calls) as f:
+                self.assertEqual(f.read().splitlines(), ["probe"] * 3)
+
+    def test_doctor_and_plan_report_codex_bypass_policy(self):
+        os.environ.pop("QUINTET_RT_FAKE_ADAPTER")
+        bindir = self.cwd("bin")
+        binary = os.path.join(bindir, "codex")
+        with open(binary, "w") as f:
+            f.write("#!/bin/sh\nprintf 'codex-cli 0.172.0\\n'\n")
+        os.chmod(binary, 0o755)
+        self.write_config("codex", {"vera": {"harness": "codex", "permissions": "bypass"},
+                                    "iris": {"harness": "codex", "effort": "low"}})
+        with mock.patch.dict(os.environ, {"PATH": bindir}):
+            code, report = self.rt("doctor", "--strict", "--json")
+            self.assertEqual(code, 0, report)
+            rows = {row["role"]: row for row in report["matrix"]}
+            self.assertEqual((rows["vera"]["permissions"], rows["vera"]["tool_restriction"]), ("bypass", "none"))
+            self.assertEqual((rows["iris"]["permissions"], rows["iris"]["tool_restriction"]), ("role", "enforced"))
+            self.assertEqual(rows["nora"]["tool_restriction"], "set by host harness")
+            code, plan = self.rt("plan", "vera", "--cwd", self.cwd())
+            self.assertEqual((code, plan["permissions"], plan["tool_restriction"]), (0, "bypass", "none"))
+
+    def test_orphan_reconciliation_never_signals_reused_pid(self):
+        with mock.patch.object(state, "pid_token", return_value="different-token"), \
+                mock.patch.object(os, "killpg") as kill:
+            supervisor._reconcile_child({"id": "session", "child_pid": 200, "child_token": "original-token"})
+        kill.assert_not_called()
+
+
 class AccountIsolationTests(core.Base):
     """Fix 4: project configs may only pick accounts registered globally. Workers use that host directory."""
 
@@ -320,6 +380,45 @@ class AccountIsolationTests(core.Base):
         self.assertEqual(plan["binding"]["account"], own)
         self.assertIn("QUINTET_FAKE_HOME", plan["env_keys"])
 
+    def test_inherited_config_dir_redaction_and_resume_binding(self):
+        self.default_config()
+        inherited, other = self.cwd("inherited"), self.cwd("other-account")
+        token = "INHERITED_AUTH_CANARY"
+        auth = os.path.join(inherited, "auth.json")
+        with open(auth, "w") as f:
+            json.dump({"token": token}, f)
+        with mock.patch.dict(os.environ, {"QUINTET_FAKE_HOME": "../inherited"}):
+            sid = self.run_to_end("vera", "@fake read " + auth)
+            self.assertEqual(self.meta(sid)["config_dir"], inherited)
+            self.assertIn("[REDACTED]", "\n".join(self.texts(sid)))
+            for name in ("raw.jsonl", "events.jsonl"):
+                with open(state.Store(self.state).path(sid, name)) as f:
+                    self.assertNotIn(token, f.read())
+            code, res = self.rt("resume", sid, "--brief", self.brief("@fake text resumed"))
+            self.assertEqual(code, 0, res)
+            self.assertEqual(self.rt("wait", res["session"], "--timeout", 20)[0], 0)
+        with mock.patch.dict(os.environ, {"QUINTET_FAKE_HOME": other}):
+            code, res = self.rt("resume", sid, "--brief", self.brief("@fake text resumed"))
+            self.assertEqual(code, 3, res)
+            self.assertIn("config directory changed", res["reason"])
+            store = state.Store(self.state)
+            meta = store.read(sid)
+            del meta["config_dir"]
+            store.write(sid, meta)
+            code, res = self.rt("resume", sid, "--brief", self.brief("@fake text legacy-resume"))
+            self.assertEqual(code, 0, res)
+            self.assertEqual(self.rt("wait", res["session"], "--timeout", 20)[0], 0)
+
+    def test_resume_rejects_changed_explicit_account(self):
+        first, second = self.cwd("first-account"), self.cwd("second-account")
+        self.write_config("claude", {"vera": {"harness": "pi", "account": first}}, where="global")
+        sid = self.run_to_end("vera", "@fake text start")
+        self.write_config("claude", {"vera": {"harness": "pi", "account": second}}, where="global")
+        code, res = self.rt("resume", sid, "--brief", self.brief("@fake text resumed"))
+        self.assertEqual(code, 3, res)
+        self.assertIn("account binding", res["reason"])
+        self.assertEqual(state.Store(self.state).ids(), [sid])
+
     def test_worker_reads_the_host_account_dir_in_place(self):
         own = os.path.join(self.tmp, "acct-own")
         os.makedirs(own)
@@ -328,13 +427,15 @@ class AccountIsolationTests(core.Base):
         with open(os.path.join(own, "extra.txt"), "w") as f:
             f.write("not-allowlisted")
         self.write_config("claude", {"vera": {"harness": "pi", "account": own}}, where="global")
-        sid = self.run_to_end("vera", "@fake env QUINTET_FAKE_HOME\n@fake ls %s\n@fake read %s"
-                              % (own, os.path.join(own, "auth.json")))
+        with mock.patch.dict(os.environ, {"QUINTET_FAKE_HOME": self.cwd("inherited-account")}):
+            sid = self.run_to_end("vera", "@fake env QUINTET_FAKE_HOME\n@fake ls %s\n@fake read %s"
+                                  % (own, os.path.join(own, "auth.json")))
         t = "\n".join(self.texts(sid))
         self.assertIn("env QUINTET_FAKE_HOME=%s" % os.path.realpath(own), t)
         self.assertIn("extra.txt", t)  # the host directory is not masked or copied
         self.assertNotIn("TOKEN_OWN", t)
-        self.assertEqual(open(os.path.join(own, "auth.json")).read(), '{"own": "TOKEN_OWN"}')
+        with open(os.path.join(own, "auth.json")) as f:
+            self.assertEqual(f.read(), '{"own": "TOKEN_OWN"}')
 
 
 if __name__ == "__main__":

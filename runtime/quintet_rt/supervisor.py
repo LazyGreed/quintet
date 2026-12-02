@@ -7,6 +7,7 @@ import calendar
 import contextlib
 import json
 import os
+import select
 import shutil
 import signal
 import socket
@@ -28,10 +29,8 @@ RAW_CAP = 64 << 20      # bytes of raw provider output kept in raw.jsonl; the re
 RT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def validate_spec(adapter, spec, sid):
-    """Build the adapter's argv/env the way run() will and refuse anything unusable, so a bad spec is a synchronous
-    Blocked (exit 3) at dispatch instead of a crashed background session. Returns (argv, env)."""
-    name = getattr(adapter, "name", "?")
+def _probe_adapter(adapter):
+    name = adapter.name
     try:
         probe = adapter.probe() or {}
     except Blocked:
@@ -42,6 +41,13 @@ def validate_spec(adapter, spec, sid):
         raise Blocked("adapter %s executable was not found" % name)
     if probe.get("usable") is False and probe.get("class") != "auth":
         raise Blocked("adapter %s is not usable: %s" % (name, probe.get("reason") or "unusable"))
+
+
+def validate_spec(adapter, spec, sid, validated_executable=None):
+    """Build launch argv/env and check the executable on dispatch and in the supervisor."""
+    name = adapter.name
+    if validated_executable is None:
+        _probe_adapter(adapter)
     try:
         cred = adapter.credential_spec()
         argv, aenv = adapter.argv_env(spec)
@@ -64,7 +70,10 @@ def validate_spec(adapter, spec, sid):
     exe = argv[0] if os.sep in argv[0] else shutil.which(argv[0], path=env.get("PATH"))
     if not exe or not os.path.isfile(exe) or not os.access(exe, os.X_OK):
         raise Blocked("adapter %s executable %r was not found or is not executable" % (name, argv[0]))
-    return list(argv), env
+    executable = os.path.realpath(exe)
+    if validated_executable is not None and validated_executable != executable:
+        _probe_adapter(adapter)
+    return [os.path.abspath(exe), *argv[1:]], env, executable
 
 
 ACTIVE_GRACE = 30  # seconds a session without a supervisor (or a claim without a session record) still counts as active
@@ -74,7 +83,7 @@ def _claims_dir(common):
     return os.path.join(common, "quintet-rt")
 
 
-def claim_owned(common, sid, store_root, owned):
+def claim_owned(common, sid, store_root, owned, cwd):
     """Record that session sid (in the store at store_root) owns the path patterns on this repository. The claim lives
     in the repository's git common dir (keyed by it, so every state dir / --project of one repository sees the same
     claims). Call under claim_guard."""
@@ -84,7 +93,8 @@ def claim_owned(common, sid, store_root, owned):
     try:
         os.makedirs(d, mode=0o700, exist_ok=True)
         with open(tmp, "w") as f:
-            json.dump({"sid": sid, "store": store_root, "owned": list(owned), "t": time.time()}, f)
+            json.dump({"sid": sid, "store": store_root, "owned": list(owned),
+                       "cwd": os.path.realpath(cwd), "t": time.time()}, f)
         os.replace(tmp, p)
     except OSError as e:
         raise Blocked("cannot record the ownership claim in %s: %s" % (d, e))
@@ -129,10 +139,12 @@ def _read_json(path):
         return None
 
 
-def _owned_conflict(store, sid, owned, common):
-    """Blocked when an --owned pattern overlaps one of another ACTIVE write session on the same repository, in any
-    state dir. Fails closed: a claim whose session record is missing, unreadable or still without a supervisor counts
-    as active for ACTIVE_GRACE seconds. Claims of finished, dead or expired sessions are pruned. Call under claim_guard."""
+def _owned_conflict(store, sid, owned, common, cwd):
+    """Reject overlapping active claims and verify the leases of stale claims before reclaiming them.
+
+    Call under claim_guard while holding the new session's own worktree lease.
+    """
+    cwd = os.path.realpath(cwd)
     cdir = os.path.join(_claims_dir(common), "claims")
     try:
         names = sorted(os.listdir(cdir))
@@ -155,6 +167,9 @@ def _owned_conflict(store, sid, owned, common):
             continue
         other, root = str(c.get("sid")), str(c.get("store"))
         m = _read_json(os.path.join(root, "sessions", other, "session.json")) if state.ID_RE.match(other) else None
+        overlap = next(((a, b) for a in owned for b in c.get("owned") or () if policy.owned_overlap(a, b)), None)
+        if overlap is None:
+            continue
         if m is None:
             active = now - float(c.get("t") or 0) < ACTIVE_GRACE
         elif m.get("status") in events.TERMINAL or m.get("access") != "write":
@@ -165,14 +180,24 @@ def _owned_conflict(store, sid, owned, common):
             except (KeyError, ValueError, TypeError):
                 fresh = True  # an unparseable creation time cannot prove the session is old
             active = store.alive(m) or fresh
-        if not active:
-            release_claim(common, n[:-5])
-            continue
-        for a in owned:
-            for b in c.get("owned") or ():
-                if policy.owned_overlap(a, b):
-                    raise Blocked("--owned %r overlaps %r owned by active session %s; owned paths of concurrent "
-                                  "write sessions must be disjoint" % (a, b, other))
+        if active:
+            a, b = overlap
+            raise Blocked("--owned %r overlaps %r owned by active session %s; owned paths of concurrent "
+                          "write sessions must be disjoint" % (a, b, other))
+        if m and m.get("child_pid") and m.get("status") not in events.TERMINAL and m.get("access") == "write":
+            other_store = state.Store(root)
+            reconcile_one(other_store, other)
+            if other_store.read(other)["status"] not in events.TERMINAL:
+                raise Blocked("cannot confirm cleanup of write session %s before releasing its claim" % other)
+        claimed_cwd = c.get("cwd") or (m or {}).get("cwd")
+        if claimed_cwd and os.path.realpath(claimed_cwd) != cwd:
+            # The harness can hold this lease before it has a recorded child identity.
+            try:
+                fd = _worktree_lease(common, claimed_cwd, other)
+            except Blocked as e:
+                raise Blocked("cannot reclaim overlapping paths from session %s: %s" % (other, e)) from e
+            os.close(fd)
+        release_claim(common, n[:-5])
 
 
 def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, owned=(),
@@ -229,6 +254,9 @@ def _start_session(store, role, binding, cwd, prompt, stream, timeout, owned, re
     permissions = binding.get("permissions") or "role"
     if permissions not in ("role", "bypass"):
         raise Blocked("permissions must be role or bypass, got %r" % (permissions,))
+    problem = policy.binding_problem(adapter, permissions, acct)
+    if problem:
+        raise Blocked(problem)
     if acct and not os.path.isdir(acct):
         raise config.ConfigError("account dir %s does not exist" % acct)
     if acct and policy.inside(acct, cwd):
@@ -242,10 +270,20 @@ def _start_session(store, role, binding, cwd, prompt, stream, timeout, owned, re
     if access == "write":
         gitdir, common, branch = policy.require_linked_worktree(cwd)
         git = {"common": common, "branch": branch}
-    validate_spec(adapter, RunSpec(role=role, access=access, cwd=cwd, prompt=prompt, model=binding["model"],
-                                   effort=binding["effort"], session_id=sid, resume_id=resume_id,
-                                   permissions=permissions, account=acct, owned_paths=tuple(owned),
-                                   timeout=timeout), sid)
+    spec = RunSpec(role=role, access=access, cwd=cwd, prompt=prompt, model=binding["model"],
+                   effort=binding["effort"], session_id=sid, resume_id=resume_id,
+                   permissions=permissions, account=acct, owned_paths=tuple(owned), timeout=timeout)
+    _, env, executable = validate_spec(adapter, spec, sid)
+    config_dir = policy.credential_dir(adapter.credential_spec(), env, acct, cwd)
+    if resume_of:
+        previous = store.read(resume_of)
+        if "config_dir" in previous and previous["config_dir"] != config_dir:
+            raise Blocked("effective harness config directory changed since session %s; restore it to resume" % resume_of)
+    if operation and os.path.isfile(store.path(sid, "session.json")):
+        pending = store.read(sid)
+        if "config_dir" in pending and pending["config_dir"] != config_dir:
+            raise Blocked("pending session %s no longer matches its effective harness config directory" % sid)
+        store.update(sid, validated_executable=executable, config_dir=config_dir)
     guard = claim_guard(git["common"]) if git else contextlib.nullcontext()
     # Close the dispatcher's copies before a fast supervisor can acquire the guard and finish.
     with guard, contextlib.ExitStack() as launch:
@@ -260,16 +298,16 @@ def _start_session(store, role, binding, cwd, prompt, stream, timeout, owned, re
             if stream:
                 lease_fds.append(store.lease("stream-%s-%s" % (role, state.digest(stream)), sid))
                 launch.callback(os.close, lease_fds[-1])
-            _owned_conflict(store, sid, owned, git["common"])
-            claim_owned(git["common"], sid, store.root, owned)
+            _owned_conflict(store, sid, owned, git["common"], cwd)
+            claim_owned(git["common"], sid, store.root, owned, cwd)
         sock_path, _ = notify.sock_path_for(store, sid)
         try:
             meta = {"id": sid, "role": role, "access": access, "stream": stream, "harness": binding["harness"],
                     "model": binding["model"], "effort": binding["effort"], "account": acct,
-                    "permissions": permissions,
+                    "permissions": permissions, "config_dir": config_dir, "validated_executable": executable,
                     "cwd": cwd, "owned_paths": list(owned), "timeout": timeout, "resume_of": resume_of,
                     "resume_id": resume_id, "native_session_id": resume_id, "supervisor": None,
-                    "child_pid": None, "status": "starting", "git": git, "notify_sock": sock_path,
+                    "child_pid": None, "child_token": None, "status": "starting", "git": git, "notify_sock": sock_path,
                     "created_at": events.now(), "started_at": None, "finished_at": None,
                     "operation": operation}
             if not operation or not os.path.isfile(store.path(sid, "session.json")):
@@ -474,14 +512,14 @@ def run(store, sid, notify_fd=None, lease_fds=()):
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, lambda *_: stop.set())
     cancel_ev, reason, result, failure = threading.Event(), None, None, None
-    proc = None
+    proc, t = None, None
     splice = None
     err_thread = None
     violated = False
     try:
         adapter = adapters.get(meta["harness"])
         cred = adapter.credential_spec()
-        red = events.Redactor(policy.credential_values(cred, os.environ, meta.get("account")))
+        red = events.Redactor(policy.credential_values(cred, os.environ, meta.get("account"), meta["cwd"]))
         writer.redactor = emit.redactor = red
         splice = _splice_stderr(red)
         if _stop_requested(store, sid, stop):
@@ -492,7 +530,9 @@ def run(store, sid, notify_fd=None, lease_fds=()):
                            model=meta["model"], effort=meta["effort"], session_id=sid, resume_id=meta["resume_id"],
                            permissions=meta.get("permissions") or "role", account=meta.get("account"),
                            owned_paths=tuple(meta["owned_paths"]), timeout=meta["timeout"])
-            argv, env = validate_spec(adapter, spec, sid)
+            argv, env, _ = validate_spec(adapter, spec, sid, meta.get("validated_executable"))
+            if "config_dir" in meta and meta["config_dir"] != policy.credential_dir(cred, env, spec.account, spec.cwd):
+                raise Blocked("effective harness config directory changed before launching session %s" % sid)
             if _stop_requested(store, sid, stop):
                 reason = "cancelled"
             else:
@@ -501,12 +541,17 @@ def run(store, sid, notify_fd=None, lease_fds=()):
                 err_r, err_w = os.pipe()
                 err_thread = _spawn_file_redactor(err_r, store.path(sid, "harness.stderr"), red)
                 try:
+                    # The harness keeps write leases held if the supervisor dies before reconciliation.
                     proc = subprocess.Popen(list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_w,
                                             env=env, cwd=meta["cwd"], start_new_session=True,
-                                            universal_newlines=True, encoding="utf-8", errors="replace", bufsize=1)
+                                            pass_fds=lease_fds, universal_newlines=True, encoding="utf-8",
+                                            errors="replace", bufsize=1)
                 finally:
                     os.close(err_w)
-                store.update(sid, child_pid=proc.pid)
+                child_token = state.pid_token(proc.pid)
+                store.update(sid, child_pid=proc.pid, child_token=child_token)
+                if child_token is None and proc.poll() is None:
+                    raise Blocked("cannot identify the harness process before sending the prompt")
                 box = {}
 
                 def drive():
@@ -556,6 +601,10 @@ def run(store, sid, notify_fd=None, lease_fds=()):
                 proc.wait(5)
             except subprocess.TimeoutExpired:
                 pass
+            if t is not None:
+                t.join(GRACE)
+            if t is None or not t.is_alive():
+                _close_harness_pipes(proc)
         if err_thread is not None:
             err_thread.join(2)
         if splice is not None:
@@ -572,6 +621,17 @@ def run(store, sid, notify_fd=None, lease_fds=()):
         finally:
             if srv is not None:
                 srv.close()
+
+
+def _close_harness_pipes(proc):
+    # A descendant can keep a pipe open. Closing while another thread is blocked on it can hang.
+    for pipe in (proc.stdin, proc.stdout):
+        if pipe is not None and not pipe.closed:
+            with contextlib.suppress(OSError, ValueError):
+                poller = select.poll()
+                poller.register(pipe, select.POLLHUP | select.POLLERR)
+                if poller.poll(0):
+                    pipe.close()
 
 
 def _request_cancel(adapter, proc):
@@ -668,6 +728,61 @@ def _terminate_locked(store, sid, status, cls, msg):
         pass
 
 
+def _group_alive(pgid):
+    # Orphans can remain as zombies until their new parent reaps them.
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+    for name in entries:
+        if name.isdecimal():
+            try:
+                with open("/proc/%s/stat" % name) as f:
+                    line = f.read()
+                fields = line[line.rindex(")") + 2:].split()
+                if int(fields[2]) == pgid and fields[0] not in ("Z", "X"):
+                    return True
+            except (FileNotFoundError, ProcessLookupError, PermissionError, IndexError, ValueError):
+                continue
+    return False
+
+
+def _reconcile_child(meta):
+    pid, token = meta.get("child_pid"), meta.get("child_token")
+    if type(pid) is not int or pid <= 1:
+        return
+    current = state.pid_token(pid)
+    if current is None:
+        if _group_alive(pid):
+            raise Blocked("session %s has a live process group without a verifiable leader" % meta["id"])
+        return
+    if token is not None and current != token:
+        return
+    if token is None:
+        raise Blocked("session %s still has a child pid but no recorded process identity" % meta["id"])
+    try:
+        if os.getpgid(pid) != pid:
+            raise Blocked("harness of session %s is no longer its process group leader" % meta["id"])
+        if state.pid_token(pid) != token:
+            raise Blocked("harness of session %s exited while checking its process group" % meta["id"])
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError as e:
+        raise Blocked("cannot stop the orphan harness of session %s" % meta["id"]) from e
+    if _group_alive(pid):
+        # Give SIGKILL one short interval to take effect. Keep the claim if the group is still alive.
+        time.sleep(min(GRACE, 0.2))
+        if _group_alive(pid):
+            raise Blocked("orphan harness process group of session %s has not stopped" % meta["id"])
+
+
 def reconcile_one(store, sid):
     """Mark a running/starting session crashed when its supervisor is gone. Returns True if changed."""
     with store.locked(sid):
@@ -680,6 +795,7 @@ def reconcile_one(store, sid):
                 return False  # The task can replay a launch that never recorded a supervisor.
             if time.time() - _age(meta["created_at"]) < ACTIVE_GRACE:
                 return False  # Dispatch has not recorded the supervisor yet.
+        _reconcile_child(meta)
         evs = events.read_events(store.path(sid, "events.jsonl"))
         if evs and evs[-1]["type"] == "session.finished":  # died between journal and session.json
             store.write(sid, dict(meta, status=evs[-1]["status"], finished_at=events.now(),

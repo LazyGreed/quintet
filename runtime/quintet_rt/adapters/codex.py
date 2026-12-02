@@ -5,8 +5,8 @@ initialize + thread/start + thread/resume exchange that made no model call):
   * messages carry no "jsonrpc" field: requests {id, method, params}, responses {id, result} or
     {id, error:{code, message}}, notifications {method, params};
   * handshake: initialize -> `initialized` notification -> thread/start | thread/resume -> turn/start; the
-    thread/start result echoes the effective sandbox and approvalPolicy, and this adapter fails closed unless
-    they equal what was requested (a read role must come back `readOnly` with networkAccess true);
+    thread result echoes the sandbox type and approvalPolicy. Role-mode network access is set in turn/start's
+    sandboxPolicy, since the thread request uses a legacy sandbox string that can resolve to networkAccess false;
   * server-to-client requests (command/file/permission approvals, user input, MCP elicitation, dynamic tool
     calls, token refresh) are always answered with a denial, an empty grant, or a JSON-RPC error;
   * `--strict-config` plus the `--disable` feature list below start cleanly on 0.172.0.
@@ -28,8 +28,7 @@ Hardening (codex-cli 0.172.0, checked against the installed binary):
     = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2`
     is enabled"), and multi_agent / multi_agent_v2 are also `--disable`d. `--strict-config` rejects an unknown key, and
     `codex app-server --strict-config -c agents.enabled=false --print-startup-config` starts cleanly (tested);
-  * check_thread() verifies the thread/start|resume reply: sandbox type, networkAccess true, no writable root
-    beyond the worktree (an empty or missing writableRoots is the live shape: the cwd is implicitly writable),
+  * check_thread() verifies the thread/start|resume reply: sandbox type, no writable root beyond the worktree (an empty or missing writableRoots is the live shape: the cwd is implicitly writable),
     approvalPolicy == "never", approvalsReviewer == "user" (`auto_review` hands approvals to a model subagent), and
     the reported cwd. permissions=bypass requests danger-full-access instead and skips the root check. Any mismatch
     fails closed with class policy_violation before the prompt is sent. Implicit /tmp and $TMPDIR write access is
@@ -53,12 +52,12 @@ import threading
 import time
 
 from . import base
-from .. import events
+from .. import events, policy
 from ..policy import Blocked
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 SANDBOX_BY_ACCESS = {"write": "workspace-write", "read": "read-only"}
-POLICY_TYPE = {"workspace-write": "workspaceWrite", "read-only": "readOnly"}
+POLICY_TYPE = {"workspace-write": "workspaceWrite", "read-only": "readOnly", "danger-full-access": "dangerFullAccess"}
 APPROVAL_POLICY = "never"
 APPROVALS_REVIEWER = "user"
 MIN_VERSION = "0.172.0"
@@ -453,20 +452,24 @@ class _Session:
         if not events.valid_native_id(tid):
             self.fail("unknown", "thread response carried no usable thread id")
         sb = res.get("sandbox")
-        problem = None
-        if not self.adapter.sandbox_matches(sb, sandbox):
-            problem = "sandbox type or network access differs from the request"
+        cwd = res.get("cwd")
+        if self.spec.resume_id is not None and tid != self.spec.resume_id:
+            problem = "returned thread id differs from the requested resume id"
+        elif not isinstance(sb, dict) or sb.get("type") != POLICY_TYPE[sandbox]:
+            problem = "sandbox type differs from the request"
+        elif not isinstance(cwd, str) or not os.path.isabs(cwd) or not _same(cwd, self.spec.cwd):
+            problem = "reported cwd differs from the worktree"
         elif res.get("approvalPolicy") != APPROVAL_POLICY:
             problem = "approval policy is not %r" % APPROVAL_POLICY
         elif res.get("approvalsReviewer") != APPROVALS_REVIEWER:
             problem = "approvals reviewer is not %r" % APPROVALS_REVIEWER
         else:
-            problem = self.roots_problem(res, sb, sandbox)
+            problem = self.roots_problem(sb, sandbox)
         if problem:
             self.fail("policy_violation", "codex did not apply the requested policy (%s); refusing to continue" % problem)
         self.thread_id = tid
 
-    def roots_problem(self, res, sb, sandbox):
+    def roots_problem(self, sb, sandbox):
         """Writable roots must be exactly the worktree (implicit when the list is empty). A read role has none.
         Paths are compared after normalisation, so `/work/../etc` is not `/work`. Bypass does not check roots."""
         if sandbox == "danger-full-access":
@@ -478,9 +481,6 @@ class _Session:
             return "writableRoots is not a list"
         if sandbox == "read-only":
             return "a read-only sandbox reports writable roots" if roots else None
-        cwd = res.get("cwd")
-        if cwd is not None and not _same(cwd, self.spec.cwd):
-            return "reported cwd differs from the worktree"
         for r in roots:
             if not isinstance(r, str) or not os.path.isabs(r) or not _same(r, self.spec.cwd):
                 return "writable root outside the worktree: %s" % str(r)[:120]
@@ -545,7 +545,7 @@ class Adapter(base.Adapter):
             out["reason"] = "codex %s is older than the minimum supported %s (or its version could not be read)" % (
                 out["version"] or "unknown", MIN_VERSION)
         spec = self.credential_spec()
-        p = os.path.join(os.path.expanduser(spec.default_dir), "auth.json")
+        p = os.path.join(policy.credential_dir(spec), "auth.json")
         try:
             out["auth"] = "ok" if os.path.isfile(p) and os.path.getsize(p) > 0 else "missing"
         except OSError:
@@ -559,13 +559,8 @@ class Adapter(base.Adapter):
     def harness_effort_map(self):
         return {e: e for e in EFFORTS}
 
-    def tool_restriction(self, access):
-        # Codex's app-server sandbox (read-only / workspace-write, network on, approvals denied) is verified
-        # through the thread/start response. permissions=bypass asks for danger-full-access instead.
-        return "enforced" if access in SANDBOX_BY_ACCESS else "none"
-
-    def readonly_paths(self):
-        return []
+    def tool_restriction(self, access, permissions="role"):
+        return "enforced" if permissions == "role" and access in SANDBOX_BY_ACCESS else "none"
 
     def argv_env(self, spec):
         if spec.access not in SANDBOX_BY_ACCESS:
@@ -587,7 +582,7 @@ class Adapter(base.Adapter):
     def sandbox_request(self, spec):
         """(sandbox string, turn sandboxPolicy) for role mode or an explicit bypass binding."""
         if getattr(spec, "permissions", "role") == "bypass":
-            return "danger-full-access", {"type": "dangerFullAccess", "networkAccess": True}
+            return "danger-full-access", {"type": "dangerFullAccess"}
         sandbox = SANDBOX_BY_ACCESS.get(spec.access)
         if sandbox is None:
             raise Blocked("unknown access %r" % (spec.access,))
@@ -595,13 +590,6 @@ class Adapter(base.Adapter):
         if sandbox == "workspace-write":
             policy["writableRoots"] = [spec.cwd]
         return sandbox, policy
-
-    def sandbox_matches(self, sb, sandbox):
-        if not isinstance(sb, dict) or sb.get("networkAccess") is not True:
-            return False
-        if sandbox == "danger-full-access":
-            return sb.get("type") == "dangerFullAccess"
-        return sb.get("type") == POLICY_TYPE.get(sandbox)
 
     def drive(self, proc, spec, emit, cancel_event):
         self._session = _Session(self, proc, spec, emit, cancel_event)

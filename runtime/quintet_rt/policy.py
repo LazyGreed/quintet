@@ -178,9 +178,17 @@ def guard_marker(environ=None):
     return None
 
 
-def credential_values(cred, env=(), account=None):
-    """Literal secret strings to redact. Read from the account dir, or the harness default config dir when no
-    account is bound. Values are not logged."""
+def credential_dir(cred, env=None, account=None, cwd=None):
+    """Resolve the harness config directory relative to the worker's cwd."""
+    env = os.environ if env is None else env
+    inherited = env.get(cred.env_var) if cred.env_var else None
+    root = account or inherited or cred.default_dir
+    return os.path.realpath(os.path.join(cwd or os.getcwd(), os.path.expanduser(root))) if root else None
+
+
+def credential_values(cred, env=None, account=None, cwd=None):
+    """Read literal secrets for redaction from the selected account or inherited harness config."""
+    env = os.environ if env is None else env
     out = set()
 
     def leaves(x):
@@ -193,9 +201,7 @@ def credential_values(cred, env=(), account=None):
             for v in x:
                 leaves(v)
 
-    root = account or ""
-    if not root and getattr(cred, "default_dir", None):
-        root = os.path.expanduser(cred.default_dir)
+    root = credential_dir(cred, env, account, cwd)
     if root:
         for name in getattr(cred, "files", ()) or ():
             if "/" in name or name in ("", ".", ".."):
@@ -245,7 +251,15 @@ def owned_overlap(a, b):
     return True  # equal up to the shorter one: one is an ancestor directory of (or equal to) the other
 
 
-def restrictions(role_access, adapter):
+def binding_problem(adapter, permissions, account):
+    if permissions == "bypass" and adapter.capabilities().get("bypass_supported") is False:
+        return "adapter %s does not support permission bypass" % adapter.name
+    if account and not adapter.credential_spec().env_var:
+        return "adapter %s does not support account directory selection" % adapter.name
+    return None
+
+
+def restrictions(role_access, adapter, permissions="role"):
     """What is actually enforced for a role+harness. There is no mount and no network filter."""
     if role_access == "write":
         fs = ("none: the process has the host filesystem; dispatch still requires a linked worktree, "
@@ -253,7 +267,7 @@ def restrictions(role_access, adapter):
               "a home directory or runtime.json")
     else:
         fs = "none: read-only role runs on the host filesystem; cwd must not be the filesystem root or contain a home directory"
-    return {"tool_restriction": adapter.tool_restriction(role_access),
+    return {"tool_restriction": adapter.tool_restriction(role_access, permissions),
             "filesystem_restriction": fs,
             "network_restriction": "none (" + NETWORK_POLICY + ")",
             "advisory": "prompt header states role, access and the no-delegation rule"}

@@ -282,9 +282,10 @@ class PiArgvTests(CommonArgvMixin, unittest.TestCase):
         self.assertTrue(caps["steer"])
         self.assertTrue(caps["resume"])
         self.assertFalse(caps["bypass_supported"])
-        argv, _ = self.a.argv_env(spec(permissions="bypass"))
-        self.assertFalse(any("bypass" in a or "dangerously" in a or "skip-permissions" in a for a in argv))
-        self.assertIn("--tools", argv)
+        with self.assertRaisesRegex(policy.Blocked, "does not support permission bypass"):
+            self.a.argv_env(spec(permissions="bypass"))
+        with self.assertRaisesRegex(policy.Blocked, "expected a native session id"):
+            self.a.argv_env(spec(resume_id="session.jsonl"))
 
 
 class ClaudeEventTests(unittest.TestCase):
@@ -631,6 +632,20 @@ class NumericRobustnessTests(unittest.TestCase):
                  "data": {"sessionId": "pi-sess-123"}}, {"type": "agent_start"}] + list(middle) + [
             {"type": "agent_end", "messages": [], "willRetry": False}, {"type": "agent_settled", "aborted": False}]
 
+    def test_pi_resume_checks_exact_session_before_sending_prompt(self):
+        lines = self.pi_run(self.pi_msg({}))
+        proc = FakeProc([json.dumps(line) for line in lines])
+        result = pi.Adapter().drive(proc, spec(resume_id="pi-sess-123"), Emit(), threading.Event())
+        self.assertEqual([m["type"] for m in proc.stdin.records()], ["get_state", "prompt"])
+        self.assertEqual(result["native_session_id"], "pi-sess-123")
+
+        proc = FakeProc([json.dumps(line) for line in lines])
+        em = Emit()
+        result = pi.Adapter().drive(proc, spec(resume_id="pi-sess"), em, threading.Event())
+        self.assertEqual([m["type"] for m in proc.stdin.records()], ["get_state"])
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual([e["class"] for e in em.of("error")], ["policy_violation"])
+
     def test_pi_infinite_nan_and_huge_usage_is_normalized(self):
         raw = ('{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"hi"}],'
                '"stopReason":"stop","usage":{"input":1e999,"output":1e30,"cacheRead":NaN,"cacheWrite":-3,'
@@ -740,6 +755,10 @@ class RealPipeCancelTests(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+            t.join(5)
+            if not t.is_alive():
+                proc.stdin.close()
+                proc.stdout.close()
         return box.get("res"), em
 
     def test_claude_interrupt_roundtrip(self):

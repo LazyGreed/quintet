@@ -194,11 +194,8 @@ class Adapter(base.Adapter):
     def harness_effort_map(self):
         return {e: e for e in EFFORTS}
 
-    def tool_restriction(self, access):
+    def tool_restriction(self, access, permissions="role"):
         return "enforced"
-
-    def readonly_paths(self):
-        return []
 
     def tools_for(self, access):
         return WRITE_TOOLS if access == "write" else READ_TOOLS

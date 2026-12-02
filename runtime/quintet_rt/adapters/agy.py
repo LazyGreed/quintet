@@ -270,19 +270,15 @@ class Adapter(base.Adapter):
         return out
 
     def credential_spec(self):
-        # No agy config-dir variable is documented. The placeholder is not set unless a binding account asks for it.
-        # GEMINI_API_KEY is inherited with the parent environment and redacted from journals.
-        return base.CredSpec("QUINTET_AGY_HOME", None, (), ("GEMINI_API_KEY",))
+        # agy uses the host login or the inherited Gemini API key. It exposes no config-dir variable.
+        return base.CredSpec(None, None, (), ("GEMINI_API_KEY",))
 
     def harness_effort_map(self):
         return {e: e for e in EFFORTS}
 
-    def tool_restriction(self, access):
+    def tool_restriction(self, access, permissions="role"):
         # --mode plan / permission rules are advisory; there is no enforced agy-side restriction.
-        return "advisory" if access in ("read", "write") else "none"
-
-    def readonly_paths(self):
-        return []
+        return "advisory" if permissions == "role" and access in ("read", "write") else "none"
 
     def settings(self, spec):
         s = {"permissions": {"deny": list(DENY_ALL) + (list(DENY_READ) if spec.access == "read" else [])}}
@@ -291,6 +287,8 @@ class Adapter(base.Adapter):
         return s
 
     def argv_env(self, spec):
+        if spec.account:
+            raise Blocked("adapter agy does not support account directory selection")
         if spec.access not in ("read", "write"):
             raise Blocked("agy adapter: unknown access %r" % (spec.access,))
         if spec.effort is not None and spec.effort not in self.harness_effort_map():

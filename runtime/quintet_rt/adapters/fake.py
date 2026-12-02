@@ -81,7 +81,7 @@ class Adapter(base.Adapter):
     def harness_effort_map(self):
         return {e: e for e in ("low", "medium", "high", "xhigh", "max")}
 
-    def tool_restriction(self, access):
+    def tool_restriction(self, access, permissions="role"):
         return "advisory"
 
     def argv_env(self, spec):

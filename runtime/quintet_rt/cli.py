@@ -174,14 +174,22 @@ def _timeout(a):
 def _plan(cfg, role, cwd, root):
     b = cfg["agents"][role] if cfg else None
     access = config.ACCESS[role]
-    out = {"role": role, "access": access, "route": config.route(cfg, role), "git_policy": policy.GIT_POLICY}
+    permissions = b.get("permissions", "role") if b else "role"
+    out = {"role": role, "access": access, "route": config.route(cfg, role), "git_policy": policy.GIT_POLICY,
+           "permissions": permissions}
     if out["route"] == "native":
-        out["note"] = "same harness as main with no model/effort/account override: use the host's native subagent"
+        out["note"] = "use the host's native subagent with its own permissions"
         return out
     adapter = adapters.get(b["harness"])
     from .adapters.base import RunSpec
     spec = RunSpec(role=role, access=access, cwd=cwd, prompt="", model=b["model"], effort=b["effort"],
-                   permissions=b.get("permissions") or "role", account=b.get("account"))
+                   permissions=permissions, account=b.get("account"))
+    out["binding"] = b
+    problem = policy.binding_problem(adapter, permissions, spec.account)
+    if problem:
+        out["blocked"] = problem
+        return out
+    out["tool_restriction"] = adapter.tool_restriction(access, permissions)
     try:
         argv, aenv = adapter.argv_env(spec)
     except Blocked as e:
@@ -192,15 +200,14 @@ def _plan(cfg, role, cwd, root):
     if b.get("account") and cred.env_var:
         keys.append(cred.env_var)
     keys.extend((aenv or {}).keys())
-    out.update(binding=b, argv=list(argv), prompt_delivery="adapter protocol (stdin); never argv",
+    out.update(argv=list(argv), prompt_delivery="adapter protocol (stdin); never argv",
                env="inherits parent environment", env_keys=sorted(set(keys)),
-               permissions=spec.permissions,
                effort_supported=(b["effort"] is None or b["effort"] in adapter.harness_effort_map()))
     return out
 
 
 def _doctor(project, cfg, srcs, cfg_error):
-    ad, matrix, warnings = {}, [], []
+    ad, matrix, warnings, binding_problems = {}, [], [], {}
     if adapters.fake_enabled():
         warnings.append("TEST MODE: QUINTET_RT_TESTING and QUINTET_RT_FAKE_ADAPTER are set; every harness is the "
                         "scripted fake, NOT a real model. Never use this for real work.")
@@ -214,15 +221,20 @@ def _doctor(project, cfg, srcs, cfg_error):
             ad[h] = {"installed": True, "probe_error": "%s: %s" % (type(e).__name__, e)}
     if cfg:
         for role in config.ROLES:
-            h = cfg["agents"][role]["harness"]
-            row = {"role": role, "harness": h, "route": config.route(cfg, role)}
-            if ad[h].get("installed"):
-                row.update(policy.restrictions(config.ACCESS[role], adapters.get(h)))
+            b = cfg["agents"][role]
+            h, route, permissions = b["harness"], config.route(cfg, role), b["permissions"]
+            row = {"role": role, "harness": h, "route": route, "permissions": permissions}
+            if route == "native":
+                row["tool_restriction"] = "set by host harness"
+            elif ad[h].get("installed") and not ad[h].get("probe_error"):
+                adapter = adapters.get(h)
+                problem = policy.binding_problem(adapter, permissions, b.get("account"))
+                if problem:
+                    row["blocked"] = binding_problems[role] = problem
+                    warnings.append("%s: %s" % (role, problem))
+                else:
+                    row.update(policy.restrictions(config.ACCESS[role], adapter, permissions))
             matrix.append(row)
-            if cfg["agents"][role].get("permissions") == "bypass":
-                caps = ad[h].get("capabilities") or {}
-                if caps.get("bypass_supported") is False:
-                    warnings.append("%s: bypass requested but adapter %s has no permission bypass" % (role, h))
     problems = []
     if cfg_error:
         problems.append("config: %s" % cfg_error)
@@ -232,7 +244,9 @@ def _doctor(project, cfg, srcs, cfg_error):
             continue  # served by the host's native subagent: no adapter involved
         a = ad[h]
         probe = a.get("probe") if isinstance(a.get("probe"), dict) else {}
-        if not a.get("installed"):
+        if role in binding_problems:
+            problems.append("%s: %s" % (role, binding_problems[role]))
+        elif not a.get("installed"):
             problems.append("%s: adapter %s missing (%s)" % (role, h, a.get("reason")))
         elif a.get("probe_error"):
             problems.append("%s: adapter %s probe failed (%s)" % (role, h, a["probe_error"]))
@@ -253,8 +267,12 @@ def _doctor_text(r):
     for h, a in r["adapters"].items():
         L.append("adapter %s: %s" % (h, "installed, probe=%s" % json.dumps(a.get("probe")) if a["installed"] else a["reason"]))
     for m in r["matrix"]:
-        L.append("%s/%s [%s] tool=%s fs=%s net=%s" % (m["role"], m["harness"], m["route"], m.get("tool_restriction"),
-                                                       m.get("filesystem_restriction"), m.get("network_restriction")))
+        line = "%s/%s [%s] permissions=%s" % (m["role"], m["harness"], m["route"], m["permissions"])
+        if "tool_restriction" in m:
+            line += " tool=" + m["tool_restriction"]
+        if "filesystem_restriction" in m:
+            line += " fs=%s net=%s" % (m["filesystem_restriction"], m["network_restriction"])
+        L.append(line)
     L += ["not ready: " + p for p in r["not_ready"]]
     L.append("dispatch_ready: %s" % r["dispatch_ready"])
     return "\n".join(L)
@@ -316,6 +334,8 @@ def run(a, out):
             raise Blocked("session %s has a malformed native session id; refusing to pass it to a harness" % a.id)
         if cfg is None or cfg["agents"][old["role"]]["harness"] != old["harness"]:
             raise UsageError("configured harness for %s no longer matches the session's (%s)" % (old["role"], old["harness"]))
+        if cfg["agents"][old["role"]].get("account") != old.get("account"):
+            raise Blocked("configured account for %s no longer matches the session's account binding" % old["role"])
         prompt = compose_prompt(root, old["role"], old["access"], old["stream"], old["owned_paths"], _brief(a.brief))
         res = _launch(a, store, cfg, old["role"], old["cwd"], prompt, stream=old["stream"],
                       owned=old["owned_paths"], resume_of=a.id, resume_id=old["native_session_id"])

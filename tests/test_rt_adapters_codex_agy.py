@@ -92,7 +92,9 @@ class Harness(unittest.TestCase):
             try:
                 p.wait(5)
             except subprocess.TimeoutExpired:
-                pass
+                continue
+            for pipe in (p.stdin, p.stdout):
+                pipe.close()
 
     def fake_binary(self, name, body="echo '%s 1.2.3'", real=None):
         """An executable `name` on the fake PATH; with `real` it is a symlink to a differently named file."""
@@ -486,20 +488,27 @@ class CodexDriveTests(CodexHarness):
     def test_writable_roots_must_be_the_worktree_only(self):
         for scenario in ("write_roots_extra", "write_roots_traversal", "write_roots_scratch"):
             self.assert_refused(scenario, "write", cwd="/work")
-        self.assert_refused("write_network", "write", cwd="/work")
         self.assert_refused("write_cwd_other", "write", cwd="/work")
         for scenario in ("write_ok", "write_roots_implicit", "write_roots_missing"):
             res, em, sent, _, _ = self.run_codex(scenario, "write", cwd="/work")
             self.assertEqual(res["status"], "completed", scenario)
             self.assertEqual(em.of("error"), [], scenario)
 
-    def test_bypass_requests_danger_full_access_and_network(self):
+    def test_turn_enables_network_after_legacy_workspace_write_start(self):
+        res, em, sent, _, _ = self.run_codex("write_network", access="write")
+        self.assertEqual(res["status"], "completed", em.of("error"))
+        turn = next(m["params"] for m in sent if m.get("method") == "turn/start")
+        self.assertEqual(turn["sandboxPolicy"], {"type": "workspaceWrite", "networkAccess": True,
+                                                 "writableRoots": ["/work"]})
+
+    def test_bypass_requests_danger_full_access(self):
         res, em, sent, _, _ = self.run_codex("bypass_ok", permissions="bypass")
         self.assertEqual(res["status"], "completed", em.of("error"))
         start = [m for m in sent if m.get("method") == "thread/start"][0]["params"]
         turn = [m for m in sent if m.get("method") == "turn/start"][0]["params"]
         self.assertEqual(start["sandbox"], "danger-full-access")
-        self.assertEqual(turn["sandboxPolicy"], {"type": "dangerFullAccess", "networkAccess": True})
+        self.assertEqual(turn["sandboxPolicy"], {"type": "dangerFullAccess"})
+        self.assertEqual(codex.Adapter().tool_restriction("read", "bypass"), "none")
 
     def test_read_role_must_report_no_writable_roots(self):
         self.assert_refused("read_roots")
@@ -531,6 +540,16 @@ class CodexDriveTests(CodexHarness):
         self.assertEqual(self.methods(sent), ["initialize", "initialized", "thread/resume", "turn/start"])
         p = [m for m in sent if m.get("method") == "thread/resume"][0]["params"]
         self.assertEqual((p["threadId"], p["sandbox"], p["approvalPolicy"]), (THREAD, "read-only", "never"))
+        turn = next(m["params"] for m in sent if m.get("method") == "turn/start")
+        self.assertEqual(turn["threadId"], THREAD)
+        self.assertEqual(turn["sandboxPolicy"], {"type": "readOnly", "networkAccess": True})
+
+    def test_resume_rejects_a_different_thread_before_sending_prompt(self):
+        self.assert_refused("resume", resume_id="0194f0aa-0000-7000-8000-000000000002")
+
+    def test_read_and_bypass_require_the_reported_cwd(self):
+        self.assert_refused("read_ok", cwd="/elsewhere")
+        self.assert_refused("bypass_ok", cwd="/elsewhere", permissions="bypass")
 
 
 # ------------------------------------------------------------------------------------------------- agy
@@ -623,9 +642,11 @@ class AgyArgvTests(Harness):
         a = agy.Adapter()
         for access in ("read", "write"):
             self.assertEqual(a.tool_restriction(access), "advisory")
-            self.assertNotEqual(a.tool_restriction(access), "enforced")
+            self.assertEqual(a.tool_restriction(access, "bypass"), "none")
         c = a.credential_spec()
-        self.assertEqual((c.files, tuple(c.api_env), c.default_dir), ((), ("GEMINI_API_KEY",), None))
+        self.assertEqual((c.env_var, c.files, tuple(c.api_env), c.default_dir), (None, (), ("GEMINI_API_KEY",), None))
+        with self.assertRaisesRegex(Blocked, "does not support account directory selection"):
+            self.argv(account="/configured/agy")
         cap = a.capabilities()
         self.assertTrue(cap["interrupt"] and cap["usage"])
         self.assertTrue(cap["resume"])

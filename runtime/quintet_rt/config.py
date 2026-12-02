@@ -92,7 +92,8 @@ def merge(*parts):
                     accounts.append(a)
     if main is None:
         raise ConfigError("a 'main' binding is required in the global or project config")
-    full = {r: agents.get(r) or dict(main, model=None, effort=None, account=None) for r in ROLES}
+    full = {r: agents.get(r) or dict(main, model=None, effort=None, account=None, permissions="role")
+            for r in ROLES}
     out = {"version": 1, "main": main, "agents": full}
     if has_accounts:
         out["accounts"] = accounts
@@ -120,19 +121,6 @@ def _check_project_accounts(part, allowed, where):
         if acct is not None and acct not in allowed:
             raise ConfigError("%s: %s.account %r is not listed in the global config's bindings or 'accounts' allow-list"
                               % (where, name, acct))
-
-
-def account_dirs(cfg):
-    """All distinct non-null account directories referenced anywhere in the effective config."""
-    if not cfg:
-        return []
-    out = []
-    for a in ([cfg.get("main", {}).get("account")]
-              + [b.get("account") for b in (cfg.get("agents") or {}).values()]
-              + list(cfg.get("accounts") or ())):
-        if a and a not in out:
-            out.append(a)
-    return out
 
 
 def config_paths(project, env=None):
@@ -184,4 +172,5 @@ def route(cfg, role):
         return "native"
     b = cfg["agents"][role]
     same = b["harness"] == cfg["main"]["harness"]
-    return "native" if same and b["model"] is None and b["effort"] is None and b["account"] is None else "runtime"
+    overridden = any(b[k] is not None for k in ("model", "effort", "account")) or b.get("permissions") == "bypass"
+    return "native" if same and not overridden else "runtime"
