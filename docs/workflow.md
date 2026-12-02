@@ -86,11 +86,30 @@ VERIFIER: vera-api / vera
 
 ## Dependency graph
 
-In v2, Denia uses one directed acyclic graph (DAG) for two or more
-implementation streams or when a verified stream changes. Edges point from
-provider or writer to dependent or reader. The coordinator records the
-stream `REF` from the observed checkout and keeps the verdict binding
-separate. See the [v2 instructions](../workflows/v2.md).
+A single isolated writer uses `skills/verification/scripts/v2-gate.py verify-stream`
+against the pinned local target (`--base TARGET@SHA`). Keep the emitted `REF`
+and repeat the gate immediately before landing with `--expected-ref REF`.
+For consequential changes, send the first check to Vera and pass her independent
+verdict at landing with `--landing --verdict-file FILE`. The gate checks a clean
+worktree, linear owned commits, the current target, and the reviewed `REF` and
+`BASE`. The fast path skips the plan, DAG gates, and integration branch. The
+recovery ledger starts on failure.
+
+Two or more disjoint independent streams use `v2-gate.py` (`preflight`,
+`verify-stream`, `record-verdict`). Run `preflight` once with
+`--plan`, then require a whole-plan `check-graph.sh ready` pass with empty
+evidence before dispatch. Run one whole-plan `check-graph.sh invalidate`
+before landing. Run combined checks and `check-graph.sh join` after assembly
+on the integration branch. Skip per-stream DAG gates and combined trials.
+Streams with `depends` or `read_depends` use the full DAG path (`ready`,
+`invalidate`, `join`). Edges point from provider or writer to dependent or
+reader. Give each path one writer per plan. Resolve overlapping writes by
+reassigning shared paths to one stream or serializing the work across plans.
+
+The coordinator observes the stream `REF` from the checkout, for example
+with `v2-gate.py verify-stream`. Supply it to `record-verdict` via `--ref` or
+reuse the stream's previously recorded `ref`. The helper records Vera's
+`REF` separately as `verdict_ref`. See the [v2 instructions](../workflows/v2.md).
 
 An independent v2 stream needs no dependency or read fields. For example:
 
@@ -148,12 +167,14 @@ retry and retain the acceptance checks.
 
 ### v2 recovery
 
-The coordinator owns one SQLite ledger per task. Keep it with the plan and
-check evidence at a durable path outside worker checkouts. Record the path and
-original scope IDs in the task's handoff. Initialize the ledger once. The
-per-scope limit defaults to eight, and `init --limit N` pins an override for
-all scopes and subsequent sessions. Eight retries and two consecutive
-unproductive attempts are policy defaults without live validation.
+The coordinator owns one SQLite ledger per task. The first `baseline` records
+an observed failure and pins the retry limit (eight by default) in one
+transaction. `status` is read-only and returns `initialized: false` when the
+file is missing or the schema is empty after an interrupted first transaction.
+Keep the ledger with the plan and check evidence at a durable path outside
+worker checkouts. Record the path and original scope IDs in the handoff. Eight
+retries and two consecutive unproductive attempts are policy defaults without
+live validation.
 
 Use `check-recovery.py` from the verification skill's `scripts` directory.
 The installer copies it for Pi, Claude Code, Antigravity, and Codex. Running
@@ -228,8 +249,7 @@ skill and use the ledger path recorded with the task plan.
 ```sh
 recovery=skills/verification/scripts/check-recovery.py
 ledger=/absolute/path/to/task-evidence/recovery.sqlite3
-"$recovery" --ledger "$ledger" init --limit 8
-"$recovery" --ledger "$ledger" baseline api --failure api:validation \
+"$recovery" --ledger "$ledger" baseline api --limit 8 --failure api:validation \
   --evidence 'Initial validation test failed at api-work@abc123'
 "$recovery" --ledger "$ledger" status api
 "$recovery" --ledger "$ledger" begin api --attempt 1 --kind edit \
