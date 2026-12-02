@@ -37,8 +37,8 @@ claim and link here for the detail. Label meanings are in
 All observations come from one development host: Linux, Python 3.14.10, with
 `bwrap` available. Checks were observed on 2026-11-30 unless another date is given.
 The current Antigravity rules file size sample is dated 2026-12-02, and the
-superseded benchmark sample below is dated 2026-11-29. They are dated samples, not guarantees for other
-hosts or harness versions.
+superseded benchmark sample below is dated 2026-11-29. They are dated samples, not
+guarantees for other hosts or harness versions.
 
 The runtime was built in separate checkouts and then integrated. The ids below
 are the internal stream names and commits of the reviewed code.
@@ -135,7 +135,8 @@ commit `5edbf79`: `./install.sh --no-tui --harness antigravity --scope global
 | `--coordinator agy --felix pi --vera codex` | 13,361 | 10,639 | 0 |
 
 The routed install is now smaller than the native one because it uses the shorter
-routed contract (routed `v3`, see [ADR 0008](adr/0008-v2-low-ceremony.md)).
+routed workflow block (labelled `routed_v3` by `tests/install-e2e.sh`; its heading
+is still `## Workflow v2`, see [ADR 0008](adr/0008-v2-low-ceremony.md)).
 `tests/install-e2e.sh` at `6c85dd9` corroborates both sizes: it printed
 `RULE_BYTES agy native_v2=18316 routed_v3=13361` (project scope, routed case
 `--felix codex --vera pi --iris claude --nora codex`).

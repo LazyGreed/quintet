@@ -148,7 +148,9 @@ installer does these steps:
    `${XDG_DATA_HOME:-~/.local/share}/quintet/runtime` and `.../agents`, for both
    scopes. The launcher is `runtime/quintet-rt`.
 3. It adds a short `## Runtime` routing section to the coordinator's instruction
-   file. All-native choices get no such section.
+   file. With workflow `v2`, it also replaces the full workflow body in that file
+   with the shorter routed workflow block, which keeps the `## Workflow v2`
+   heading. All-native choices get neither change.
 4. It runs `quintet-rt doctor` (read-only, no model calls).
 
 A project-scope install writes nothing runtime-related under `PROJECT/` except
@@ -220,7 +222,8 @@ runtime is missing from .../runtime" if the checkout has no `runtime/` directory
 ### Instruction size limits
 
 The runtime routing section adds text to the coordinator's rules file, and two
-harnesses have hard limits.
+harnesses have hard limits. With workflow `v2`, a routed install also swaps the full
+workflow body for the shorter routed block, so the file can shrink overall.
 
 | Harness | Limit | Check |
 | --- | --- | --- |
