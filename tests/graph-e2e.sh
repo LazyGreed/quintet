@@ -4,6 +4,7 @@ set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 checker="$root/skills/verification/scripts/check-graph.sh"
 readonly_checker="$root/skills/verification/scripts/check-readonly.sh"
+v2_gate="$root/skills/verification/scripts/v2-gate.py"
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
 
@@ -136,6 +137,25 @@ write_evidence() {
 pass_record up "$up_ref" "$up" > "$evidence"
 run_check 0 'GRAPH READY PASS' check ready --stream reader
 run_check 0 'GRAPH INVALIDATE PASS' check invalidate --stream up
+verify_up=("$v2_gate" verify-stream --stream up --base "$base_ref" --plan "$plan" --invalidate)
+run_check 0 'GRAPH INVALIDATE PASS' "${verify_up[@]}" --worktree "$up" --evidence "$evidence"
+
+# Leave the original review binding intact while checking the replacement.
+replacement_up="$tmp/wt-up-replacement"
+git -C "$repo" worktree add -qb wt/up-replacement "$replacement_up" "$up_head"
+printf 'replacement patch\n' >> "$replacement_up/up/result"
+replacement_head="$(commit_all "$replacement_up" 'replace upstream patch')"
+run_check 1 'evidence worktree mismatch' "${verify_up[@]}" --worktree "$replacement_up" --evidence "$evidence"
+pass_record up "wt/up@${up_head:0:7}" "$replacement_up" > "$evidence"
+run_check 1 'evidence REF mismatch' "${verify_up[@]}" --worktree "$replacement_up" --evidence "$evidence"
+pass_record up "wt/up-replacement@$replacement_head" "$replacement_up" > "$evidence"
+run_check 0 'GRAPH INVALIDATE PASS' "${verify_up[@]}" --worktree "$replacement_up" --evidence "$evidence"
+
+# Both input paths resolve from the caller, even when the evidence is copied.
+ln -s -- "$up" "$tmp/up-alias"
+pass_record up "wt/up@${up_head:0:7}" ./up-alias > "$evidence"
+(cd -- "$tmp" && run_check 0 'GRAPH INVALIDATE PASS' "${verify_up[@]}" --worktree './wt up' --evidence ./evidence)
+pass_record up "$up_ref" "$up" > "$evidence"
 run_check 1 'stream not PASS: reader' check ready --stream leaf
 printf 'id: up\nstatus: PASS\nref: %s\n' "$up_ref" > "$evidence"
 run_check 1 'worktree unavailable' check ready --stream reader
@@ -556,10 +576,228 @@ printf 'own patch\n' > "$sub_parent/root-file"
 sub_parent_head="$(commit_all "$sub_parent" 'add owned path')"
 pass_record up "wt/sub-parent@$sub_parent_head" "$sub_parent" > "$evidence"
 run_check 1 'populated or unreadable submodule path is unsupported: dependency' check ready --stream reader
+sub_verify=("$v2_gate" verify-stream --stream up --worktree "$sub_parent" --base "$base_ref" --write root-file)
+run_check 1 'populated or unreadable submodule path is unsupported:' "$v2_gate" preflight --base "$base_ref" \
+  --stream "up:$sub_parent:root-file"
+run_check 1 'populated or unreadable submodule path is unsupported:' "${sub_verify[@]}"
 git -C "$sub_parent" submodule deinit --force -- dependency > /dev/null
 mkdir -p "$sub_parent/dependency"
 run_check 0 'GRAPH READY PASS' check ready --stream reader
+run_check 0 'OWNERSHIP PASS' "${sub_verify[@]}"
+printf 'STREAM up; VERDICT PASS; REF wt/sub-parent@%s; BASE %s; VERIFIED_AGAINST none\n' \
+  "$sub_parent_head" "$base" > "$tmp/sub-verdict"
+sub_land=("${sub_verify[@]}" --landing --expected-ref "wt/sub-parent@$sub_parent_head" --verdict-file "$tmp/sub-verdict")
 printf 'populated without an initialized worktree\n' > "$sub_parent/dependency/data"
 run_check 1 'populated or unreadable submodule path is unsupported: dependency' check ready --stream reader
+run_check 1 'populated or unreadable submodule path is unsupported:' "${sub_land[@]}"
+git -C "$sub_parent" rm -q --cached -- dependency
+run_check 1 'populated or unreadable submodule path is unsupported:' "${sub_land[@]}"
+rm -- "$sub_parent/dependency/data"
+run_check 1 'is not clean' "${sub_land[@]}"
+git -C "$sub_parent" restore --staged -- dependency
+rmdir -- "$sub_parent/dependency"
+ln -s -- "$tmp/missing-submodule" "$sub_parent/dependency"
+run_check 1 'populated or unreadable submodule path is unsupported:' "${sub_land[@]}"
+rm -- "$sub_parent/dependency"
+printf 'file in place of gitlink\n' > "$sub_parent/dependency"
+run_check 1 'populated or unreadable submodule path is unsupported:' "${sub_land[@]}"
+rm -- "$sub_parent/dependency"
+mkdir -- "$sub_parent/dependency"
+run_check 0 '"landing": true' "${sub_land[@]}"
+
+# Independent streams use the v2-gate.py helpers and whole-plan landing gates.
+gate_repo="$tmp/gate-repo"
+gate_wt_a="$tmp/gate-wt-a"
+gate_wt_b="$tmp/gate-wt-b"
+gate_int="$tmp/gate-int"
+gate_plan="$tmp/gate-plan"
+gate_ev="$tmp/gate-ev"
+gate_snap="$tmp/gate-snap"
+new_repo "$gate_repo"
+printf 'a0\n' > "$gate_repo/a.txt"
+printf 'b0\n' > "$gate_repo/b.txt"
+gate_base="$(commit_all "$gate_repo" 'gate base')"
+git -C "$gate_repo" worktree add -q -b wt/ga "$gate_wt_a" "$gate_base"
+git -C "$gate_repo" worktree add -q -b wt/gb "$gate_wt_b" "$gate_base"
+
+# Overlapping writes and dirty worktrees are rejected by preflight.
+run_check 1 'write overlap' "$v2_gate" preflight --base "$gate_base" \
+  --stream "a:$gate_wt_a:src/**,shared.txt" --stream "b:$gate_wt_b:shared.txt"
+printf 'dirty\n' > "$gate_wt_a/untracked.tmp"
+run_check 1 'is not clean' "$v2_gate" preflight --base "$gate_base" \
+  --stream "a:$gate_wt_a:a.txt" --stream "b:$gate_wt_b:b.txt"
+rm -- "$gate_wt_a/untracked.tmp"
+
+# The whole-plan dispatch gate catches a spanning glob overlap that preflight misses.
+: > "$gate_ev"
+run_check 0 '"ok": true' "$v2_gate" preflight --base "$gate_base" --plan "$gate_plan" \
+  --stream "a:$gate_wt_a:src/**.py" --stream "b:$gate_wt_b:src/sub/file.py"
+run_check 1 'write/write overlap: a and b (src/**.py vs src/sub/file.py)' "$checker" ready \
+  --plan "$gate_plan" --base-ref "main@$gate_base" --repo "$gate_repo" "$gate_ev"
+
+# A clean, disjoint plan from worker briefs passes both checks before dispatch.
+cat > "$tmp/gate-brief-a" <<EOF
+WORKFLOW: v2  STREAM a  CHECKOUT $gate_wt_a (wt/ga)
+WRITE OWNERSHIP: a.txt
+EOF
+cat > "$tmp/gate-brief-b" <<EOF
+STREAM: b
+CHECKOUT: $gate_wt_b (wt/gb)
+WRITE OWNERSHIP: b.txt
+EOF
+run_check 0 '"ok": true' "$v2_gate" preflight --base "main@$gate_base" --plan "$gate_plan" \
+  --brief "$tmp/gate-brief-a" --brief "$tmp/gate-brief-b"
+run_check 0 'GRAPH READY PASS' "$checker" ready \
+  --plan "$gate_plan" --base-ref "main@$gate_base" --repo "$gate_repo" "$gate_ev"
+
+# Felix commits on wt/ga and wt/gb; verify-stream harvests bindings + checks ownership + readonly snapshot.
+printf 'a1\n' > "$gate_wt_a/a.txt"
+ga_head="$(commit_all "$gate_wt_a" 'update a')"
+printf 'b1\n' > "$gate_wt_b/b.txt"
+gb_head="$(commit_all "$gate_wt_b" 'update b')"
+"$readonly_checker" snapshot "$gate_wt_b" > "$gate_snap"
+
+"$v2_gate" verify-stream --stream a --worktree "$gate_wt_a" --base "$gate_base" --plan "$gate_plan" \
+  --readonly-snapshot "$gate_snap" --readonly-repo "$gate_wt_b" > "$tmp/gate-vs-a.json"
+python3 - "$tmp/gate-vs-a.json" "$ga_head" "$gate_base" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] and d["ref"] == "wt/ga@" + sys.argv[2] and d["base"] == sys.argv[3]
+assert "READONLY_OK" in d["readonly"]
+assert "REF: wt/ga@" + sys.argv[2] in d["vera_bindings"]
+assert "status:" not in d["vera_bindings"]
+PY
+"$v2_gate" verify-stream --stream b --worktree "$gate_wt_b" --base "$gate_base" --plan "$gate_plan" > "$tmp/gate-vs-b.json"
+
+# record-verdict requires a ref observed independently of Vera's verdict.
+run_check 2 'expected exactly one STREAM a verdict line' "$v2_gate" record-verdict \
+  --evidence "$gate_ev" --stream a --worktree "$gate_wt_a" --verdict-text "looks good to me"
+"$v2_gate" record-verdict --evidence "$gate_ev" --stream b --worktree "$gate_wt_b" \
+  --ref "wt/gb@$gb_head" \
+  --verdict-text "STREAM b; VERDICT PASS; REF wt/gb@$gb_head; BASE $gate_base; VERIFIED_AGAINST none" > /dev/null
+gate_verdict_a="STREAM a; VERDICT PASS; REF wt/ga@$ga_head; BASE $gate_base; VERIFIED_AGAINST none; ACCEPT ok"
+cp -- "$gate_ev" "$tmp/gate-ev-before"
+run_check 2 'stream a has no --ref and no prior ref' "$v2_gate" record-verdict \
+  --evidence "$gate_ev" --stream a --worktree "$gate_wt_a" --verdict-text "$gate_verdict_a"
+cmp -s -- "$gate_ev" "$tmp/gate-ev-before" || fail 'missing observed ref modified evidence'
+"$v2_gate" record-verdict --evidence "$gate_ev" --stream a --worktree "$gate_wt_a" \
+  --ref "wt/ga@$ga_head" --verdict-text "PASS: ok
+$gate_verdict_a" > /dev/null
+
+# Reusing a recorded ref preserves the checkout binding when Vera's ref is stale.
+"$v2_gate" record-verdict --evidence "$gate_ev" --stream a \
+  --verdict-text "STREAM a; VERDICT PASS; REF wt/ga@$gate_base; BASE $gate_base; VERIFIED_AGAINST none" > /dev/null
+run_check 1 'stream a verdict REF mismatch' "$checker" invalidate \
+  --plan "$gate_plan" --base-ref "main@$gate_base" "$gate_ev"
+"$v2_gate" record-verdict --evidence "$gate_ev" --stream a --verdict-text "$gate_verdict_a" > /dev/null
+run_check 0 'GRAPH INVALIDATE PASS' "$checker" invalidate --plan "$gate_plan" --base-ref "main@$gate_base" "$gate_ev"
+
+# Join via check-graph.sh using record-verdict --combined.
+git -C "$gate_repo" worktree add -q -b integration/gate "$gate_int" "$gate_base"
+git -C "$gate_int" merge -q --ff-only "$ga_head"
+git -C "$gate_int" merge -q --no-ff -m 'join b' "$gb_head"
+gate_int_head="$(git -C "$gate_int" rev-parse HEAD)"
+"$v2_gate" record-verdict --evidence "$gate_ev" --combined \
+  --verdict-text "JOIN; VERDICT PASS; INTEGRATION_REF integration/gate@$gate_int_head; BASE $gate_base; INPUT_REFS a=wt/ga@$ga_head,b=wt/gb@$gb_head" > /dev/null
+"$checker" join --plan "$gate_plan" --base-ref "main@$gate_base" \
+  --integration-ref "integration/gate@$gate_int_head" --integration-worktree "$gate_int" "$gate_ev" | grep -Fxq 'GRAPH JOIN PASS'
+
+# The single-stream path uses the same checks before review and before landing.
+single_review=("$v2_gate" verify-stream --stream a --worktree "$gate_wt_a" --write a.txt)
+single_base="main@${gate_base:0:7}"
+run_check 0 'OWNERSHIP PASS' "${single_review[@]}" --base "$single_base"
+single_ref="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["ref"])' "$tmp/out")"
+[[ "$single_ref" == "wt/ga@$ga_head" ]] || fail 'review emitted the wrong stream ref'
+single_verdict="$tmp/single-verdict"
+printf 'STREAM a; VERDICT PASS; REF wt/ga@%s; BASE %s; VERIFIED_AGAINST none\n' \
+  "${ga_head:0:7}" "${gate_base:0:7}" > "$single_verdict"
+single_land=("${single_review[@]}" --landing --expected-ref "$single_ref" --verdict-file "$single_verdict")
+run_check 0 '"landing": true' "${single_land[@]}" --base "$single_base"
+run_check 0 '"landing": false' "${single_review[@]}" --base "$single_base" --expected-ref "$single_ref"
+run_check 2 '--expected-ref requires --base TARGET@SHA' "${single_land[@]}" --base "$gate_base"
+run_check 2 '--landing requires --base TARGET@SHA' "${single_review[@]}" --base "$single_base" --landing
+run_check 2 '--verdict-file requires --landing' "${single_review[@]}" --base "$single_base" \
+  --verdict-file "$single_verdict"
+run_check 2 'expected exactly one STREAM a verdict line' "${single_land[@]}" --base "$single_base" --verdict-file - <<'EOF'
+Vera says this looks good.
+EOF
+run_check 2 'nonempty stream' "${single_land[@]}" --base "$single_base" --allow-empty
+
+printf 'STREAM a; VERDICT FAIL; REF %s; BASE %s; VERIFIED_AGAINST none\n' "$single_ref" "$gate_base" > "$tmp/fail-verdict"
+run_check 1 'landing requires PASS' "${single_land[@]}" --base "$single_base" --verdict-file "$tmp/fail-verdict"
+printf 'STREAM a; VERDICT PASS; REF %s; BASE %s; VERIFIED_AGAINST b=wt/gb@%s\n' \
+  "$single_ref" "$gate_base" "$gb_head" > "$tmp/upstream-verdict"
+run_check 1 'landing requires VERIFIED_AGAINST none' "${single_land[@]}" --base "$single_base" \
+  --verdict-file "$tmp/upstream-verdict"
+run_check 1 'verdict REF mismatch' "${single_land[@]}" --base "$single_base" --verdict-file - <<EOF
+STREAM a; VERDICT PASS; REF wt/ga@$gate_base; BASE $gate_base; VERIFIED_AGAINST none
+EOF
+
+# A clean status is insufficient when a local index flag conceals edits.
+for flag in assume-unchanged skip-worktree; do
+  git -C "$gate_wt_a" update-index "--$flag" -- a.txt
+  printf 'concealed mutation\n' > "$gate_wt_a/a.txt"
+  [[ -z "$(git -C "$gate_wt_a" status --porcelain)" ]] || fail "$flag fixture is visible"
+  run_check 1 'assume-unchanged or skip-worktree' "$v2_gate" preflight --base "$single_base" \
+    --stream "a:$gate_wt_a:a.txt"
+  run_check 1 'assume-unchanged or skip-worktree' "${single_review[@]}" --base "$single_base"
+  run_check 1 'assume-unchanged or skip-worktree' "${single_land[@]}" --base "$single_base"
+  git -C "$gate_wt_a" update-index "--no-$flag" -- a.txt
+  git -C "$gate_wt_a" restore -- a.txt
+done
+printf 'post-review mutation\n' > "$gate_wt_a/a.txt"
+run_check 1 'is not clean' "${single_land[@]}" --base "$single_base"
+git -C "$gate_wt_a" add -- a.txt
+run_check 1 'is not clean' "${single_land[@]}" --base "$single_base"
+git -C "$gate_wt_a" restore --staged --worktree -- a.txt
+printf 'post-review untracked file\n' > "$gate_wt_a/stray"
+run_check 1 'is not clean' "${single_land[@]}" --base "$single_base"
+rm -- "$gate_wt_a/stray"
+
+git -C "$gate_wt_a" switch -qc wt/alias
+run_check 1 'worktree REF mismatch' "${single_land[@]}" --base "$single_base"
+git -C "$gate_wt_a" switch -q wt/ga
+git -C "$gate_wt_a" commit -q --allow-empty -m 'post-review commit'
+late_stream_head="$(git -C "$gate_wt_a" rev-parse HEAD)"
+run_check 1 'worktree REF mismatch' "${single_land[@]}" --base "$single_base"
+git -C "$gate_wt_a" reset -q --hard "$ga_head"
+
+# Intermediate ownership and topology matter even when the final diff is allowed.
+printf 'out-of-scope edit\n' > "$gate_wt_a/b.txt"
+commit_all "$gate_wt_a" 'touch unowned path' > /dev/null
+git -C "$gate_wt_a" restore --source "$ga_head" -- b.txt
+commit_all "$gate_wt_a" 'restore unowned path' > /dev/null
+run_check 1 'ownership check failed at commit' "${single_review[@]}" --base "$single_base"
+git -C "$gate_wt_a" reset -q --hard "$ga_head"
+git -C "$gate_wt_a" merge -q --no-ff -m 'merge otherwise owned patch' "$gb_head"
+run_check 1 'requires linear commits above BASE' "${single_review[@]}" --base "$single_base" --write b.txt
+git -C "$gate_wt_a" reset -q --hard "$ga_head"
+run_check 0 '"landing": true' "${single_land[@]}" --base "$single_base"
+
+printf 'move the target\n' > "$gate_repo/new-target"
+new_gate_base="$(commit_all "$gate_repo" 'advance target after review')"
+run_check 1 'base ref stale' "$v2_gate" preflight --base "$single_base" --stream "a:$gate_wt_a:a.txt"
+run_check 1 'base ref stale' "${single_review[@]}" --base "$single_base"
+run_check 1 'base ref stale' "${single_land[@]}" --base "$single_base"
+run_check 1 'verdict BASE mismatch' "${single_land[@]}" --base "main@$new_gate_base"
+git -C "$gate_repo" reset -q --hard "$gate_base"
+
+# Move a ref after the scans, when verify-stream gathers its diff stat.
+mkdir "$tmp/late-git"
+cat > "$tmp/late-git/git" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$*" == *' diff --stat '* ]]; then
+  "$real_git" -C "$gate_test_repo" update-ref "$gate_test_ref" "$gate_test_tip"
+fi
+exec "$real_git" "$@"
+EOF
+chmod +x "$tmp/late-git/git"
+late_env=(env "PATH=$tmp/late-git:$PATH" "real_git=$(command -v git)" "gate_test_repo=$gate_repo")
+run_check 1 'worktree REF changed during checks' "${late_env[@]}" gate_test_ref=refs/heads/wt/ga \
+  "gate_test_tip=$late_stream_head" "${single_land[@]}" --base "$single_base"
+git -C "$gate_repo" update-ref refs/heads/wt/ga "$ga_head" "$late_stream_head"
+run_check 1 'base ref stale' "${late_env[@]}" gate_test_ref=refs/heads/main \
+  "gate_test_tip=$new_gate_base" "${single_land[@]}" --base "$single_base"
 
 printf 'graph E2E PASS\n'

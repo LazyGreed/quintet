@@ -36,6 +36,10 @@ evidence is stale, assigns re-verification, and owns the revision-bound join. Se
 Use direct messages for API contracts, blockers, dependency changes and review findings.
 Include the stream, path or ref, verified fact and next action.
 
+When native peer transport is available in `v2`, Felix may send a review-ready handoff
+with `STREAM`, `REF`, `BASE` and `CHECKS` directly to the assigned Vera. Vera may send
+actionable `FINDINGS` back to Felix with the `STREAM` and `REF`.
+
 ```text
 STREAM: api
 TO: felix-ui
