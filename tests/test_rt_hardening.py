@@ -351,6 +351,16 @@ class LaunchValidationTests(core.Base):
             self.assertEqual((code, plan["permissions"], plan["tool_restriction"]), (0, "bypass", "none"))
 
 
+class GroupLivenessTests(unittest.TestCase):
+    def test_zombie_leader_with_remaining_threads_keeps_group_alive(self):
+        for threads, expected in ((2, True), (1, False)):
+            with self.subTest(threads=threads):
+                record = f"200 (worker) Z 1 200 200 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0\n"
+                with mock.patch.object(os, "killpg"), mock.patch.object(os, "listdir", return_value=["200"]), \
+                        mock.patch("builtins.open", mock.mock_open(read_data=record)):
+                    self.assertEqual(supervisor._group_alive(200), expected)
+
+
 class OrphanRecoveryTests(unittest.TestCase):
     def setUp(self):
         self.meta = {"id": "session", "child_pid": 200, "child_token": "original-token"}
