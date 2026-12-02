@@ -70,7 +70,7 @@ def test_dual_project(root: Path):
     session = Session(root)
     session.expect(b'(*) v2  Dependency graph')
     # Toggle Claude (Pi selected initially); select Project; edit project path.
-    session.send(ARROW_DOWN + SPACE + ARROW_DOWN * 3 + ENTER + ARROW_DOWN + ENTER)
+    session.send(ARROW_DOWN + SPACE + ARROW_DOWN * 4 + ENTER + ARROW_DOWN + ENTER)
     session.expect(b'Project directory [')
     session.send(str(project).encode() + ENTER)
     # Select v1 and leave the default web access enabled, then review.
@@ -103,11 +103,11 @@ def test_antigravity_project(root: Path):
     project.mkdir()
     session = Session(root)
     session.expect(b'QUINTET  /  INSTALL')
-    # Deselect Pi (focus 0), select Antigravity CLI (focus 2), select Project (focus 4), edit project path (focus 5).
-    session.send(SPACE + ARROW_DOWN * 2 + SPACE + ARROW_DOWN * 2 + ENTER + ARROW_DOWN + ENTER)
+    # Deselect Pi (focus 0), select Antigravity CLI (focus 2), select Project (focus 5), edit project path (focus 6).
+    session.send(SPACE + ARROW_DOWN * 2 + SPACE + ARROW_DOWN * 3 + ENTER + ARROW_DOWN + ENTER)
     session.expect(b'Project directory [')
     session.send(str(project).encode() + ENTER)
-    # Walk to Review (focus 9) with the default workflow.
+    # Walk to Review (focus 10) with the default workflow.
     session.send(ARROW_DOWN * 4 + ENTER)
     session.expect(b'QUINTET  /  REVIEW')
     session.expect(b'Harness   antigravity')
@@ -131,7 +131,7 @@ def test_global_full(root: Path):
         root, '--tui', '--harness', 'pi', '--scope', 'global', '--workflow', 'v1', '--no-web'
     )
     session.expect(b'(*) v1  Coordinator-sequenced handoffs')
-    session.send(ARROW_DOWN * 9 + ENTER)
+    session.send(ARROW_DOWN * 10 + ENTER)
     session.expect(b'QUINTET  /  REVIEW')
     session.expect(b'Scope     global')
     session.expect(b'Workflow  v1')
@@ -161,8 +161,8 @@ def test_web_disabled(root: Path, *, explicit: bool):
     initial = b'[ ]' if explicit else b'[x]'
     assert initial + b' Web search and fetch' in session.read_buffer
     if not explicit:
-        session.send(ARROW_DOWN * 8 + SPACE)
-    session.send(b'j' * (9 if explicit else 1) + ENTER)
+        session.send(ARROW_DOWN * 9 + SPACE)
+    session.send(b'j' * (10 if explicit else 1) + ENTER)
     session.expect(b'QUINTET  /  REVIEW')
     session.expect(b'Web       disabled')
     session.send(ENTER)
@@ -186,7 +186,7 @@ def test_legacy_archive_review(root: Path):
     )
     session = Session(root, '--tui', '--harness', 'antigravity', '--scope', 'global', '--no-web')
     session.expect(b'Cancel')
-    session.send(ARROW_DOWN * 9 + ENTER)
+    session.send(ARROW_DOWN * 10 + ENTER)
     session.expect(b'QUINTET  /  REVIEW')
     session.expect(b'Archive the previous Antigravity plugin under ~/.gemini/config/quintet-backups.')
     session.expect(b'Carry user rules into the new plugin before archiving.')
@@ -216,7 +216,7 @@ def test_rule_relocation_review(root: Path):
     backups = project / '.quintet-rule-backups'
     session = Session(project, '--tui', *args)
     session.expect(b'Cancel')
-    session.send(ARROW_DOWN * 9 + ENTER)
+    session.send(ARROW_DOWN * 10 + ENTER)
     session.expect(b'QUINTET  /  REVIEW')
     session.expect(b'Planned   0 file writes')
     session.expect(b'Old rule backups to relocate: 1 (outside rule discovery).')
@@ -260,7 +260,7 @@ def test_runtime_routing(root: Path):
     session.send(ESC)
     session.expect(b'Runtime routing: configured')
     assert not (project / '.quintet').exists()  # the preview writes nothing
-    session.send(ARROW_DOWN * 9 + ENTER)
+    session.send(ARROW_DOWN * 10 + ENTER)
     session.expect(b'QUINTET  /  REVIEW')
     session.expect(b'Routing')
     session.expect(b'ROUTING felix harness=claude model=opus effort=high route=runtime access=write')
@@ -279,6 +279,30 @@ def test_runtime_routing(root: Path):
     assert sorted(p.name for p in (project / '.quintet').rglob('*')) == ['runtime.json'], list((project / '.quintet').rglob('*'))
     assert not list(project.rglob('quintet-rt')) and not list(project.rglob('quintet_rt'))
     assert 'quintet-rt plan <role>' in (project / 'AGENTS.md').read_text()
+
+
+def test_codex_project(root: Path):
+    """Codex is a fourth harness checkbox and installs only the Codex project tree."""
+    project = root / 'codex-tui'
+    project.mkdir()
+    session = Session(root)
+    session.expect(b'QUINTET  /  INSTALL')
+    # Deselect Pi (focus 0), select Codex (focus 3), select Project (focus 5), edit the path (focus 6).
+    session.send(SPACE + ARROW_DOWN * 3 + SPACE + ARROW_DOWN * 2 + ENTER + ARROW_DOWN + ENTER)
+    session.expect(b'Project directory [')
+    session.send(str(project).encode() + ENTER)
+    session.send(ARROW_DOWN * 4 + ENTER)
+    session.expect(b'QUINTET  /  REVIEW')
+    session.expect(b'Harness   codex')
+    session.expect(b'Scope     project')
+    session.send(ENTER)
+    session.expect(b'DONE')
+    session.finish()
+    assert (project / '.codex/agents/felix.toml').is_file()
+    assert (project / '.agents/skills/verification/SKILL.md').is_file()
+    assert not (project / '.pi').exists()
+    assert not (project / '.claude').exists()
+    assert not (project / '.agents/agents').exists()
 
 
 def test_runtime_only_flags_refused(root: Path):
@@ -304,7 +328,7 @@ def test_runtime_all_native_default(root: Path):
     session.read_buffer = b''  # drop the first draw so only the redraw after Esc can match
     session.send(ESC)
     session.expect(b'Runtime routing: all native')
-    session.send(ARROW_DOWN * 9 + ENTER)
+    session.send(ARROW_DOWN * 10 + ENTER)
     session.expect(b'QUINTET  /  REVIEW')
     session.send(ENTER)
     session.expect(b'DONE')
@@ -375,6 +399,7 @@ else:
         test_global_full(root)
         test_dual_project(root)
         test_antigravity_project(root)
+        test_codex_project(root)
         test_legacy_archive_review(root)
         test_rule_relocation_review(root)
         test_runtime_routing(root)
