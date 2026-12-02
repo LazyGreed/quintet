@@ -1,8 +1,8 @@
 # 0002. Role permissions come from a bubblewrap sandbox that fails closed
 
-## Status
-
-Accepted, 2026-11-29.
+| Status | Date | Area | Index |
+| --- | --- | --- | --- |
+| Accepted | 2026-11-29 | Runtime (`quintet-rt`) | [Decision records](README.md) |
 
 ## Context
 

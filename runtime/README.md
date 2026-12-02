@@ -5,19 +5,36 @@ than the coordinator's, inside a bubblewrap sandbox, and records what it did as
 normalized events. This page is the operator guide: how to install it, configure
 routing and run sessions.
 
-**TL;DR**
-
-- It is optional. Roles that stay on the coordinator's harness with no model, effort
-  or account override remain native subagents and do not use it.
-- It needs Linux and `bwrap`. If the sandbox cannot be built, `dispatch` and `doctor`
-  exit 3 (`BLOCKED`). There is no unsandboxed mode.
-- No live session has run on the final code, live `agy` is `BLOCKED`, resume is
-  unsupported on real adapters, and the network is not enforced. See
-  [Status and evidence](../docs/status.md) and
-  [Runtime limitations](../docs/runtime-limitations.md).
+> [!NOTE]
+> **TL;DR**
+>
+> - It is optional. Roles that stay on the coordinator's harness with no model, effort
+>   or account override remain native subagents and do not use it.
+> - It needs Linux and `bwrap`. If the sandbox cannot be built, `dispatch` and `doctor`
+>   exit 3 (`BLOCKED`). There is no unsandboxed mode.
+> - No live session has run on the final code, live `agy` is `BLOCKED`, resume is
+>   unsupported on real adapters, and the network is not enforced. See
+>   [Status and evidence](../docs/status.md) and
+>   [Runtime limitations](../docs/runtime-limitations.md).
 
 It is Python 3 standard library only and has no daemon. Each session gets one detached
 supervisor process, and every command is a short process that reads the state directory.
+
+**Contents**
+
+- [Requirements](#requirements)
+- [Install](#install)
+- [Configuration: runtime.json (version 1)](#configuration-runtimejson-version-1)
+  - [Routing: native or runtime](#routing-native-or-runtime)
+- [Commands](#commands)
+  - [Exit codes](#exit-codes)
+  - [Typical flow](#typical-flow)
+  - [V3 task orchestration](#v3-task-orchestration)
+  - [Leases and ownership claims](#leases-and-ownership-claims)
+- [Session states and errors](#session-states-and-errors)
+- [Environment](#environment)
+- [Limits](#limits)
+- [Related](#related)
 
 ## Requirements
 
@@ -92,11 +109,12 @@ Unknown keys anywhere are rejected, and the config is read-only to workers.
   account.
 - If neither file exists, everything is native.
 
-A write role (Felix) cannot be dispatched with a working directory that contains
-either config path, because configs are operator-owned. `quintet-rt` refuses. A
-project `runtime.json` therefore cannot serve Felix when his working directory is the
-project or a parent. Use a separate worktree outside the project, or the global file.
-Read-only roles are not affected.
+> [!IMPORTANT]
+> A write role (Felix) cannot be dispatched with a working directory that contains
+> either config path, because configs are operator-owned. `quintet-rt` refuses. A
+> project `runtime.json` therefore cannot serve Felix when his working directory is the
+> project or a parent. Use a separate worktree outside the project, or the global file.
+> Read-only roles are not affected.
 
 ### Routing: native or runtime
 

@@ -1,8 +1,8 @@
 # 0008. Low-ceremony adaptive Workflow v2
 
-## Status
-
-Accepted, 2026-12-01.
+| Status | Date | Area | Index |
+| --- | --- | --- | --- |
+| Accepted | 2026-12-01 | Workflow v2 | [Decision records](README.md) |
 
 ## Context
 

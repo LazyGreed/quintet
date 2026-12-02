@@ -1,4 +1,18 @@
+<div align="center">
+
 # Quintet
+
+**A coordinator and four worker roles that run coding tasks through native subagents.**
+
+<a href="docs/install.md"><img alt="Harnesses: Pi, Claude Code, Antigravity, Codex" src="https://img.shields.io/badge/harnesses-Pi%20%7C%20Claude%20Code%20%7C%20Antigravity%20%7C%20Codex-informational"></a>
+<a href="docs/workflow.md"><img alt="Default workflow: v2" src="https://img.shields.io/badge/default%20workflow-v2-informational"></a>
+<a href="docs/runtime-limitations.md"><img alt="Runtime: experimental" src="https://img.shields.io/badge/runtime-experimental-orange"></a>
+<a href="docs/runtime-compatibility.md"><img alt="Runtime platform: Linux with bwrap" src="https://img.shields.io/badge/runtime%20platform-Linux%20%2B%20bwrap-lightgrey"></a>
+<a href="docs/adr/0001-stdlib-python-no-daemon.md"><img alt="Runtime: Python 3 standard library only" src="https://img.shields.io/badge/runtime-Python%203%20stdlib-blue"></a>
+
+[Quickstart](docs/quickstart.md) · [Install](#install) · [Workflows](#choose-a-workflow) · [Runtime](#optional-heterogeneous-runtime) · [Docs](docs/README.md)
+
+</div>
 
 Quintet is a coordinator and four worker roles that run coding tasks through native
 subagents in Pi, Claude Code, Antigravity CLI and Codex. It is for people who already use
@@ -7,8 +21,7 @@ is not a hosted service, and it does not replace your harness or its model setti
 
 ## Status
 
-> **Warning**
->
+> [!WARNING]
 > - Native-only use (the default) is covered by the offline tests: installers, terminal
 >   UI and ownership gates. **NOT RUN:** Pi native-only byte-compatibility with the
 >   pre-runtime installer ([status](docs/status.md)).
@@ -38,16 +51,20 @@ prerequisites and rollback are in [Install Quintet](docs/install.md).
 
 ### First task in five minutes
 
-```sh
-./install.sh --harness claude --scope global --workflow v2 --no-tui --dry-run
-```
+1. Preview the install:
 
-Expected output: a `WORKFLOW v2` line, one `WRITE <path>` line per file the installer
-would write, the web and model notes, and `DONE`. No file is written. Rerun without
-`--dry-run`, restart Claude Code, then describe a small task with a runnable check. The
-coordinator states one acceptance condition, Felix implements, Vera reviews consequential
-diffs, and the final message starts with `DONE`, `PARTIAL` or `BLOCKED`. See the
-[quickstart](docs/quickstart.md).
+   ```sh
+   ./install.sh --harness claude --scope global --workflow v2 --no-tui --dry-run
+   ```
+
+   Expected output: a `WORKFLOW v2` line, one `WRITE <path>` line per file the installer
+   would write, the web and model notes, and `DONE`. No file is written.
+2. Rerun without `--dry-run`, then restart Claude Code.
+3. Describe a small task with a runnable check. The coordinator states one acceptance
+   condition, Felix implements, Vera reviews consequential diffs, and the final message
+   starts with `DONE`, `PARTIAL` or `BLOCKED`.
+
+See the [quickstart](docs/quickstart.md).
 
 ## How it works
 
@@ -94,15 +111,19 @@ Details: [Workflow](docs/workflow.md) and [Model guide](docs/model-guide.md).
 By default every role is a native subagent of the coordinator's harness. The runtime,
 `quintet-rt`, lets a role run on a different harness, model, effort or account (for
 example, Claude Code coordinating with Felix on Pi) inside a sandbox that fails closed.
-Read [Runtime limitations](docs/runtime-limitations.md) first, then the
-[runtime guide](runtime/README.md).
+
+> [!IMPORTANT]
+> Read [Runtime limitations](docs/runtime-limitations.md) first, then the
+> [runtime guide](runtime/README.md).
 
 ## Limitations and security
 
-The sandbox enforces filesystem scope only. The network is shared, and a worker can read
-its own harness credentials. Read-only roles use native tool controls that are advisory
-or unverified on some harnesses, and path ownership is advisory inside a session. See
-[Runtime limitations](docs/runtime-limitations.md),
+> [!CAUTION]
+> The sandbox enforces filesystem scope only. The network is shared, and a worker can read
+> its own harness credentials. Read-only roles use native tool controls that are advisory
+> or unverified on some harnesses, and path ownership is advisory inside a session.
+
+See [Runtime limitations](docs/runtime-limitations.md),
 [Runtime security](docs/runtime-security.md) and
 [Read-only verification](docs/read-only-verification.md).
 
@@ -127,4 +148,6 @@ benchmark are opt-in and spend a shared budget. See
 - [Shared contract](AGENTS.md), [worker profiles](agents/) and [skills](skills/),
   including Alien Science Ideation (installed by default, loaded only on explicit
   request) and the weight-space network audit.
-- License: the repository has no license file. Do not assume a license.
+
+> [!NOTE]
+> License: the repository has no license file. Do not assume a license.

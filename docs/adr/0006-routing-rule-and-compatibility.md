@@ -1,8 +1,8 @@
 # 0006. A role uses the runtime only when it differs from the coordinator
 
-## Status
-
-Accepted, 2026-11-29.
+| Status | Date | Area | Index |
+| --- | --- | --- | --- |
+| Accepted | 2026-11-29 | Runtime (`quintet-rt`) | [Decision records](README.md) |
 
 ## Context
 

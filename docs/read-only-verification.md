@@ -3,14 +3,15 @@
 This page explains how Quintet keeps Nora, Vera and Iris read-only and how the
 coordinator supplies executable check evidence, for operators and reviewers.
 
-**TL;DR**
-
-- Nora, Vera and Iris are read-only through native tool controls. The controls differ by
-  harness, and some are advisory or unverified (see the table).
-- When a reviewer cannot run commands, the coordinator runs the gates and supplies the
-  command, ref, exit status and output.
-- `check-readonly.sh snapshot` and `verify` detect changes to a worktree between two
-  observations. They are an integrity comparison, not a sandbox.
+> [!NOTE]
+> **TL;DR**
+>
+> - Nora, Vera and Iris are read-only through native tool controls. The controls differ by
+>   harness, and some are advisory or unverified (see the table).
+> - When a reviewer cannot run commands, the coordinator runs the gates and supplies the
+>   command, ref, exit status and output.
+> - `check-readonly.sh snapshot` and `verify` detect changes to a worktree between two
+>   observations. They are an integrity comparison, not a sandbox.
 
 ## Native restrictions by harness
 
@@ -59,7 +60,7 @@ The helper:
   unrecognized response, because Codex can substitute a different sandbox when managed
   requirements are active.
 
-> **Note**
+> [!NOTE]
 > On Linux, the native `:read-only` profile blocks creation of the helper's scratch
 > directory. Keep that session profile and have the coordinator run the command through
 > the wrapper. If the coordinator also cannot launch it, report the check as `BLOCKED`.

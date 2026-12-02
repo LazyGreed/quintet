@@ -4,16 +4,33 @@ This page explains how to install Quintet for each supported harness and which
 files the installer writes. It is for people setting up Quintet, or changing an
 existing installation.
 
-**TL;DR**
+> [!NOTE]
+> **TL;DR**
+>
+> - Run `./install.sh` for the interactive installer, or pass flags for scripts.
+>   `v2` is the default workflow.
+> - Pi needs Pi 1.1.0 or later, Python 3 and two pinned packages. The other
+>   harnesses need no extra packages.
+> - Restart the harness session after every install to load the new rules.
 
-- Run `./install.sh` for the interactive installer, or pass flags for scripts.
-  `v2` is the default workflow.
-- Pi needs Pi 1.1.0 or later, Python 3 and two pinned packages. The other
-  harnesses need no extra packages.
-- Restart the harness session after every install to load the new rules.
+> [!TIP]
+> The shortest path is in the [quickstart](quickstart.md). Terms are defined in the
+> [glossary](glossary.md).
 
-The shortest path is in the [quickstart](quickstart.md). Terms are defined in the
-[glossary](glossary.md).
+**Contents**
+
+- [Install](#install)
+  - [Options](#options)
+  - [Where instructions are written](#where-instructions-are-written)
+  - [Switch workflows](#switch-workflows)
+  - [Safety behavior](#safety-behavior)
+- [Pi](#pi)
+- [Claude Code](#claude-code)
+- [Antigravity CLI](#antigravity-cli)
+- [Codex](#codex)
+- [Coordinator name and style](#coordinator-name-and-style)
+- [Limits](#limits)
+- [Related](#related)
 
 ## Install
 
@@ -71,7 +88,10 @@ Pi honors `$PI_CODING_AGENT_DIR/AGENTS.md` when that variable is set.
 
 Run the current installer again with the same harness and scope and the other
 `--workflow`. The installer replaces its managed block and keeps any text
-outside it. Restart the harness session afterward.
+outside it.
+
+> [!IMPORTANT]
+> Restart the harness session afterward.
 
 ### Safety behavior
 

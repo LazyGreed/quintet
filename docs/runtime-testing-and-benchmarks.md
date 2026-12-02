@@ -3,14 +3,34 @@
 This page explains how to test the heterogeneous runtime (`quintet-rt`) and run its
 benchmark, for contributors and operators who spend their own provider quota.
 
-**TL;DR**
+> [!NOTE]
+> **TL;DR**
+>
+> - Offline suites call no model. Live scripts and the benchmark are opt-in and
+>   draw on a shared live-session budget (default 24).
+> - A `--fake` pass is never live evidence. Without `QUINTET_LIVE=1` or `--fake`, the
+>   live scripts print `NOT RUN` and exit 0.
+> - No live session has run on the final code, and live Antigravity (`agy`) is
+>   `BLOCKED`. Results and dates are in [Status and evidence](status.md).
 
-- Offline suites call no model. Live scripts and the benchmark are opt-in and
-  draw on a shared live-session budget (default 24).
-- A `--fake` pass is never live evidence. Without `QUINTET_LIVE=1` or `--fake`, the
-  live scripts print `NOT RUN` and exit 0.
-- No live session has run on the final code, and live Antigravity (`agy`) is
-  `BLOCKED`. Results and dates are in [Status and evidence](status.md).
+**Contents**
+
+- [Suites](#suites)
+  - [What the unit tests cover](#what-the-unit-tests-cover)
+  - [What a fake run proves](#what-a-fake-run-proves)
+- [Live tests](#live-tests)
+  - [Write-denial judge](#write-denial-judge)
+  - [Live budget](#live-budget)
+- [Three-arm offline comparison](#three-arm-offline-comparison)
+  - [Profile a replay](#profile-a-replay)
+  - [Installed rule measurements](#installed-rule-measurements)
+  - [Matched Pi trial preparation](#matched-pi-trial-preparation)
+- [Benchmark](#benchmark)
+  - [Method](#method)
+  - [Columns](#columns)
+  - [Samples](#samples)
+- [Limits](#limits)
+- [Related](#related)
 
 ## Suites
 
@@ -147,7 +167,7 @@ across runs. Delete the file to reset the count. The check and the append run un
 one `flock`. A ledger that cannot be read or written refuses the session (fails
 closed). Fake runs never touch it.
 
-> **Warning**
+> [!WARNING]
 > Live runs use your own provider accounts and count against rate and quota limits.
 > The smoke test is up to 12 sessions for all four harnesses, and the benchmark is
 > `2*N`. Paid usage needs your approval. `--keep` leaves the scratch directory in

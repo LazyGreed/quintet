@@ -4,19 +4,28 @@ This page lists the known gaps in the heterogeneous runtime (`quintet-rt`), its
 installer, and the live test and benchmark scripts, for operators who decide
 whether to rely on them. Items are ordered by priority.
 
-**TL;DR**
-
-- No priority-0 item was found. The sandbox fails closed, and its probes passed on
-  the development host. See [Runtime security](runtime-security.md).
-- The network is not enforced, and scratch-home credentials are readable by read
-  tools (items 1 and 2).
-- No live session has run on the final code, live `agy` is `BLOCKED`, and live
-  resume is unsupported. See [Status and evidence](status.md#not-run-or-blocked).
+> [!NOTE]
+> **TL;DR**
+>
+> - No priority-0 item was found. The sandbox fails closed, and its probes passed on
+>   the development host. See [Runtime security](runtime-security.md).
+> - The network is not enforced, and scratch-home credentials are readable by read
+>   tools (items 1 and 2).
+> - No live session has run on the final code, live `agy` is `BLOCKED`, and live
+>   resume is unsupported. See [Status and evidence](status.md#not-run-or-blocked).
 
 Each item was checked against the final code on 2026-11-30. The tag at the end of an
 item says how it was established. The tags (`observed`, `code-read`, `unverified`)
 and the priorities P0 to P3 are defined in [Evidence labels](evidence-labels.md).
 Priority is a judgment about operator impact, not a measurement.
+
+**Contents**
+
+- [P1](#p1)
+- [P2](#p2)
+- [P3](#p3)
+- [Not run or blocked](#not-run-or-blocked)
+- [Related](#related)
 
 ## P1
 
@@ -117,7 +126,7 @@ Priority is a judgment about operator impact, not a measurement.
     `events.jsonl` and `raw.jsonl` only. A harness that prints a token on stderr
     leaves it in the session directory, which the operator can read. (`code-read`)
 16. **Fixed in hardening round (`code-read`, `observed` offline):** project-config
-    `account` allow-listing and control-character validation — moved to
+    `account` allow-listing and control-character validation, moved to
     [Status and evidence](status.md#hardening-round-reviewer-findings-fixed).
     (Follow-up: `install.sh --scope project --account ...` without a global
     `runtime.json` now triggers `ConfigError` in `doctor`, so `tests/install-e2e.sh`

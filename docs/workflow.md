@@ -3,20 +3,39 @@
 This page explains how Quintet's two workflows (`v1` and `v2`) run a task, for users
 who choose a workflow and for coordinators who follow it.
 
-**TL;DR**
+> [!NOTE]
+> **TL;DR**
+>
+> - Choose `v2` (the installer default) for revision-bound verification and per-scope
+>   recovery. Choose `v1` for simpler sequencing.
+> - Both workflows use the same four roles, ownership rules and evidence labels. Only the
+>   coordination method differs.
+> - The live comparison of `v1` and `v2` has not run, and the `v2` retry limits are policy
+>   defaults without live validation. See [the README status box](../README.md#status).
 
-- Choose `v2` (the installer default) for revision-bound verification and per-scope
-  recovery. Choose `v1` for simpler sequencing.
-- Both workflows use the same four roles, ownership rules and evidence labels. Only the
-  coordination method differs.
-- The live comparison of `v1` and `v2` has not run, and the `v2` retry limits are policy
-  defaults without live validation. See [the README status box](../README.md#status).
+Terms used here:
 
-Terms used here: a **stream** is one unit of work with one writer. A **worktree** is a
-separate git checkout of the same repository. A **ledger** is the SQLite file that
-records recovery attempts. A **harness** is the agent CLI that hosts a session (Pi,
-Claude Code, Antigravity CLI or Codex). Evidence labels are `observed`, `code-read`,
-`unverified`, `NOT RUN` and `BLOCKED`.
+- A **stream** is one unit of work with one writer.
+- A **worktree** is a separate git checkout of the same repository.
+- A **ledger** is the SQLite file that records recovery attempts.
+- A **harness** is the agent CLI that hosts a session (Pi, Claude Code, Antigravity CLI
+  or Codex).
+- Evidence labels are `observed`, `code-read`, `unverified`, `NOT RUN` and `BLOCKED`.
+
+**Contents**
+
+- [Select a workflow](workflow.md#select-a-workflow)
+- [Task flow](workflow.md#task-flow)
+- [v1 coordinator sequencing](workflow.md#v1-coordinator-sequencing)
+- [Dependency graph](workflow.md#dependency-graph)
+  - [Ready, invalidate and join](workflow.md#ready-invalidate-and-join)
+- [Blockers and recovery](workflow.md#blockers-and-recovery)
+  - [v2 recovery](workflow.md#v2-recovery)
+- [Specialized skills](workflow.md#specialized-skills)
+- [v2 evaluation](workflow.md#v2-evaluation)
+- [Harness notes](workflow.md#harness-notes)
+- [Limits](workflow.md#limits)
+- [Related](workflow.md#related)
 
 ## Select a workflow
 
@@ -200,9 +219,15 @@ checkouts. Record the path and original scope IDs in the task's handoff. Eight r
 and two consecutive unproductive attempts are policy defaults without live validation.
 
 Use `check-recovery.py` from the verification skill's `scripts` directory. The installer
-copies it for Pi, Claude Code, Antigravity and Codex. Running `v2` recovery requires
-Python 3.7 or newer with the standard-library `sqlite3` module on the coordinator's
-machine, including on hosts whose installer can run without Python.
+copies it for Pi, Claude Code, Antigravity and Codex.
+
+> [!IMPORTANT]
+> Running `v2` recovery requires Python 3.7 or newer with the standard-library `sqlite3`
+> module on the coordinator's machine, including on hosts whose installer can run
+> without Python.
+
+<details>
+<summary><strong>Ledger rules: scopes, attempts, failure IDs, strategy, blockers and resume</strong></summary>
 
 - **Scopes.** Use the original stream ID for the scope. When a stream is renamed or
   recreated, record the mapping in the task evidence and keep using that ID.
@@ -263,6 +288,8 @@ machine, including on hosts whose installer can run without Python.
   number is rejected. Status reads, baseline observations, and recovery
   decisions consume zero retries. A new reservation is allowed only in
   `ready`.
+
+</details>
 
 This example uses the Quintet source path. In an installed project, set `recovery` to
 `scripts/check-recovery.py` under the selected verification skill and use the ledger path

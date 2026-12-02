@@ -6,15 +6,31 @@ know exactly what was run, where and when, and what was not. Other pages state a
 claim and link here for the detail. Label meanings are in
 [Evidence labels](evidence-labels.md).
 
-**TL;DR**
+> [!NOTE]
+> **TL;DR**
+>
+> - No live harness session has run on the final code. Live agy is `BLOCKED`.
+>   Resume has no live evidence, and no real adapter supports it.
+> - Offline checks passed on one Linux host on 2026-11-30 / 2026-12-01: 271
+>   runtime unit tests (`dev/rt-hardening`) and the fake-mode runs of `live-rt-*`,
+>   `tui-e2e.py`, and `graph-e2e.sh`. A fake pass is not live evidence. `install-e2e.sh`
+>   exits 1 at the pre-existing `--scope project --account` case awaiting integration update.
+> - The network is not enforced by the sandbox.
 
-- No live harness session has run on the final code. Live agy is `BLOCKED`.
-  Resume has no live evidence, and no real adapter supports it.
-- Offline checks passed on one Linux host on 2026-11-30 / 2026-12-01: 271
-  runtime unit tests (`dev/rt-hardening`) and the fake-mode runs of `live-rt-*`,
-  `tui-e2e.py`, and `graph-e2e.sh`. A fake pass is not live evidence. `install-e2e.sh`
-  exits 1 at the pre-existing `--scope project --account` case awaiting integration update.
-- The network is not enforced by the sandbox.
+**Contents**
+
+- [Host and revisions](#host-and-revisions)
+- [Observed results](#observed-results)
+  - [Hardening round (reviewer findings fixed)](#hardening-round-reviewer-findings-fixed)
+  - [Harness versions seen on the host](#harness-versions-seen-on-the-host)
+  - [Installer run](#installer-run)
+  - [Antigravity rules file size](#antigravity-rules-file-size)
+- [Not run or blocked](#not-run-or-blocked)
+  - [Live budget](#live-budget)
+- [Superseded benchmark sample](#superseded-benchmark-sample)
+- [Workflow benchmark baseline revision](#workflow-benchmark-baseline-revision)
+- [Limits](#limits)
+- [Related](#related)
 
 ## Host and revisions
 
@@ -150,10 +166,11 @@ One earlier live run measured Pi 1.7.0 through the runtime and directly: N=3,
 mean latency against about 2.2 s direct, with overlapping ranges. The supervisor
 used about 0.05 s CPU and 22 MB peak RSS, and the dispatch CLI about 0.07 s CPU.
 
-The sample is **superseded**. It ran the direct arm with the operator's real `HOME`
-and `~/.pi/agent`, which the current script no longer does. It is kept only for the
-order of magnitude. No sample with the current method exists, and no latency or
-overhead claim is made.
+> [!WARNING]
+> The sample is **superseded**. It ran the direct arm with the operator's real `HOME`
+> and `~/.pi/agent`, which the current script no longer does. It is kept only for the
+> order of magnitude. No sample with the current method exists, and no latency or
+> overhead claim is made.
 
 ## Workflow benchmark baseline revision
 

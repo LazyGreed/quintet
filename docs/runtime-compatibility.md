@@ -4,18 +4,32 @@ This page explains what the optional heterogeneous runtime (`quintet-rt`) needs,
 what the installer writes and how to back out, for operators who route roles to
 other harnesses. Native-only installs are unaffected by anything here.
 
-**TL;DR**
-
-- The runtime needs Linux with `bwrap`. Python 3.8 or newer is the stated floor
-  but was not run on a real 3.8. macOS is unsupported.
-- The installer's runtime options are additive. They do nothing unless a role is
-  routed to another harness or you pass `--with-runtime`.
-- Gaps: Python 3.8, macOS, CI with `bwrap` and live `agy` are `NOT RUN` or `BLOCKED`.
-  See [Status and evidence](status.md#not-run-or-blocked). Labels are defined in
-  [Evidence labels](evidence-labels.md).
+> [!NOTE]
+> **TL;DR**
+>
+> - The runtime needs Linux with `bwrap`. Python 3.8 or newer is the stated floor
+>   but was not run on a real 3.8. macOS is unsupported.
+> - The installer's runtime options are additive. They do nothing unless a role is
+>   routed to another harness or you pass `--with-runtime`.
+> - Gaps: Python 3.8, macOS, CI with `bwrap` and live `agy` are `NOT RUN` or `BLOCKED`.
+>   See [Status and evidence](status.md#not-run-or-blocked). Labels are defined in
+>   [Evidence labels](evidence-labels.md).
 
 Operator commands are in the [runtime guide](../runtime/README.md). Sandbox detail
 is in [Runtime security](runtime-security.md).
+
+**Contents**
+
+- [Requirements](#requirements)
+  - [Harness versions](#harness-versions)
+  - [Protocol evidence per harness](#protocol-evidence-per-harness)
+- [Installer](#installer)
+  - [Flags](#flags)
+  - [What gets written](#what-gets-written)
+  - [Migration, rollback, uninstall](#migration-rollback-uninstall)
+  - [Instruction size limits](#instruction-size-limits)
+- [Limits](#limits)
+- [Related](#related)
 
 ## Requirements
 
@@ -40,7 +54,10 @@ probes and reports `dispatch_ready: false` for a harness below its minimum.
 `dispatch` does not probe. It calls the adapter's `validate_spec` and the sandbox,
 and fails closed (exit 3, `BLOCKED`) when an adapter reports an error or cannot be
 built. A binary below its minimum can therefore still be started by `dispatch`
-if `doctor` was not run. Run `doctor` after you upgrade or downgrade a harness.
+if `doctor` was not run.
+
+> [!TIP]
+> Run `doctor` after you upgrade or downgrade a harness.
 
 The native installer separately requires Pi 1.1.0 or newer when Pi is selected.
 The runtime's own Pi minimum is not declared.
@@ -72,7 +89,7 @@ additive and have no effect unless a role is routed to another harness or
 
 ### Flags
 
-```
+```text
 ./install.sh --harness pi|claude|antigravity|codex --scope global|project
              [--workflow v1|v2] [--target PROJECT_DIR] [--with-web|--no-web]
              [--dry-run] [--no-tui | --tui]
@@ -210,7 +227,10 @@ harnesses have hard limits.
 | Antigravity | 24,000 bytes for `rules/AGENTS.md` (`agy_rule_max_bytes`) | The installer refuses a larger file. The coordinator's routing section counts toward it. |
 | Codex | 32,768 bytes for `AGENTS.md` (`codex_agents_max_bytes`) | The installer checks the default budget. |
 
-The margin can be small. In one dated sample, a native-only Antigravity install
+> [!WARNING]
+> The margin can be small.
+
+In one dated sample, a native-only Antigravity install
 had 152 bytes of margin and a routed install (`--coordinator agy --felix pi --vera
 codex`) had 10. See [Status and evidence](status.md#antigravity-rules-file-size).
 The routing section length depends on your choices and on the launcher path (shown

@@ -2,13 +2,14 @@
 
 This page lists every Quintet document, grouped by what you want to do.
 
-**TL;DR**
-
-- New to Quintet: start with the [quickstart](quickstart.md).
-- Using the optional heterogeneous runtime: read [Runtime limitations](runtime-limitations.md)
-  before the [runtime guide](../runtime/README.md).
-- Every claim carries an [evidence label](evidence-labels.md). Evidence behind the labels
-  is in [Status and evidence](status.md).
+> [!NOTE]
+> **TL;DR**
+>
+> - New to Quintet: start with the [quickstart](quickstart.md).
+> - Using the optional heterogeneous runtime: read [Runtime limitations](runtime-limitations.md)
+>   before the [runtime guide](../runtime/README.md).
+> - Every claim carries an [evidence label](evidence-labels.md). Evidence behind the labels
+>   is in [Status and evidence](status.md).
 
 ## Install
 

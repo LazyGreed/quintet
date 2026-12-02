@@ -3,10 +3,11 @@
 This page defines the terms Quintet documentation uses, for readers who are new
 to the project.
 
-**TL;DR**
-
-- Terms are grouped as workflow, runtime and evidence.
-- A term links to the page that explains it in full.
+> [!NOTE]
+> **TL;DR**
+>
+> - Terms are grouped as workflow, runtime and evidence.
+> - A term links to the page that explains it in full.
 
 ## Workflow terms
 

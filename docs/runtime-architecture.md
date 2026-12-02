@@ -4,23 +4,41 @@ This page explains how the optional runtime `quintet-rt` (in `runtime/`) lets a
 Quintet worker role run on a different harness than the coordinator, for
 contributors and operators who need to know how a session is built and ended.
 
-**TL;DR**
-
-- There is no daemon. The `quintet-rt` CLI is short-lived. Each session has one
-  detached supervisor process that runs the sandboxed harness and journals events.
-- Every worker runs under `bwrap`. Felix gets his own linked worktree and a private
-  copy of the git refs.
-- The statements here come from reading the code (`code-read`). Anything observed or
-  `unverified` is marked. See [Evidence labels](evidence-labels.md) and
-  [Status and evidence](status.md).
+> [!NOTE]
+> **TL;DR**
+>
+> - There is no daemon. The `quintet-rt` CLI is short-lived. Each session has one
+>   detached supervisor process that runs the sandboxed harness and journals events.
+> - Every worker runs under `bwrap`. Felix gets his own linked worktree and a private
+>   copy of the git refs.
+> - The statements here come from reading the code (`code-read`). Anything observed or
+>   `unverified` is marked. See [Evidence labels](evidence-labels.md) and
+>   [Status and evidence](status.md).
 
 Operator commands are in the [runtime guide](../runtime/README.md). Decisions are in
 the [decision records](adr/README.md). Open issues are in
 [Runtime limitations](runtime-limitations.md).
 
+**Contents**
+
+- [Components](#components)
+  - [Configuration](#configuration)
+  - [Policy and sandbox](#policy-and-sandbox)
+  - [Git refs](#git-refs)
+  - [Supervisor and state directory](#supervisor-and-state-directory)
+  - [Ownership claims](#ownership-claims)
+  - [Events](#events)
+- [Adapters](#adapters)
+  - [Capability matrix](#capability-matrix)
+- [Session lifecycle](#session-lifecycle)
+- [Cancel, timeout, crash and reconcile](#cancel-timeout-crash-and-reconcile)
+- [Error classes](#error-classes)
+- [Limits](#limits)
+- [Related](#related)
+
 ## Components
 
-```
+```text
 quintet-rt (CLI, short-lived)
   config.py      runtime.json v1: validation, global + project merge, route rule, cwd guard
   policy.py      bwrap argv, sandbox probe, env allowlist, scratch home, credential writeback
@@ -133,7 +151,7 @@ The state root is `$QUINTET_STATE_DIR`, else
 `${XDG_STATE_HOME:-~/.local/state}/quintet/<sha256(realpath(project))[:16]>`. It has
 mode 0700 and is owned by the current user.
 
-```
+```text
 <state>/leases/<name>.lock          flock leases, held by the supervisor
 <state>/sessions/<id>/session.json  record: role, harness, cwd, status, supervisor {pid, token}, child_pid ...
                       prompt.txt    the composed prompt (0600)
@@ -158,7 +176,7 @@ Write roles must pass a non-empty `--owned` (each entry a non-empty path pattern
 `**` claims the whole worktree), or dispatch is `BLOCKED`. The claim is recorded per
 repository, not per state directory.
 
-```
+```text
 <git common dir>/quintet-rt/dispatch.guard       flock around check + claim + session creation
 <git common dir>/quintet-rt/leases/wt-<hash>.lock  worktree flock lease, independent of state dir
 <git common dir>/quintet-rt/claims/<sid>.json    {sid, store, owned, t}
@@ -173,8 +191,10 @@ repository, not per state directory.
   closed.
 - Claims of finished or dead sessions are pruned at the next dispatch.
 - The sandbox mounts the common directory read-only, so a worker cannot edit claims.
-- `--owned` is a coordination check. The sandbox confines writes to the worktree, not
-  to the owned patterns, and the prompt only tells the worker to stay inside them.
+
+> [!WARNING]
+> `--owned` is a coordination check. The sandbox confines writes to the worktree, not
+> to the owned patterns, and the prompt only tells the worker to stay inside them.
 
 ### Events
 

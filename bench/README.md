@@ -10,5 +10,6 @@ python3 -B bench/run.py --fake                    # offline: scripted fake adapt
 QUINTET_LIVE=1 python3 -B bench/run.py [-n 3]     # live pi: 2*N real sessions on your account
 ```
 
-Without `QUINTET_LIVE=1` and without `--fake`, it prints `NOT RUN` and exits 0. A fake
-pass is not live evidence. Results go to `bench/results/`, which is git-ignored.
+> [!NOTE]
+> Without `QUINTET_LIVE=1` and without `--fake`, it prints `NOT RUN` and exits 0. A fake
+> pass is not live evidence. Results go to `bench/results/`, which is git-ignored.

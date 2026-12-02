@@ -3,14 +3,15 @@
 This page explains how Quintet's workflow `v2` is benchmarked against `v1` (or against
 an earlier source revision), for maintainers who run or review that benchmark.
 
-**TL;DR**
-
-- The benchmark has offline fixtures and a trial plan. The live comparison is `NOT RUN`
-  (see [Status and evidence](status.md#not-run-or-blocked)).
-- `--plan` validates the source and prints the trial order and budget ceiling without
-  starting Claude Code. `--live` spends real budget and needs explicit authorization.
-- Scenario names (`S1` to `S5b`) and the baseline and candidate flags (`--q0`, `--q1`)
-  appear here because they are the literal values the script accepts.
+> [!NOTE]
+> **TL;DR**
+>
+> - The benchmark has offline fixtures and a trial plan. The live comparison is `NOT RUN`
+>   (see [Status and evidence](status.md#not-run-or-blocked)).
+> - `--plan` validates the source and prints the trial order and budget ceiling without
+>   starting Claude Code. `--live` spends real budget and needs explicit authorization.
+> - Scenario names (`S1` to `S5b`) and the baseline and candidate flags (`--q0`, `--q1`)
+>   appear here because they are the literal values the script accepts.
 
 The script is `tests/live-graph.py`. Workflow definitions are in
 [Workflow](workflow.md).

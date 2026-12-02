@@ -1,8 +1,8 @@
 # 0004. Drive harnesses through documented protocols, not terminal scraping
 
-## Status
-
-Accepted, 2026-11-29.
+| Status | Date | Area | Index |
+| --- | --- | --- | --- |
+| Accepted | 2026-11-29 | Runtime (`quintet-rt`) | [Decision records](README.md) |
 
 ## Context
 

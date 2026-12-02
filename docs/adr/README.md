@@ -3,12 +3,13 @@
 This page explains Quintet's architecture decision records (ADRs), for readers who want
 to know why the heterogeneous runtime is built the way it is.
 
-**TL;DR**
-
-- Each record is one page: Status, Context, Decision, Consequences and Alternatives
-  considered.
-- All seven records describe the optional runtime (`quintet-rt`) and are accepted.
-- Dates are the day the record was first committed to the repository.
+> [!NOTE]
+> **TL;DR**
+>
+> - Each record is one page: a Status and Date table, then Context, Decision,
+>   Consequences and Alternatives considered.
+> - All seven records describe the optional runtime (`quintet-rt`) and are accepted.
+> - Dates are the day the record was first committed to the repository.
 
 ## Index
 
@@ -39,9 +40,9 @@ names or commit hashes unless the decision depends on a specific revision.
 ```markdown
 # NNNN. Title
 
-## Status
-
-Proposed | Accepted | Superseded by NNNN, YYYY-MM-DD.
+| Status | Date | Area | Index |
+| --- | --- | --- | --- |
+| Proposed \| Accepted \| Superseded by NNNN | YYYY-MM-DD | Area | [Decision records](README.md) |
 
 ## Context
 

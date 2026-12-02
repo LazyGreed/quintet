@@ -3,12 +3,13 @@
 This page defines the words Quintet documentation uses to say how well a claim is
 supported. Read it before relying on a claim in the runtime pages.
 
-**TL;DR**
-
-- Five labels are used: `observed`, `code-read`, `unverified`, `NOT RUN` and `BLOCKED`.
-- `NOT RUN` and `BLOCKED` are never a pass.
-- Dates, host details and revision ids for each observation are in
-  [Status and evidence](status.md).
+> [!NOTE]
+> **TL;DR**
+>
+> - Five labels are used: `observed`, `code-read`, `unverified`, `NOT RUN` and `BLOCKED`.
+> - `NOT RUN` and `BLOCKED` are never a pass.
+> - Dates, host details and revision ids for each observation are in
+>   [Status and evidence](status.md).
 
 ## Labels
 
@@ -20,9 +21,10 @@ supported. Read it before relying on a claim in the runtime pages.
 | `NOT RUN` | A check exists or was planned, but it was not run. A reason is given. The result is neither pass nor fail. | No. |
 | `BLOCKED` | The check or action could not proceed because of an external or policy condition, such as a missing sandbox, an unsupported platform or an exhausted API key. In the runtime, a refusal of this kind exits with code 3. | No. |
 
-A fake or scripted test double can pass without any live harness. Such a pass is
-labelled `PASS (fake: no live evidence)` in script output and is not `observed`
-evidence about a real harness.
+> [!WARNING]
+> A fake or scripted test double can pass without any live harness. Such a pass is
+> labelled `PASS (fake: no live evidence)` in script output and is not `observed`
+> evidence about a real harness.
 
 ## How the labels are used
 

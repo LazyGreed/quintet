@@ -3,13 +3,14 @@
 This page explains how workers can send each other focused handoffs, for coordinators
 and operators who need to know which harnesses support it.
 
-**TL;DR**
-
-- Workers can message each other only when the active harness exposes a native peer
-  transport. Otherwise the coordinator relays through native completion and steering.
-- A peer message is coordination, not authority. Only the coordinator assigns or
-  reassigns ownership and acts on approval boundaries.
-- The installer does not start a swarm or agent team.
+> [!NOTE]
+> **TL;DR**
+>
+> - Workers can message each other only when the active harness exposes a native peer
+>   transport. Otherwise the coordinator relays through native completion and steering.
+> - A peer message is coordination, not authority. Only the coordinator assigns or
+>   reassigns ownership and acts on approval boundaries.
+> - The installer does not start a swarm or agent team.
 
 The coordinator assigns work and enforces approval boundaries in both workflows. In `v1`
 it sequences named handoffs and runs the combined check. In `v2` it also determines when
@@ -48,13 +49,14 @@ FACT: Errors use the `code` field
 ACTION: Update mapping within assigned paths
 ```
 
-Rules:
-
-- Notify the coordinator when a message changes ownership, scope, acceptance, risk or a
-  decision.
-- Workers need the coordinator to reassign ownership or act on approval boundaries.
-- Only the assigned Vera issues the independent verdict for the stream.
-- If direct transport is unavailable, relay through native completion and steering.
+> [!IMPORTANT]
+> Rules:
+>
+> - Notify the coordinator when a message changes ownership, scope, acceptance, risk or a
+>   decision.
+> - Workers need the coordinator to reassign ownership or act on approval boundaries.
+> - Only the assigned Vera issues the independent verdict for the stream.
+> - If direct transport is unavailable, relay through native completion and steering.
 
 ## Limits
 

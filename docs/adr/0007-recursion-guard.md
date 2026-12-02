@@ -1,8 +1,8 @@
 # 0007. Recursion guard: QUINTET_WORKER and QUINTET_SESSION_DIR
 
-## Status
-
-Accepted, 2026-11-29.
+| Status | Date | Area | Index |
+| --- | --- | --- | --- |
+| Accepted | 2026-11-29 | Runtime (`quintet-rt`) | [Decision records](README.md) |
 
 ## Context
 

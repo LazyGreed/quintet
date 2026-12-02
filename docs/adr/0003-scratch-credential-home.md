@@ -1,8 +1,8 @@
 # 0003. Per-session scratch credential home with guarded writeback
 
-## Status
-
-Accepted, 2026-11-29.
+| Status | Date | Area | Index |
+| --- | --- | --- | --- |
+| Accepted | 2026-11-29 | Runtime (`quintet-rt`) | [Decision records](README.md) |
 
 ## Context
 
@@ -50,7 +50,7 @@ own-branch write-back or `HEAD` restore (which is reported as class `unknown`).
   may select an `account` path only if the identical absolute path appears in the
   global config's bindings or global `accounts` allow-list (`accounts` itself is
   global-only; control characters are rejected). Inside `bwrap`, every configured or
-  allow-listed `account` directory outside `$HOME`—including the session's own—is
+  allow-listed `account` directory outside `$HOME` (including the session's own) is
   masked with `tmpfs`, so credentials reach the worker only through `/tmp/qhome`.
 
 ## Alternatives considered

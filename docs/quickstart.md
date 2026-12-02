@@ -4,12 +4,13 @@ This page walks a new user from a fresh checkout to a first Quintet task in
 about five minutes, using native subagents only. No runtime, sandbox or extra
 service is involved.
 
-**TL;DR**
-
-- Preview with `--dry-run`, install, restart your harness, then ask for a task.
-- The coordinator delegates and ends with a `DONE`, `PARTIAL` or `BLOCKED` report.
-- Every role stays a native subagent unless you opt into the
-  [runtime](../runtime/README.md).
+> [!NOTE]
+> **TL;DR**
+>
+> - Preview with `--dry-run`, install, restart your harness, then ask for a task.
+> - The coordinator delegates and ends with a `DONE`, `PARTIAL` or `BLOCKED` report.
+> - Every role stays a native subagent unless you opt into the
+>   [runtime](../runtime/README.md).
 
 ## 1. Preview the install
 
@@ -46,7 +47,8 @@ The output has the same shape. Afterward, `~/.claude/` holds `CLAUDE.md`, the
 worker profiles `nora.md`, `felix.md`, `vera.md` and `iris.md` under `agents/`,
 and the skills under `skills/` (observed).
 
-Restart your Claude Code session so it loads the new rules.
+> [!IMPORTANT]
+> Restart your Claude Code session so it loads the new rules.
 
 ## 3. Run a first task
 
@@ -69,7 +71,8 @@ What to expect (`code-read`, from the coordinator contract in
 4. The final message starts with `DONE`, `PARTIAL` or `BLOCKED` and lists the
    checks observed. A check that was not run is marked `NOT RUN`.
 
-The coordinator does not merge, push or deploy without your explicit approval.
+> [!NOTE]
+> The coordinator does not merge, push or deploy without your explicit approval.
 
 ## 4. Optional: preview routing to another harness
 
@@ -95,8 +98,11 @@ RUNTIME runtime.json: /home/you/.config/quintet/runtime.json
 After a real routed install, `quintet-rt doctor` checks the sandbox and adapters
 without calling a model. On the development host with stub harness binaries it
 printed `sandbox: ok`, one `adapter` line per harness, one line per role and
-`dispatch_ready: True` (observed). The runtime needs Linux and `bwrap`. Read
-[Runtime limitations](runtime-limitations.md) before you use it.
+`dispatch_ready: True` (observed).
+
+> [!WARNING]
+> The runtime needs Linux and `bwrap`. Read
+> [Runtime limitations](runtime-limitations.md) before you use it.
 
 ## Limits
 

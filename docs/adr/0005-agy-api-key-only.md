@@ -1,8 +1,8 @@
 # 0005. Antigravity CLI inside the sandbox authenticates with an API key only
 
-## Status
-
-Accepted, 2026-11-29.
+| Status | Date | Area | Index |
+| --- | --- | --- | --- |
+| Accepted | 2026-11-29 | Runtime (`quintet-rt`) | [Decision records](README.md) |
 
 ## Context
 

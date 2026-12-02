@@ -3,13 +3,14 @@
 This page explains how to choose models and thinking effort for each Quintet role, for
 users configuring their harness.
 
-**TL;DR**
-
-- Quintet uses the models and providers configured in your harness. Both workflows
-  install the same profiles and leave those settings in place.
-- Use stronger reasoning for the coordinator, Felix and Vera. Use medium effort for Nora
-  (medium to high) and Iris.
-- Use lighter settings for routine tasks and stronger reasoning for risky changes.
+> [!NOTE]
+> **TL;DR**
+>
+> - Quintet uses the models and providers configured in your harness. Both workflows
+>   install the same profiles and leave those settings in place.
+> - Use stronger reasoning for the coordinator, Felix and Vera. Use medium effort for Nora
+>   (medium to high) and Iris.
+> - Use lighter settings for routine tasks and stronger reasoning for risky changes.
 
 ## Suggested settings
 
@@ -21,7 +22,8 @@ users configuring their harness.
 | Vera | Independent review | High |
 | Iris | Tool use and acceptance checks | Medium |
 
-Consider a different model family for Vera when independent review would benefit from it.
+> [!TIP]
+> Consider a different model family for Vera when independent review would benefit from it.
 
 ## Set a model per role
 

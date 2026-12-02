@@ -5,19 +5,30 @@ not, and what risk remains, for operators who decide whether to run workers on
 other harnesses. `quintet-rt` (in `runtime/`) runs a worker role on a harness other
 than the coordinator's. Native-only installs do not use it.
 
-**TL;DR**
-
-- `bwrap` and the supervisor enforce the boundary, not the prompt. If the sandbox
-  cannot be built or its probe fails, dispatch exits 3 (`BLOCKED`). There is no
-  unsandboxed fallback.
-- The network is not enforced, and a worker can read its own harness credentials
-  (residual risks 1 and 2).
-- Statements come from reading the runtime code and from offline unit tests. No
-  live harness session ran on the final code. See
-  [Status and evidence](status.md) and [Evidence labels](evidence-labels.md).
+> [!NOTE]
+> **TL;DR**
+>
+> - `bwrap` and the supervisor enforce the boundary, not the prompt. If the sandbox
+>   cannot be built or its probe fails, dispatch exits 3 (`BLOCKED`). There is no
+>   unsandboxed fallback.
+> - The network is not enforced, and a worker can read its own harness credentials
+>   (residual risks 1 and 2).
+> - Statements come from reading the runtime code and from offline unit tests. No
+>   live harness session ran on the final code. See
+>   [Status and evidence](status.md) and [Evidence labels](evidence-labels.md).
 
 Architecture is in [Runtime architecture](runtime-architecture.md). Open issues are
 in [Runtime limitations](runtime-limitations.md).
+
+**Contents**
+
+- [Threat model](#threat-model)
+- [What is enforced](#what-is-enforced)
+  - [Scratch credential home](#scratch-credential-home)
+- [Advisory or harness-dependent restrictions](#advisory-or-harness-dependent-restrictions)
+- [Residual risks](#residual-risks)
+- [Limits](#limits)
+- [Related](#related)
 
 ## Threat model
 
@@ -67,10 +78,11 @@ instructions in the prompt. The sources are `policy.py`, `supervisor.py`,
 | Recursion | `dispatch`, `resume`, `cancel` and `reconcile` exit 3 when `QUINTET_WORKER` or `QUINTET_SESSION_DIR` is set to any non-empty value (including `0`). Both are set in every worker. | [ADR 0007](adr/0007-recursion-guard.md), `policy.guard_marker` |
 | Redaction | Credential strings found in the scratch-home files (at least 8 characters) and the passed-through API-key values are replaced in `events.jsonl` and `raw.jsonl`. `harness.stderr` and `supervisor.log` are not redacted. | `events.Redactor`, `policy.credential_values` |
 
-**Fail closed.** If `bwrap` is missing, the platform is not Linux, the probe finds a
-read role able to write, or the positive control fails, then `dispatch` exits 3
-(`BLOCKED`) and `doctor` exits 3. There is no unsandboxed fallback and no override
-flag ([ADR 0002](adr/0002-bwrap-sandbox-fail-closed.md)).
+> [!IMPORTANT]
+> **Fail closed.** If `bwrap` is missing, the platform is not Linux, the probe finds a
+> read role able to write, or the positive control fails, then `dispatch` exits 3
+> (`BLOCKED`) and `doctor` exits 3. There is no unsandboxed fallback and no override
+> flag ([ADR 0002](adr/0002-bwrap-sandbox-fail-closed.md)).
 
 ### Scratch credential home
 

@@ -3,14 +3,26 @@
 This page lists the integrations, ideas and sources behind Quintet, for readers who want
 to trace where a feature or rule came from.
 
-**TL;DR**
+> [!NOTE]
+> **TL;DR**
+>
+> - Quintet began as a personal Pi and Claude Code setup. This catalogue records active
+>   integrations, adapted ideas, former integrations and sources consulted during
+>   development.
+> - Link targets that are commit permalinks point at the exact revision that establishes
+>   each attribution.
+> - A proposal moves to the adopted list only once an implementing commit exists.
 
-- Quintet began as a personal Pi and Claude Code setup. This catalogue records active
-  integrations, adapted ideas, former integrations and sources consulted during
-  development.
-- Link targets that are commit permalinks point at the exact revision that establishes
-  each attribution.
-- A proposal moves to the adopted list only once an implementing commit exists.
+**Contents**
+
+- [Workflow lineage](#workflow-lineage)
+- [Native interfaces and web access](#native-interfaces-and-web-access)
+- [Research and design influences](#research-and-design-influences)
+- [Earlier integrations](#earlier-integrations)
+- [Consulted sources](#consulted-sources)
+- [Add an attribution](#add-an-attribution)
+- [Limits](#limits)
+- [Related](#related)
 
 ## Workflow lineage
 
