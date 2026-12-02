@@ -1,7 +1,6 @@
 # Workflow
 
-Quintet installs two native coordinator workflows, V1 and V2. The optional V3
-runtime can drive task stages and V2 gates.
+Quintet installs two native coordinator workflows, V1 and V2.
 
 > [!NOTE]
 > **TL;DR**
@@ -9,11 +8,8 @@ runtime can drive task stages and V2 gates.
 > - V1 sequences named handoffs in the native coordinator.
 > - V2 (the default) adapts from a single-stream fast path to whole-plan or dependency
 >   gates, with revision-bound verification and per-scope recovery.
-> - Optional V3 (`quintet-rt task`) provisions worktrees, advances stages, runs V2 gates
->   and preserves recovery state. Native stages still use coordinator-launched workers
->   and attached evidence. See the [runtime guide](../runtime/README.md#v3-task-orchestration).
 > - Live workflow comparisons and validation of V2 retry defaults are `NOT RUN`.
->   See [Status and evidence](status.md#not-run-or-blocked).
+>   See the [README status section](../README.md#status).
 
 Terms used here:
 
