@@ -77,6 +77,8 @@ def validate_spec(adapter, spec, sid, validated_executable=None):
 
 
 ACTIVE_GRACE = 30  # seconds a session without a supervisor (or a claim without a session record) still counts as active
+# Linux UAPI (linux/pidfd.h, since 6.9). Some Python versions expose the syscall but omit the flag.
+_PIDFD_SIGNAL_PROCESS_GROUP = getattr(signal, "PIDFD_SIGNAL_PROCESS_GROUP", 1 << 2)
 
 
 def _claims_dir(common):
@@ -816,25 +818,34 @@ def _reconcile_child(meta):
     if type(pid) is not int or pid <= 1:
         return
     current = state.pid_token(pid)
-    if current is None:
-        if _group_alive(pid):
-            raise Blocked("session %s has a live process group without a verifiable leader" % meta["id"])
-        return
-    if token is not None and current != token:
-        return
-    if token is None:
-        raise Blocked("session %s still has a child pid but no recorded process identity" % meta["id"])
+    if current is not None and token is not None and current != token:
+        return  # PID reuse means the original group no longer holds that ID.
     try:
-        if pid == os.getpgrp() or os.getpgid(pid) != pid:
-            raise Blocked("cannot verify the harness process group of session %s" % meta["id"])
-        # Orphans cannot be pinned by a portable group handle. Recheck identity immediately before signaling.
-        if state.pid_token(pid) != token:
-            raise Blocked("harness of session %s exited while checking its process group" % meta["id"])
-        os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except PermissionError as e:
-        raise Blocked("cannot stop the orphan harness of session %s" % meta["id"]) from e
+        if current is None or token is None:
+            raise Blocked("the recorded harness leader cannot be identified")
+        pidfd_open = getattr(os, "pidfd_open", None)
+        pidfd_send_signal = getattr(signal, "pidfd_send_signal", None)
+        if pidfd_open is None or pidfd_send_signal is None:
+            raise Blocked("Python pidfd signaling is unavailable")
+        fd = pidfd_open(pid)
+        try:
+            if (state.pid_token(pid) != token or pid == os.getpgrp()
+                    or os.getpgid(pid) != pid or os.getsid(pid) != pid):
+                raise Blocked("the recorded harness session leader could not be verified")
+            # A live pidfd target binds the numeric PID checks above to this handle.
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            if poller.poll(0):
+                raise Blocked("the harness leader exited during verification")
+            pidfd_send_signal(fd, signal.SIGKILL, None, _PIDFD_SIGNAL_PROCESS_GROUP)
+        finally:
+            os.close(fd)
+    except (Blocked, OSError) as e:
+        if _group_alive(pid):
+            raise Blocked("cannot safely stop the orphan harness of session %s (process group %d): %s. "
+                          "Verify and stop the orphan group manually, then retry reconciliation."
+                          % (meta["id"], pid, e)) from e
+        return
     _confirm_group_stopped(pid, meta["id"])
 
 
@@ -869,8 +880,18 @@ def _age(iso):
     return calendar.timegm(time.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S"))
 
 
-def reconcile(store):
-    return [s for s in store.ids() if reconcile_one(store, s)]
+def reconcile(store, ids=None, *, blocked=None):
+    """Return changed IDs. If supplied, collect per-session Blocked reasons in blocked."""
+    changed = []
+    for sid in store.ids() if ids is None else ids:
+        try:
+            if reconcile_one(store, sid):
+                changed.append(sid)
+        except Blocked as e:
+            if blocked is None:
+                raise
+            blocked[sid] = str(e)
+    return changed
 
 
 def cancel(store, sid):

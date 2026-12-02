@@ -348,8 +348,14 @@ def run(a, out):
         return {"done": done, "pending": pending, "timed_out": not met, "sessions": sessions}, \
             124 if not met else (1 if bad else 0)
     if a.cmd == "status":
-        supervisor.reconcile(store)
-        return {"sessions": [_summary(store, s) for s in (a.ids or store.ids())]}, 0
+        ids = a.ids or store.ids()
+        blocked = {}
+        supervisor.reconcile(store, ids, blocked=blocked)
+        sessions = [_summary(store, sid) for sid in ids]
+        for session in sessions:
+            if session["id"] in blocked:
+                session["recovery_blocked"] = blocked[session["id"]]
+        return {"sessions": sessions}, 0
     if a.cmd == "events":
         return None, _events(store, a, out)
     if a.cmd == "result":
@@ -368,7 +374,11 @@ def run(a, out):
         return {"id": a.id, "cancel": supervisor.cancel(store, a.id)}, 0
     if a.cmd == "reconcile":
         _guard_worker()
-        return {"crashed": supervisor.reconcile(store)}, 0
+        blocked = {}
+        payload = {"crashed": supervisor.reconcile(store, blocked=blocked)}
+        if blocked:
+            payload["recovery_blocked"] = blocked
+        return payload, 3 if blocked else 0
     if a.cmd == "task":
         return _run_task_cmd(a, store, cfg, project, root)
     raise UsageError("unknown command")

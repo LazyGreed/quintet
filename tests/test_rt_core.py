@@ -448,15 +448,40 @@ class SessionTests(Base):
         self.rt("cancel", slow)
         self.rt("wait", slow, "--timeout", 20)
 
+    def orphan_fixture(self):
+        pid_file = os.path.join(self.tmp, "orphan.pid")
+        stop_file = os.path.join(self.tmp, "stop-orphan")
+        script = self.brief("import os, pathlib, time\n"
+                            "pathlib.Path(%r).write_text(str(os.getpid()))\n"
+                            "stop = pathlib.Path(%r)\n"
+                            "for _ in range(1200):\n"
+                            "    if stop.exists():\n"
+                            "        break\n"
+                            "    time.sleep(0.05)\n" % (pid_file, stop_file), "orphan.py")
+        return "@fake sh %s %s" % (sys.executable, script), pid_file, stop_file
+
+    def pidfd_group_supported(self, pid):
+        try:
+            fd = os.pidfd_open(pid)
+            try:
+                signal.pidfd_send_signal(fd, 0, None, supervisor._PIDFD_SIGNAL_PROCESS_GROUP)
+            finally:
+                os.close(fd)
+        except (AttributeError, OSError, TypeError):
+            return False
+        return True
+
     def test_supervisor_sigkill_reconcile_crashed_then_resume_same_native_id(self):
         wt = self.wt("wf")
-        sid = self.dispatch("felix", "@fake hang", wt, "--stream", "s9")
-        until(lambda: "hanging" in self.texts(sid), what="harness ignoring stdin closure")
-        native = self.meta(sid)["native_session_id"]
+        prompt, pid_file, stop_file = self.orphan_fixture()
+        sid = self.dispatch("felix", prompt, wt, "--stream", "s9")
+        until(lambda: os.path.isfile(pid_file) and os.path.getsize(pid_file), what="orphan fixture ready")
+        native = until(lambda: self.meta(sid)["native_session_id"], what="native session id")
         sup = self.meta(sid)["supervisor"]
         self.assertEqual(sup["token"], state.pid_token(sup["pid"]))
-        child = self.meta(sid)["child_pid"] or until(lambda: self.meta(sid)["child_pid"])
+        child = self.meta(sid)["child_pid"]
         self.assertEqual(self.meta(sid)["child_token"], state.pid_token(child))
+        automatic = self.pidfd_group_supported(child)
         os.kill(sup["pid"], signal.SIGKILL)
         until(lambda: not pid_alive(sup["pid"]), what="supervisor gone")
         self.assertTrue(pid_alive(child), "the test harness must survive until reconciliation")
@@ -465,8 +490,14 @@ class SessionTests(Base):
         self.assertEqual(code, 3, data)
         self.assertIn("lease", data["reason"])
         self.assertEqual(self.meta(sid)["status"], "running")  # stale until reconciled
+        if not automatic:
+            code, data = self.rt("reconcile")
+            self.assertEqual((code, data["crashed"]), (3, []), data)
+            self.assertIn("manually", data["recovery_blocked"][sid])
+            open(stop_file, "w").close()
+            until(lambda: not supervisor._group_alive(child), what="manually stopped orphan group")
         code, data = self.rt("reconcile")
-        self.assertEqual(data["crashed"], [sid])
+        self.assertEqual((code, data), (0, {"crashed": [sid]}))
         m = self.meta(sid)
         self.assertEqual((m["status"], m["native_session_id"]), ("crashed", native))
         fin = self.evs(sid)[-1]
@@ -502,20 +533,29 @@ class SessionTests(Base):
 
     def test_reconcile_stops_harness_group_members_before_releasing_claim(self):
         _, wt1, wt2 = self.git_worktrees()
-        pid_file = os.path.join(self.tmp, "grandchild.pid")
-        script = self.brief("import os, pathlib, time\n"
-                            "pathlib.Path(%r).write_text(str(os.getpid()))\n"
-                            "time.sleep(60)\n" % pid_file, "grandchild.py")
-        sid = self.dispatch("felix", "@fake sh %s %s" % (sys.executable, script), wt1, "--owned", "shared/**")
+        prompt, pid_file, stop_file = self.orphan_fixture()
+        sid = self.dispatch("felix", prompt, wt1, "--owned", "shared/**")
         until(lambda: os.path.isfile(pid_file) and os.path.getsize(pid_file), what="grandchild pid")
         with open(pid_file) as f:
             grandchild = int(f.read())
         meta = self.meta(sid)
-        self.assertEqual(os.getpgid(grandchild), meta["child_pid"])
+        child = meta["child_pid"]
+        self.assertEqual(os.getpgid(grandchild), child)
+        automatic = self.pidfd_group_supported(child)
         os.kill(meta["supervisor"]["pid"], signal.SIGKILL)
         until(lambda: not pid_alive(meta["supervisor"]["pid"]), what="supervisor gone")
         self.assertTrue(pid_alive(grandchild))
-        # A competing claim in another worktree reconciles and stops the entire orphan group first.
+        if not automatic:
+            code, data = self.rt("dispatch", "felix", "--cwd", wt2, "--owned", "shared/**",
+                                 "--brief", self.brief("@fake text replacement"))
+            self.assertEqual(code, 3, data)
+            self.assertIn("manually", data["reason"])
+            claim = os.path.join(meta["git"]["common"], "quintet-rt", "claims", sid + ".json")
+            self.assertTrue(os.path.isfile(claim))
+            self.assertEqual(self.meta(sid)["status"], "running")
+            open(stop_file, "w").close()
+            until(lambda: not supervisor._group_alive(child), what="manually stopped orphan group")
+        # A competing claim reconciles the old session before taking ownership.
         new = self.run_to_end("felix", "@fake text replacement", wt2, "--owned", "shared/**")
         self.assertEqual(self.meta(new)["status"], "completed", self.evs(new))
         self.assertEqual(self.meta(sid)["status"], "crashed")
@@ -523,8 +563,11 @@ class SessionTests(Base):
 
     def test_wait_notices_dead_supervisor(self):
         sid = self.dispatch("vera", "@fake sleep 60")
-        until(lambda: self.meta(sid)["child_pid"])
+        child = until(lambda: self.meta(sid)["child_pid"])
+        automatic = self.pidfd_group_supported(child)
         os.kill(self.meta(sid)["supervisor"]["pid"], signal.SIGKILL)
+        if not automatic:
+            until(lambda: not supervisor._group_alive(child), what="orphan exiting on stdin EOF")
         code, data = self.rt("wait", sid, "--timeout", 20)
         self.assertEqual((code, data["sessions"][0]["status"]), (1, "crashed"))
 
@@ -865,6 +908,41 @@ class StateTests(Base):
         self.default_config()
         code, data = self.rt("status")
         self.assertEqual((code, [x["id"] for x in data["sessions"]]), (0, [good]))
+
+    def test_status_and_reconcile_isolate_blocked_orphans(self):
+        st = state.Store(self.state)
+        dead_supervisor = {"pid": 2, "token": None}
+        blocked = self.fake_session(st, supervisor=dead_supervisor, child_pid=200)
+        gone = self.fake_session(st, supervisor=dead_supervisor)
+        with mock.patch.object(state, "pid_token", return_value=None), \
+                mock.patch.object(supervisor, "_group_alive", return_value=True) as group_alive, \
+                mock.patch.object(os, "killpg") as killpg:
+            code, data = self.rt("status", gone)
+            self.assertEqual(code, 0, data)
+            self.assertEqual([s["id"] for s in data["sessions"]], [gone])
+            self.assertEqual(data["sessions"][0]["status"], "crashed")
+            group_alive.assert_not_called()
+
+            another = self.fake_session(st, supervisor=dead_supervisor)
+            code, result = self.rt("reconcile")
+            self.assertEqual((code, result["crashed"]), (3, [another]), result)
+            reasons = result["recovery_blocked"]
+            self.assertEqual(list(reasons), [blocked])
+            self.assertIn("manually", reasons[blocked])
+
+            code, data = self.rt("status")
+            self.assertEqual(code, 0, data)
+            sessions = {session["id"]: session for session in data["sessions"]}
+            self.assertEqual(set(sessions), {gone, another, blocked})
+            self.assertEqual(sessions[blocked]["status"], "running")
+            self.assertEqual(sessions[blocked]["recovery_blocked"], reasons[blocked])
+            for sid in (gone, another):
+                self.assertEqual(sessions[sid]["status"], "crashed")
+                self.assertNotIn("recovery_blocked", sessions[sid])
+
+            group_alive.return_value = False
+            self.assertEqual(self.rt("reconcile"), (0, {"crashed": [blocked]}))
+            killpg.assert_not_called()
 
     def test_torn_trailing_journal_line_is_tolerated(self):
         p = os.path.join(self.tmp, "torn.jsonl")

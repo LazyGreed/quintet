@@ -2,8 +2,10 @@
 
 Run: python3 -B -m unittest discover -s tests -p 'test_rt_hardening.py'
 """
+import errno
 import json
 import os
+import select
 import signal
 import stat
 import sys
@@ -348,11 +350,82 @@ class LaunchValidationTests(core.Base):
             code, plan = self.rt("plan", "vera", "--cwd", self.cwd())
             self.assertEqual((code, plan["permissions"], plan["tool_restriction"]), (0, "bypass", "none"))
 
+
+class OrphanRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.meta = {"id": "session", "child_pid": 200, "child_token": "original-token"}
+        self.calls = mock.Mock()
+        for module, name, result in (
+            (state, "pid_token", "original-token"),
+            (os, "pidfd_open", 42),
+            (os, "getpgrp", 100),
+            (os, "getpgid", 200),
+            (os, "getsid", 200),
+            (os, "killpg", None),
+            (os, "close", None),
+            (signal, "pidfd_send_signal", None),
+            (select, "poll", mock.Mock()),
+            (supervisor, "_group_alive", False),
+        ):
+            patch = mock.patch.object(module, name, return_value=result, create=True)
+            self.calls.attach_mock(patch.start(), name)
+            self.addCleanup(patch.stop)
+        self.calls.poll.return_value.poll.return_value = []
+
     def test_orphan_reconciliation_never_signals_reused_pid(self):
-        with mock.patch.object(state, "pid_token", return_value="different-token"), \
-                mock.patch.object(os, "killpg") as kill:
-            supervisor._reconcile_child({"id": "session", "child_pid": 200, "child_token": "original-token"})
-        kill.assert_not_called()
+        self.calls.pid_token.return_value = "different-token"
+        supervisor._reconcile_child(self.meta)
+        self.calls.pidfd_open.assert_not_called()
+        self.calls.pidfd_send_signal.assert_not_called()
+        self.calls.killpg.assert_not_called()
+
+    def test_signal_only_through_pidfd_after_verifying_leader(self):
+        supervisor._reconcile_child(self.meta)
+        self.assertEqual(self.calls.mock_calls[:3],
+                         [mock.call.pid_token(200), mock.call.pidfd_open(200), mock.call.pid_token(200)])
+        self.calls.getpgid.assert_called_once_with(200)
+        self.calls.getsid.assert_called_once_with(200)
+        self.calls.poll.return_value.register.assert_called_once_with(42, select.POLLIN)
+        self.calls.poll.return_value.poll.assert_called_once_with(0)
+        self.calls.pidfd_send_signal.assert_called_once_with(42, signal.SIGKILL, None, 1 << 2)
+        self.calls.close.assert_called_once_with(42)
+        self.calls.killpg.assert_not_called()
+
+    def test_handle_verification_failure_requires_manual_recovery(self):
+        self.calls._group_alive.return_value = True
+        for failure in ("reused PID", "wrong group", "wrong session", "exited pidfd target"):
+            with self.subTest(failure=failure):
+                self.calls.reset_mock()
+                self.calls.pid_token.side_effect = ["original-token", "reused-token"] if failure == "reused PID" else None
+                self.calls.getpgid.return_value = 100 if failure == "wrong group" else 200
+                self.calls.getsid.return_value = 100 if failure == "wrong session" else 200
+                self.calls.poll.return_value.poll.return_value = [(42, select.POLLIN)] if failure == "exited pidfd target" else []
+                with self.assertRaisesRegex(policy.Blocked, "manually.*retry reconciliation"):
+                    supervisor._reconcile_child(self.meta)
+                self.calls.close.assert_called_once_with(42)
+                self.calls.pidfd_send_signal.assert_not_called()
+                self.calls.killpg.assert_not_called()
+
+    def test_kernel_or_policy_rejection_retains_live_orphan_for_manual_recovery(self):
+        for error in (errno.EINVAL, errno.EPERM, errno.ESRCH):
+            with self.subTest(errno=error):
+                self.calls.reset_mock()
+                self.calls.pidfd_send_signal.side_effect = OSError(error, os.strerror(error))
+                self.calls._group_alive.side_effect = [True, False]
+                with self.assertRaisesRegex(policy.Blocked, "manually.*retry reconciliation"):
+                    supervisor._reconcile_child(self.meta)
+                supervisor._reconcile_child(self.meta)
+                self.assertEqual(self.calls.close.call_args_list, [mock.call(42), mock.call(42)])
+                self.calls.killpg.assert_not_called()
+
+    def test_missing_pidfd_support_blocks_only_while_group_is_alive(self):
+        self.calls._group_alive.side_effect = [True, False]
+        with mock.patch.object(os, "pidfd_open", None):
+            with self.assertRaisesRegex(policy.Blocked, "Python pidfd signaling is unavailable"):
+                supervisor._reconcile_child(self.meta)
+            supervisor._reconcile_child(self.meta)
+        self.calls.pidfd_send_signal.assert_not_called()
+        self.calls.killpg.assert_not_called()
 
 
 class AccountIsolationTests(core.Base):
