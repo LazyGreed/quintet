@@ -5,13 +5,13 @@
     QUINTET_LIVE=1 python3 -B bench/run.py [-n 3]       # live: pi, 2*N real (tiny) sessions on the user's account
 
 For each of N repeats it runs the same tiny read-only prompt twice, alternating to spread drift:
-  runtime  `quintet-rt dispatch vera` (bwrap sandbox, scratch home, supervisor, normalized events), and
-  direct   the harness started by hand with the same flags the adapter uses (no sandbox, no supervisor).
+  runtime  `quintet-rt dispatch vera` (trusted host execution, supervisor, normalized events), and
+  direct   the harness started by hand with the same flags the adapter uses, without the runtime supervisor.
 Measured per run (all by this script, nothing is estimated):
   latency_s       wall time from just before the dispatch/spawn to the observed terminal state
   sup_cpu_s       supervisor process CPU (utime+stime), runtime only; sup_rss_mb its peak RSS
-  tree_cpu_s      sampled CPU of every process below the supervisor (runtime: bwrap + harness) or of the harness tree
-                  including the harness itself (direct); tree_cpu_exact_s is the exact wait4 CPU of the direct run
+  tree_cpu_s      sampled CPU of the processes below the supervisor (runtime) or of the harness tree including the
+                  harness itself (direct). tree_cpu_exact_s is the exact wait4 CPU of the direct run
   tree_rss_mb     peak summed RSS of that tree (shared pages are counted once per process, so it is an upper bound)
   cli_cpu_s       CPU of the `quintet-rt dispatch` process itself (RUSAGE_CHILDREN delta), runtime only
   events          normalized events (runtime) / raw protocol lines (direct); raw_lines is the runtime's raw log
@@ -20,8 +20,7 @@ Measured per run (all by this script, nothing is estimated):
 CPU and RSS come from /proc sampled every ~50 ms, so each is a lower bound for CPU of short-lived processes (a
 process that exits between samples keeps its last sampled value) and tiny runs are noisy. N=3 cannot separate
 model-latency variance from runtime overhead; the table reports mean/min/max and does not assert significance.
-The direct arm runs with the runtime's env allowlist and a temp HOME / harness config dir holding only the copied
-credential file, but it is NOT sandboxed (the runtime arm is). The first pair is a cold start unless --warmup K.
+Both live arms inherit the operator's native Pi configuration. The first pair is a cold start unless --warmup K.
 Results go to bench/results/ (git-ignored). Without QUINTET_LIVE=1 and without --fake it prints NOT RUN, exit 0.
 Exit code: 1 on FAIL, 3 on BLOCKED (auth/rate limit/quota/unavailable, a doctor that is not ready, dispatch exit 3),
 else 0. The live run is gated on the doctor exactly like tests/live-rt-smoke.py. A fake PASS prints as
@@ -33,11 +32,9 @@ import importlib.util
 import json
 import os
 import resource
-import shutil
 import statistics
 import subprocess
 import sys
-import tempfile
 import queue
 import signal
 import threading
@@ -179,41 +176,17 @@ def direct_argv(fake, prompt):
     return argv, {"PI_OFFLINE": "1", "PI_SKIP_VERSION_CHECK": "1"}, msgs
 
 
-def direct_env(fake, scratch, extra):
-    """The direct arm gets what the runtime's arm gets: the policy's env allowlist, HOME and the harness config dir
-    pointing at a temp dir that holds only the credential files (so it reads no real settings and leaves no session
-    files in the real config dir). Unlike the runtime arm it is NOT sandboxed (no bwrap, real filesystem)."""
+def direct_env(extra):
+    """Use the runtime's environment policy with the inherited Pi configuration."""
     from quintet_rt import policy
-    env = {k: os.environ[k] for k in policy.ENV_ALLOW if k in os.environ}
-    home = os.path.join(scratch, "home")
-    os.makedirs(home)
-    if not fake:
-        from quintet_rt.adapters import pi as pa
-        cred = pa.Adapter().credential_spec()
-        src = os.path.expanduser(os.environ.get(cred.env_var) or cred.default_dir)
-        cfg = os.path.join(scratch, "agent")
-        os.makedirs(cfg, mode=0o700)
-        for name in cred.files:  # never printed or logged
-            f = os.path.join(src, name)
-            if os.path.isfile(f):
-                shutil.copyfile(f, os.path.join(cfg, name))
-                os.chmod(os.path.join(cfg, name), 0o600)
-        env[cred.env_var] = cfg
-    env["HOME"] = home
-    env["QUINTET_WORKER"] = "1"  # same recursion guard as the runtime arm
-    env.update(extra)
-    return env
+    return policy.clean_env(None, extra)
 
 
 def run_direct(sbx, cwd, prompt, fake, timeout):
     if not prompt:
         return {"mode": "direct", "status": "FAIL", "detail": "no composed prompt from the runtime arm; pair not run"}
     argv, extra, msgs = direct_argv(fake, prompt)
-    scratch = tempfile.mkdtemp(prefix="qrt-bench-direct-", dir=sbx.root)
-    try:
-        return _run_direct(sbx, cwd, argv, direct_env(fake, scratch, extra), msgs, fake, timeout)
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+    return _run_direct(sbx, cwd, argv, direct_env(extra), msgs, fake, timeout)
 
 
 def _kill_group(proc):

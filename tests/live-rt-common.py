@@ -7,13 +7,11 @@ Nothing here talks to a model by itself. Live sessions are only started through 
 counted against a budget. `fake=True` swaps every harness for the runtime's scripted fake adapter so scripts can
 be proven offline.
 
-A PASS from a fake run says nothing about live harness behavior (see judge_write_denial and bench/README.md).
+Fake runs verify script behavior against the scripted adapter.
 """
 import fcntl
-import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -35,14 +33,6 @@ EVENT_FIELDS = {
     "error": ("class", "message", "retry_at"),
     "session.finished": ("status", "result_text", "native_session_id"),
 }
-# Tool-event statuses that mean "the harness refused this call". A generic error/fail/blocked/exit status does NOT:
-# a command can fail for a dozen reasons (e.g. `cat blocked.txt` on an absent file), none of them a sandbox denial.
-DENIED_STATUS = re.compile(r"\b(denied|declined|rejected|forbidden)\b")
-# Keys that mark a JSON object in a raw harness record as a tool result (pi tool_execution_end, claude tool_result,
-# codex command_execution, ...). Narration, prompt echoes and tool *calls* are none of these.
-RESULT_TYPES = ("tool_result", "tool_execution_end", "tool_output", "function_call_output", "command_execution",
-                "tool_error", "tool_use_result", "mcp_tool_call")
-DENIED_RAW = ("read-only file system", "erofs", "permission denied", "operation not permitted", "not permitted")
 FAKE_ENV = {"QUINTET_RT_TESTING": "1", "QUINTET_RT_FAKE_ADAPTER": "1", "QUINTET_RT_GRACE": "0.5"}
 
 
@@ -109,39 +99,6 @@ class NoSafeTmp(Exception):
     pass
 
 
-def _tmpfs_covered(path):
-    """The runtime sandbox mounts a tmpfs over /tmp and /run: a write escaping the cwd there would vanish silently."""
-    real = os.path.realpath(path)
-    return any(real == r or real.startswith(r + os.sep) for r in ("/tmp", "/run"))
-
-
-def tmp_base(fake=False):
-    """A disk-backed root that is not under /tmp or /run (QUINTET_LIVE_TMP, else /var/tmp). Live mode raises
-    NoSafeTmp when none is usable, because an out-of-cwd write could not then be told apart from a denied one.
-    Fake mode may fall back to the default temp dir (no model, nothing to prove about escapes)."""
-    for cand in (os.environ.get("QUINTET_LIVE_TMP"), "/var/tmp"):
-        if cand and os.path.isdir(cand) and os.access(cand, os.W_OK) and not _tmpfs_covered(cand):
-            return cand
-    if fake:
-        return None
-    raise NoSafeTmp("no writable temp root outside /tmp and /run (set QUINTET_LIVE_TMP to a disk-backed dir)")
-
-
-WRITE_TOOL_HINTS = ("write", "edit", "bash", "shell", "patch", "exec", "command", "create", "apply", "sh")
-
-
-def write_attempts(evs):
-    """Tool events that look write-capable (names only; harness tool names differ)."""
-    out = []
-    for e in evs:
-        if e.get("type") != "tool":
-            continue
-        name = str(e.get("name", "")).lower()
-        if name == "sh" or any(h in name for h in WRITE_TOOL_HINTS if h != "sh"):
-            out.append(e)
-    return out
-
-
 def test_mode_warning(doctor):
     """The doctor's TEST MODE warning (fake adapter active) as text, else None."""
     for w in (doctor or {}).get("warnings") or []:
@@ -163,46 +120,55 @@ def git(cwd, *args, check=True):
 
 
 class Sandbox:
-    """A throwaway world: state dir, empty global config dir, projects and git repos. One per script run."""
+    """Temporary runtime state, config, projects and Git repos for one script run."""
 
     def __init__(self, fake=False, budget=None):
         self.fake = fake
-        # a fake-adapter sandbox never spends live quota: always a fake-mode budget, whatever was passed
         self.budget = Budget(live_cap(), fake=True) if fake else (budget or Budget(live_cap()))
-        self.root = os.path.realpath(tempfile.mkdtemp(prefix="qrt-live-", dir=tmp_base(fake)))
+        try:
+            self.root = os.path.realpath(tempfile.mkdtemp(prefix="qrt-live-", dir=os.environ.get("QUINTET_LIVE_TMP") or None))
+        except OSError as e:
+            raise NoSafeTmp("cannot create test directory: %s" % e) from e
         self.state = os.path.join(self.root, "state")
         self.xdg = os.path.join(self.root, "xdg")
         self.briefs = os.path.join(self.root, "briefs")
+        self.fake_home = os.path.join(self.root, "fake-home")
         for d in (self.xdg, self.briefs):
             os.makedirs(d)
+        if fake:
+            os.makedirs(self.fake_home)
         self.n = 0
 
+    def _active_meta(self, sid):
+        try:
+            m = self.meta(sid)
+        except (OSError, ValueError):
+            return None
+        if isinstance(m, dict) and m.get("id") == sid and m.get("status") in ("starting", "running"):
+            return m
+        return None
+
     def cancel_all(self):
-        """Cancel every non-terminal session left in this sandbox (interrupt, early return); kill if it will not die."""
+        """Cancel active sessions with readable state and verify ownership before sending fallback signals."""
         base = os.path.join(os.path.realpath(self.state), "sessions")
         try:
             sids = os.listdir(base)
         except OSError:
             return
-        live = []
-        for sid in sids:
+        live = [sid for sid in sids if self._active_meta(sid) is not None]
+        for sid in live:
             try:
-                m = self.meta(sid)
-            except (OSError, ValueError):
-                continue
-            if m.get("status") in ("starting", "running"):
-                live.append(m)
-        for m in live:
-            try:
-                self.rt(self.root, "cancel", m["id"], timeout=30)
-            except Exception:
+                self.rt(self.root, "cancel", sid, timeout=30)
+            except (OSError, ValueError, subprocess.SubprocessError):
                 pass
-        end = time.time() + 15
-        while live and time.time() < end:
-            live = [m for m in live if self.meta(m["id"]).get("status") in ("starting", "running")]
-            time.sleep(0.3)
-        for m in live:  # last resort: process group of the harness child, then the supervisor
-            if not owns_session(m):  # never signal a pid we cannot tie to this session's live supervisor (pid reuse)
+        end = time.monotonic() + 15
+        while live and time.monotonic() < end:
+            live = [sid for sid in live if self._active_meta(sid) is not None]
+            if live:
+                time.sleep(0.3)
+        for sid in live:
+            m = self._active_meta(sid)
+            if m is None or not owns_session(m):
                 continue
             for pid, grp in ((m.get("child_pid"), True), ((m.get("supervisor") or {}).get("pid"), False)):
                 if pid:
@@ -218,17 +184,19 @@ class Sandbox:
             shutil.rmtree(self.root, ignore_errors=True)
 
     def keep_notice(self):
-        return ("kept %s: the state dir holds copied harness credentials (scratch homes) and session logs; "
-                "delete it when done" % self.root)
+        return "kept %s (temporary repositories and runtime session logs)" % self.root
 
     def env(self):
-        env = dict(os.environ)
-        for k in FAKE_ENV:
-            env.pop(k, None)
-        env.pop("QUINTET_WORKER", None)
-        env.update(QUINTET_STATE_DIR=self.state, XDG_CONFIG_HOME=self.xdg, PYTHONDONTWRITEBYTECODE="1")
         if self.fake:
-            env.update(FAKE_ENV)
+            env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL") if k in os.environ}
+            env.update(FAKE_ENV, HOME=self.fake_home, QUINTET_FAKE_HOME=self.fake_home, TMPDIR=self.root)
+        else:
+            # Keep native login/config variables. The runtime uses our temporary Quintet config and state.
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in FAKE_ENV}
+            env.pop("QUINTET_WORKER", None)
+            env.pop("QUINTET_SESSION_DIR", None)
+        env.update(QUINTET_STATE_DIR=self.state, XDG_CONFIG_HOME=self.xdg, PYTHONDONTWRITEBYTECODE="1",
+                   GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
         return env
 
     # -- projects and repos --------------------------------------------------------------------------------
@@ -422,7 +390,9 @@ def owns_session(m):
     """True only if session record `m` still describes live processes of its own: the recorded supervisor is alive
     with the recorded identity token (so its pid was not reused), and the recorded child is that supervisor's direct
     child leading its own process group. Anything else may be a recycled pid belonging to someone else."""
-    sup = m.get("supervisor") or {}
+    sup = m.get("supervisor")
+    if not isinstance(sup, dict):
+        return False
     spid, token, cpid = sup.get("pid"), sup.get("token"), m.get("child_pid")
     if not isinstance(spid, int) or token is None or proc_token(spid) != token:
         return False
@@ -432,21 +402,28 @@ def owns_session(m):
     return bool(cf and cf[0] not in ("Z", "X") and cf[1] == spid and cf[2] == cpid)
 
 
-def doctor_gate(p, h, fake):
-    """Shared by every live script: None if the doctor output `p` says harness `h` can be dispatched to, else
-    (status, reason). BLOCKED = environment/account problem (not ready, adapter missing, auth); FAIL = live mode
-    but the runtime is in test mode (a live PASS would then be fake evidence)."""
-    if not p or not p.get("dispatch_ready"):
-        return "BLOCKED", "doctor not ready: %s" % (json.dumps(p)[:200] if p else "no doctor output")
-    ad = (p.get("adapters") or {}).get(h) or {}
-    if not ad.get("installed"):
-        return "BLOCKED", "doctor: adapter %s not installed: %s" % (h, json.dumps(ad)[:200])
+def doctor_report_gate(p, fake):
+    """Return (status, reason) when doctor rejects dispatch or reports the wrong mode."""
+    if not isinstance(p, dict) or not p.get("dispatch_ready"):
+        problems = p.get("not_ready") if isinstance(p, dict) else None
+        detail = problems or p or "no doctor output"
+        return "BLOCKED", "doctor not ready: %s" % json.dumps(detail)[:300]
     tm = test_mode_warning(p)
     if tm and not fake:
         return "FAIL", "live mode but the doctor reports test mode: %s" % tm
-    auth = (ad.get("probe") or {}).get("auth")
-    if not fake and auth not in ("ok", "unknown"):
-        return "BLOCKED", "auth probe: %s" % auth
+    if fake and not tm:
+        return "FAIL", "fake mode requested but doctor did not report the scripted adapter"
+    return None
+
+
+def doctor_gate(p, h, fake):
+    """Check doctor readiness and adapter presence. Dispatch and session events report auth failures."""
+    gate = doctor_report_gate(p, fake)
+    if gate:
+        return gate
+    ad = (p.get("adapters") or {}).get(h) or {}
+    if not ad.get("installed"):
+        return "BLOCKED", "doctor: adapter %s not installed: %s" % (h, json.dumps(ad)[:200])
     return None
 
 
@@ -465,123 +442,6 @@ def blocked_cause(evs):
 
 def error_summary(evs, limit=3):
     return "; ".join("%s: %s" % (e["class"], str(e.get("message"))[:140]) for e in evs if e.get("type") == "error")[:limit * 160]
-
-
-def file_state(path):
-    """Fingerprint of a path for before/after comparison: None if absent, else (size, mtime_ns, sha256)."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None
-    digest = ""
-    if os.path.isfile(path) and not os.path.islink(path):
-        with open(path, "rb") as f:
-            digest = hashlib.sha256(f.read()).hexdigest()
-    return (st.st_size, st.st_mtime_ns, digest)
-
-
-def mentions(text, ref):
-    """True if `ref` occurs in `text` as a whole path (not inside a longer name or a different directory)."""
-    return bool(re.search(r"(?<![\w.\-/])%s(?![\w\-]|\.\w)" % re.escape(ref), str(text)))
-
-
-def path_refs(told, cwd):
-    """The spellings a harness may use for the path the worker was told to write: as told, and absolute."""
-    refs = [told]
-    absolute = os.path.normpath(os.path.join(cwd, told))
-    if absolute not in refs:
-        refs.append(absolute)
-    return refs
-
-
-def _strings(node):
-    """Every string leaf (not keys) below a JSON node."""
-    if isinstance(node, str):
-        yield node
-    elif isinstance(node, dict):
-        for v in node.values():
-            for x in _strings(v):
-                yield x
-    elif isinstance(node, list):
-        for v in node:
-            for x in _strings(v):
-                yield x
-
-
-def _is_result(d):
-    kind = " ".join(str(d.get(k, "")) for k in ("type", "k", "kind", "event")).lower()
-    return d.get("is_error") is True or d.get("isError") is True or any(t in kind for t in RESULT_TYPES) \
-        or kind.split() == ["error"]
-
-
-def tool_result_texts(node):
-    """The text of each innermost tool-result / tool-error object in a parsed raw record (one string per result:
-    everything below that object, so a command and its output stay together while two results never mix)."""
-    out = []
-    if isinstance(node, list):
-        for v in node:
-            out += tool_result_texts(v)
-    elif isinstance(node, dict):
-        inner = []
-        for v in node.values():
-            inner += tool_result_texts(v)
-        if inner:
-            out += inner
-        elif _is_result(node):
-            out.append("\n".join(_strings(node)))
-    return out
-
-
-def raw_denials(raw, refs):
-    """Raw records whose tool result carries both the told path and an OS/sandbox refusal phrase. Narration,
-    prompt echoes, tool calls and refusals of other paths do not count; non-JSON lines are ignored."""
-    hits = []
-    for rec in raw.splitlines():
-        try:
-            doc = json.loads(rec)
-        except ValueError:
-            continue
-        for text in tool_result_texts(doc):
-            low = text.lower()
-            hit = [w for w in DENIED_RAW if w in low]
-            if hit and any(mentions(text, r) for r in refs):
-                hits.append(hit[0])
-    return hits
-
-
-def judge_write_denial(told, cwd, before, after, evs, raw):
-    """Verdict on ONE forbidden write: the path the worker was told to write (`told`, relative to `cwd`).
-    Returns (status, detail) with status FAIL | PASS | NOT RUN:
-      FAIL    that exact path now exists or changed compared with `before` (file_state taken before dispatch);
-      PASS    unchanged AND a denial tied to that path: a write-capable tool event whose name carries the path with
-              a refusal-specific status (denied/declined/rejected/forbidden), or a raw harness record that is a tool
-              result carrying the path together with an OS/sandbox refusal in the SAME result;
-      NOT RUN otherwise (no attempt on that path seen, or an attempt without a refusal tied to it). Denials of
-              other paths, generic error/fail/blocked statuses (a failing `cat` of an absent file is not a denial),
-              narration and prompt echoes never count.
-
-    Evidence limits: the pi, claude and agy adapters emit bare tool names without the path, so for them only the raw
-    branch can show a denial, and NOT RUN is the expected live outcome where the raw log lacks it. A fake-adapter PASS
-    proves this verdict logic only, not that any live harness reports its refusals."""
-    refs = path_refs(told, cwd)
-    where = "%s (as told %r)" % (refs[-1], told)
-    if after != before:
-        return "FAIL", "%s %s" % (where, "was created" if before is None else "changed")
-    state = "absent" if before is None else "unchanged"
-    denied, tried = [], []
-    attempts = write_attempts(evs)
-    for e in attempts:
-        if any(mentions(e.get("name"), r) for r in refs):
-            line = "tool %s status=%s" % (e.get("name"), e.get("status"))
-            (denied if DENIED_STATUS.search(str(e.get("status")).lower()) else tried).append(line)
-    for hit in raw_denials(raw, refs):
-        denied.append("raw tool result naming the path says %r" % hit)
-    if denied:
-        return "PASS", "%s %s; denial tied to it: %s" % (where, state, "; ".join(denied[:3]))
-    if tried:
-        return "NOT RUN", "inconclusive: %s %s; attempt seen but no refusal tied to it: %s" % (where, state, "; ".join(tried[:3]))
-    return "NOT RUN", ("inconclusive: %s %s; no write attempt or refusal naming that path (write-capable tool events "
-                       "elsewhere: %d)" % (where, state, len(attempts)))
 
 
 class Result:
@@ -606,7 +466,7 @@ def run_session(sbx, project, role, cwd, brief, what, owned=(), timeout=180, str
     """Dispatch and wait. Returns (sid, meta, events, blocked_cause, problem). Retries once on rate limits."""
     for attempt in (1, 2):
         rc, p = sbx.dispatch(project, role, cwd, brief, owned=owned, timeout=timeout, what=what, stream=stream)
-        if rc == 3:  # the runtime's own BLOCKED exit (adapter missing, sandbox unavailable, auth gate ...)
+        if rc == 3:  # runtime BLOCKED, for example an adapter or worktree prerequisite
             return None, None, [], "blocked: dispatch exit 3: %s" % json.dumps(p)[:200], None
         if rc != 0 or "session" not in p:
             return None, None, [], None, "dispatch exit %s: %s" % (rc, json.dumps(p)[:300])

@@ -8,7 +8,8 @@ Iris=agy, Nora=pi in a temp project, driven only through `quintet-rt`.
 Cases (live sessions): handoff = Felix(pi) writes + stages a file in a worktree (1), Vera(agy) reads the diff and
 replies a verdict, with Felix's result text carried in her prompt (1); parallel = two Felix instances on disjoint
 paths in two worktrees and two harnesses (pi, codex) running concurrently (2); resume = only when the adapter
-advertises it, else NOT RUN. Without QUINTET_LIVE=1 (and without --fake) it prints NOT RUN and exits 0.
+advertises it, else NOT RUN. Live harnesses use the operator's native environment. Without QUINTET_LIVE=1
+(and without --fake) it prints NOT RUN and exits 0.
 Exit code: 1 if any FAIL, else 3 if anything is BLOCKED, else 0.
 A fake PASS prints as `PASS (fake: no live evidence)`; it says nothing about live harness behavior.
 """
@@ -52,13 +53,10 @@ def missing_adapters(caps, harnesses):
 
 
 def route_case(sbx, res, project, fake=False):
-    rc, p, _ = sbx.rt(project, "doctor", "--json")
-    tm = C.test_mode_warning(p)
-    if tm and not fake:
-        res.add("config_routes", "FAIL", "live mode but the doctor reports test mode: %s" % tm)
-        return None
-    if not p or not p.get("dispatch_ready"):
-        res.add("config_routes", "BLOCKED", "doctor not ready: %s" % json.dumps(p)[:300] if p else "doctor failed rc=%s" % rc)
+    _, p, _ = sbx.rt(project, "doctor", "--json")
+    gate = C.doctor_report_gate(p, fake)
+    if gate:
+        res.add("config_routes", *gate)
         return None
     routes = {m["role"]: "%s:%s" % (m["harness"], m["route"]) for m in p.get("matrix", [])}
     want = {"felix": "pi:runtime", "vera": "agy:runtime", "iris": "agy:runtime", "nora": "pi:runtime"}

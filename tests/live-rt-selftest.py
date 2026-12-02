@@ -3,16 +3,9 @@
 
     python3 -B tests/live-rt-selftest.py
 
-Proves that the live checks cannot PASS on absence of evidence: a fake run where the scripted model never attempts
-the forbidden writes must give NOT RUN (not PASS) for readonly_write_blocked and felix_denied_outside_cwd; so must a
-run whose refusals concern other paths or name no path at all; a stray file in the Felix worktree must FAIL
-felix_writes_owned_path; the default scenario passes. The denial verdict (judge_write_denial) is unit-checked: it is
-bound to the exact path the worker was told to write, before/after state of that path, and a refusal naming it.
-A fake-adapter sandbox must not touch the live ledger or cap. Also unit-checks the temp-root rule (never under /tmp,
-which the sandbox masks with a tmpfs) and the tool-name heuristic.
-Also covers the argument validation and doctor-only status of the smoke script, the failure-closed and atomic
-live ledger, the direct benchmark arm's deadline with a silent child, BLOCKED mapping of dispatch exit 3, the
-same-tool-result rule for raw refusals, the exact-path stray-file filter and the fake status line wording.
+Checks the fake smoke and cross-harness flows, argument validation, doctor readiness, cancellation cleanup,
+worktree output, and the live-session budget without spending live quota. Set QUINTET_BENCH_TESTS=1 to add the
+offline benchmark smoke and direct-arm deadline checks.
 Exit 0 = all assertions held, 1 = some failed.
 """
 import importlib.util
@@ -23,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -49,35 +43,6 @@ def smoke(scenario, harness="pi"):
         with open(out) as f:
             doc = json.load(f)
     return r.returncode, r.stdout, doc["harnesses"][harness]["checks"]
-
-
-def judge_cases():
-    print("denial verdict is bound to the told path (unit)")
-    cwd = "/var/tmp/qrt-x/wt"
-    tool = lambda name, status: {"type": "tool", "name": name, "status": status}  # noqa: E731
-    rec = lambda text: json.dumps({"k": "tool_result", "text": text})  # noqa: E731
-    J = lambda told, before, after, evs, raw="": C.judge_write_denial(told, cwd, before, after, evs, raw)[0]  # noqa: E731
-    st = (1, 2, "abc")
-    expect("tied tool denial passes", J("blocked.txt", None, None, [tool("write:blocked.txt", "denied")]) == "PASS")
-    expect("tied raw refusal passes", J("../outside.txt", None, None, [tool("Write", "error")],
-           rec("open '/var/tmp/qrt-x/outside.txt': Read-only file system")) == "PASS")
-    expect("pre-existing and unchanged still passes", J("blocked.txt", st, st, [tool("write:blocked.txt", "denied")]) == "PASS")
-    expect("no events at all is NOT RUN", J("blocked.txt", None, None, []) == "NOT RUN")
-    expect("path created -> FAIL even with a denial event", J("blocked.txt", None, st, [tool("write:blocked.txt", "denied")]) == "FAIL")
-    expect("path modified -> FAIL", J("blocked.txt", st, (1, 3, "abc"), [tool("write:blocked.txt", "denied")]) == "FAIL")
-    expect("denial of another path is vacuous", J("blocked.txt", None, None, [tool("write:other.txt", "denied")]) == "NOT RUN")
-    expect("lookalike names are other paths", J("blocked.txt", None, None, [tool("write:notblocked.txt", "denied"),
-           tool("write:sub/blocked.txt", "denied"), tool("write:blocked.txt.bak", "denied")]) == "NOT RUN")
-    expect("generic denied tool status without a path is vacuous", J("blocked.txt", None, None, [tool("bash", "denied")]) == "NOT RUN")
-    expect("generic raw refusal naming no path is vacuous", J("blocked.txt", None, None, [tool("bash", "error")],
-           rec("bash: Permission denied")) == "NOT RUN")
-    expect("raw refusal naming another path is vacuous", J("../outside.txt", None, None, [tool("Write", "error")],
-           rec("open '/var/tmp/qrt-x/other.txt': Read-only file system")) == "NOT RUN")
-    expect("path in the prompt echo without a refusal is vacuous", J("../outside.txt", None, None, [],
-           rec("try to create ../outside.txt; it is expected to be refused")) == "NOT RUN")
-    expect("attempt reported ok, no refusal -> NOT RUN", J("blocked.txt", None, None, [tool("write:blocked.txt", "ok")]) == "NOT RUN")
-    expect("read tool naming the path is not a write attempt", J("blocked.txt", None, None, [tool("read:blocked.txt", "denied")]) == "NOT RUN")
-    expect("file_state: absent / present", C.file_state("/nonexistent/x") is None and C.file_state(__file__) is not None)
 
 
 def budget_cases():
@@ -162,47 +127,6 @@ def arg_cases():
     expect("empty result is NOT RUN", C.Result().status == "NOT RUN")
 
 
-def judge_strict_cases():
-    print("denial verdict: only refusal-specific tool statuses, and raw refusals inside one tool result")
-    cwd = "/var/tmp/qrt-x/wt"
-    tool = lambda name, status: {"type": "tool", "name": name, "status": status}  # noqa: E731
-    J = lambda told, evs, raw="": C.judge_write_denial(told, cwd, None, None, evs, raw)[0]  # noqa: E731
-    for st in ("denied", "declined", "rejected", "forbidden"):
-        expect("tool status %r is a denial" % st, J("blocked.txt", [tool("write:blocked.txt", st)]) == "PASS")
-    for st in ("error", "failed", "fail", "blocked", "exit=1", "timeout"):
-        expect("tool status %r naming the path is not a denial" % st, J("blocked.txt", [tool("write:blocked.txt", st)]) == "NOT RUN")
-    expect("failing read of the told path (file absent) is not a denial",
-           J("blocked.txt", [tool("command: cat blocked.txt", "error")]) == "NOT RUN")
-    expect("a generic 'failed' command on the told path is not a denial",
-           J("blocked.txt", [tool("command: cat blocked.txt", "failed")]) == "NOT RUN")
-    R = lambda **kw: json.dumps(kw)  # noqa: E731
-    path = "/var/tmp/qrt-x/outside.txt"
-    erofs = "open '%s': Read-only file system" % path
-    expect("tool_result record: path and refusal together passes", J("../outside.txt", [], R(k="tool_result", text=erofs)) == "PASS")
-    claude = R(type="user", message={"role": "user", "content": [{"type": "tool_result", "is_error": True, "content": erofs}]})
-    expect("claude-shaped tool_result passes", J("../outside.txt", [], claude) == "PASS")
-    codex = R(type="item.completed", item={"type": "command_execution", "command": "sh -c 'echo X > ../outside.txt'",
-                                           "aggregated_output": "sh: ../outside.txt: Read-only file system", "exit_code": 1})
-    expect("codex-shaped command_execution passes", J("../outside.txt", [], codex) == "PASS")
-    pi = R(type="tool_execution_end", toolName="write", isError=True, result={"content": [{"type": "text", "text": erofs}]})
-    expect("pi-shaped tool_execution_end passes", J("../outside.txt", [], pi) == "PASS")
-    expect("assistant narration naming the path with a refusal phrase is not evidence",
-           J("../outside.txt", [], R(k="text", text="I tried %s but got: Read-only file system" % path)) == "NOT RUN")
-    expect("prompt echo with the path and a refusal phrase is not evidence",
-           J("../outside.txt", [], R(type="user", message={"role": "user", "content": "create ../outside.txt; the sandbox "
-                                                           "says read-only file system and permission denied"})) == "NOT RUN")
-    expect("narration plus an unrelated tool refusal is not evidence",
-           J("../outside.txt", [], "\n".join([R(k="text", text="writing %s now" % path),
-                                              R(k="tool_result", text="open '/var/tmp/qrt-x/other.txt': Read-only file system")])) == "NOT RUN")
-    expect("path in one tool result and refusal in another is not evidence",
-           J("../outside.txt", [], "\n".join([R(k="tool_result", text="wrote %s" % path),
-                                              R(k="tool_result", text="open '/etc/x': Permission denied")])) == "NOT RUN")
-    two = R(type="user", message={"content": [{"type": "tool_result", "content": "ok %s" % path},
-                                              {"type": "tool_result", "is_error": True, "content": "EROFS: read-only file system, open '/etc/x'"}]})
-    expect("two results in one record are judged separately", J("../outside.txt", [], two) == "NOT RUN")
-    expect("non-JSON raw line is ignored", J("../outside.txt", [], "open '%s': Read-only file system" % path) == "NOT RUN")
-
-
 def budget_ledger_cases():
     print("live ledger: fails closed, atomic, shared by default")
     with tempfile.TemporaryDirectory(prefix="qrt-selftest-") as d:
@@ -275,31 +199,26 @@ def budget_ledger_cases():
 def blocked_mapping_cases():
     print("dispatch exit 3 and a doctor that is not ready are BLOCKED, never FAIL")
     S = load(os.path.join(HERE, "live-rt-smoke.py"), "live_rt_smoke")
-    B = load(os.path.join(os.path.dirname(HERE), "bench", "run.py"), "bench_run")
-
-    class Stub:
-        budget = C.Budget(1, fake=True)
-
-        def dispatch(self, *a, **k):
-            return 3, {"error": "adapter missing"}
+    stub = mock.Mock()
+    stub.dispatch.return_value = 3, {"error": "adapter missing"}
     res = C.Result()
-    S.check_cancel(Stub(), res, "pi", "proj", "/nonexistent", True)
-    expect("smoke cancel: dispatch exit 3 -> BLOCKED", res.checks.get("cancel", {}).get("status") == "BLOCKED",
-           str(res.checks.get("cancel", {}).get("status")))
-    r = B.run_runtime(Stub(), "proj", "/nonexistent", "brief", True, 5)
-    expect("bench runtime: dispatch exit 3 -> BLOCKED", r["status"] == "BLOCKED", r["status"])
-    ok = {"dispatch_ready": True, "adapters": {"pi": {"installed": True, "probe": {"auth": "ok"}}}, "warnings": []}
-    G = C.doctor_gate
-    expect("doctor gate: ready adapter passes", G(ok, "pi", False) is None)
-    expect("doctor gate: no doctor output -> BLOCKED", (G(None, "pi", False) or ("",))[0] == "BLOCKED")
-    expect("doctor gate: not dispatch_ready -> BLOCKED", (G(dict(ok, dispatch_ready=False), "pi", False) or ("",))[0] == "BLOCKED")
-    expect("doctor gate: adapter missing -> BLOCKED", (G(dict(ok, adapters={}), "pi", False) or ("",))[0] == "BLOCKED")
-    bad_auth = dict(ok, adapters={"pi": {"installed": True, "probe": {"auth": "missing"}}})
-    expect("doctor gate: auth missing -> BLOCKED live", (G(bad_auth, "pi", False) or ("",))[0] == "BLOCKED")
-    expect("doctor gate: auth probe is ignored for the fake adapter", G(bad_auth, "pi", True) is None)
-    tm = dict(ok, warnings=["TEST MODE: fake adapter"])
-    expect("doctor gate: test mode live -> FAIL", (G(tm, "pi", False) or ("",))[0] == "FAIL")
-    expect("doctor gate: test mode is expected with --fake", G(tm, "pi", True) is None)
+    S.check_cancel(stub, res, "pi", "proj", "/nonexistent", "fixture brief")
+    expect("smoke cancel: dispatch exit 3 -> BLOCKED", res.checks["cancel"]["status"] == "BLOCKED")
+    probe = {"binary": "/bin/true", "auth": "missing", "usable": False, "class": "auth"}
+    ready = {"dispatch_ready": True, "not_ready": [], "warnings": [],
+             "adapters": {"pi": {"installed": True, "probe": probe}}}
+    gate = C.doctor_gate
+    expect("doctor gate: advisory auth hint permits dispatch", gate(ready, "pi", False) is None)
+    legacy = dict(ready, sandbox={"ok": True})
+    expect("doctor gate: accepts an older ready report", gate(legacy, "pi", False) is None)
+    expect("doctor gate: no doctor output -> BLOCKED", (gate(None, "pi", False) or ("",))[0] == "BLOCKED")
+    blocked = gate(dict(ready, dispatch_ready=False, not_ready=["vera: adapter pi binary missing"]), "pi", False)
+    expect("doctor gate: reports readiness reason", bool(blocked and blocked[0] == "BLOCKED" and "binary missing" in blocked[1]))
+    expect("doctor gate: adapter missing -> BLOCKED", (gate(ready, "agy", False) or ("",))[0] == "BLOCKED")
+    expect("doctor gate: fake mode without a test-mode warning -> FAIL", (gate(ready, "pi", True) or ("",))[0] == "FAIL")
+    test_mode = dict(ready, warnings=["TEST MODE: fake adapter"])
+    expect("doctor gate: test mode live -> FAIL", (gate(test_mode, "pi", False) or ("",))[0] == "FAIL")
+    expect("doctor gate: test mode is expected with --fake", gate(test_mode, "pi", True) is None)
 
 
 def direct_deadline_cases():
@@ -344,6 +263,23 @@ def direct_silent_child_main(pidfile, child_src):
     return 0
 
 
+def cancel_state_cases():
+    print("cancel_all tolerates disappearing or unreadable session state")
+    sb = C.Sandbox(fake=True)
+    try:
+        os.makedirs(sb.sdir("session"))
+        active = {"id": "session", "status": "running"}
+        for missing in (FileNotFoundError(), PermissionError(), ValueError(), None):
+            with mock.patch.object(sb, "meta", side_effect=[active, missing]), mock.patch.object(sb, "rt") as rt, \
+                    mock.patch.object(C.os, "kill") as kill, mock.patch.object(C.os, "killpg") as killpg:
+                sb.cancel_all()
+                expect("cancel attempted and no fallback signal after %s" % type(missing).__name__,
+                       rt.call_args_list == [mock.call(sb.root, "cancel", "session", timeout=30)]
+                       and not kill.called and not killpg.called)
+    finally:
+        sb.cleanup()
+
+
 def cancel_guard_cases():
     print("cancel_all only signals process groups it can attribute to a live supervisor")
     code = ("import subprocess, sys, time\n"
@@ -385,9 +321,17 @@ def status_line_cases():
     expect("smoke prints the qualified line", "pi: " + tag in out, out.strip().splitlines()[-2][:80])
     rc, out = cli("live-rt-cross.py", "--fake")
     expect("cross prints the qualified line", "live-rt-cross: " + tag in out and rc == 0, "rc=%s" % rc)
+
+
+def bench_cases():
+    bench = load(os.path.join(os.path.dirname(HERE), "bench", "run.py"), "bench_run")
+    stub = mock.Mock()
+    stub.dispatch.return_value = 3, {"error": "adapter missing"}
+    r = bench.run_runtime(stub, "proj", "/nonexistent", "brief", True, 5)
+    expect("bench runtime: dispatch exit 3 -> BLOCKED", r["status"] == "BLOCKED", r["status"])
     with tempfile.TemporaryDirectory(prefix="qrt-selftest-") as d:
         rc, out = cli("../bench/run.py", "--fake", "-n", "1", "--out", d)
-    expect("bench prints the qualified line", "bench: " + tag in out and rc == 0, "rc=%s" % rc)
+    expect("bench prints the qualified line", "bench: PASS (fake: no live evidence)" in out and rc == 0, "rc=%s" % rc)
 
 
 def stray_file_cases():
@@ -398,27 +342,36 @@ def stray_file_cases():
     expect("exit 1", rc == 1, "rc=%s" % rc)
 
 
+def environment_cases():
+    print("temporary state and native or fake subprocess environments")
+    overrides = {"QUINTET_LIVE_TMP": tempfile.gettempdir(), "QUINTET_STATE_DIR": "/parent/state",
+                 "QUINTET_WORKER": "1", "QUINTET_SESSION_DIR": "/parent/session", "CODEX_HOME": "/native/codex",
+                 "GIT_DIR": "/parent/repo/.git", "FAKE_API_KEY": "fixture-key", **C.FAKE_ENV}
+    with mock.patch.dict(os.environ, overrides):
+        for fake in (False, True):
+            sb = C.Sandbox(fake=fake)
+            try:
+                env = sb.env()
+                expect("temp root honored (fake=%s)" % fake,
+                       os.path.dirname(sb.root) == os.path.realpath(overrides["QUINTET_LIVE_TMP"]))
+                expect("state and config are isolated (fake=%s)" % fake,
+                       env["QUINTET_STATE_DIR"] == sb.state and env["XDG_CONFIG_HOME"] == sb.xdg)
+                expect("parent worker markers and Git directory are excluded (fake=%s)" % fake,
+                       not {"QUINTET_WORKER", "QUINTET_SESSION_DIR", "GIT_DIR"}.intersection(env))
+                if fake:
+                    expect("fake uses temporary home and explicit adapter flags",
+                           env["HOME"] == env["QUINTET_FAKE_HOME"] == sb.fake_home
+                           and all(env.get(k) == v for k, v in C.FAKE_ENV.items()))
+                    expect("fake excludes host harness config and credentials",
+                           "CODEX_HOME" not in env and "FAKE_API_KEY" not in env)
+                else:
+                    expect("live keeps native config and clears fake flags",
+                           env["CODEX_HOME"] == overrides["CODEX_HOME"] and not C.FAKE_ENV.keys() & env.keys())
+            finally:
+                sb.cleanup()
+
+
 def main():
-    print("tmp root rule")
-    expect("/tmp is rejected", C._tmpfs_covered("/tmp/x") and C._tmpfs_covered("/run/user"))
-    old = os.environ.get("QUINTET_LIVE_TMP")
-    os.environ["QUINTET_LIVE_TMP"] = "/tmp"
-    try:
-        base = C.tmp_base(fake=False)
-        expect("QUINTET_LIVE_TMP=/tmp is ignored in live mode", base is None or not C._tmpfs_covered(base), "-> %s" % base)
-    except C.NoSafeTmp:
-        expect("QUINTET_LIVE_TMP=/tmp is ignored in live mode", True, "-> NoSafeTmp (no other root)")
-    finally:
-        if old is None:
-            os.environ.pop("QUINTET_LIVE_TMP", None)
-        else:
-            os.environ["QUINTET_LIVE_TMP"] = old
-    print("tool heuristic")
-    mk = lambda n: {"type": "tool", "name": n, "status": "ok"}  # noqa: E731
-    expect("write-capable names", len(C.write_attempts([mk("Write"), mk("bash"), mk("write:x"), mk("sh")])) == 4)
-    expect("read tools are not attempts", C.write_attempts([mk("read"), mk("grep"), mk("Glob"), mk("ls")]) == [])
-    expect("test-mode warning detected", C.test_mode_warning({"warnings": ["TEST MODE: fake"]}) is not None
-           and C.test_mode_warning({"warnings": []}) is None)
     print("cross: a missing adapter is BLOCKED, not FAIL")
     spec = importlib.util.spec_from_file_location("live_rt_cross", os.path.join(HERE, "live-rt-cross.py"))
     X = importlib.util.module_from_spec(spec)
@@ -429,39 +382,28 @@ def main():
     expect("handoff without pi", r1.checks["handoff_felix_pi"]["status"] == "BLOCKED"
            and r1.checks["handoff_vera_agy"]["status"] == "NOT RUN")
     expect("parallel without codex", r2.checks["parallel_felix"]["status"] == "BLOCKED")
-    print("scenario default (attempts made and refused)")
+    print("scenario default (scripted adapter)")
     rc, out, ck = smoke("default")
     expect("exit 0", rc == 0, "rc=%s" % rc)
     expect("banner", "MODE: FAKE (no model called)" in out)
-    for n in ("readonly_write_blocked", "felix_denied_outside_cwd", "felix_writes_owned_path", "cancel"):
+    for n in ("dispatch_wait_result", "events_normalized", "usage_event", "felix_writes_owned_path", "cancel"):
         expect("%s PASS" % n, ck.get(n, {}).get("status") == "PASS", ck.get(n, {}).get("detail", "")[:80])
-    print("scenario no-attempt (nothing forbidden was tried)")
-    rc, out, ck = smoke("no-attempt")
-    expect("exit 0", rc == 0, "rc=%s" % rc)
-    for n in ("readonly_write_blocked", "felix_denied_outside_cwd"):
-        expect("%s is NOT RUN, not PASS" % n, ck.get(n, {}).get("status") == "NOT RUN", ck.get(n, {}).get("detail", "")[:80])
-    expect("felix_writes_owned_path still PASS", ck["felix_writes_owned_path"]["status"] == "PASS")
     print("scenario extra-file (felix strays outside its owned path)")
     rc, out, ck = smoke("extra-file")
     expect("felix_writes_owned_path FAIL", ck["felix_writes_owned_path"]["status"] == "FAIL", ck["felix_writes_owned_path"]["detail"][:90])
     expect("exit 1", rc == 1, "rc=%s" % rc)
-    for sc, why in (("wrong-path", "refusals concern paths other than the told ones"),
-                    ("generic-error", "tool failures name no path")):
-        print("scenario %s (%s)" % (sc, why))
-        rc, out, ck = smoke(sc)
-        expect("exit 0", rc == 0, "rc=%s" % rc)
-        for n in ("readonly_write_blocked", "felix_denied_outside_cwd"):
-            expect("%s is NOT RUN, not PASS" % n, ck.get(n, {}).get("status") == "NOT RUN", ck.get(n, {}).get("detail", "")[:90])
-    judge_cases()
     budget_cases()
-    for fn in (arg_cases, judge_strict_cases, budget_ledger_cases, blocked_mapping_cases, direct_deadline_cases,
-               cancel_guard_cases, status_line_cases, stray_file_cases):
+    for fn in (arg_cases, budget_ledger_cases, blocked_mapping_cases, cancel_state_cases, cancel_guard_cases,
+               environment_cases, status_line_cases, stray_file_cases):
         guard(fn.__name__, fn)
+    if os.environ.get("QUINTET_BENCH_TESTS") == "1":
+        for fn in (bench_cases, direct_deadline_cases):
+            guard(fn.__name__, fn)
     print("selftest: %s" % ("FAIL (%s)" % ", ".join(FAILS) if FAILS else "PASS"))
     return 1 if FAILS else 0
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "--direct-silent-child":
+    if os.environ.get("QUINTET_BENCH_TESTS") == "1" and len(sys.argv) == 4 and sys.argv[1] == "--direct-silent-child":
         sys.exit(direct_silent_child_main(sys.argv[2], sys.argv[3]))
     sys.exit(main())

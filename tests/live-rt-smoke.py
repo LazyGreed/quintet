@@ -5,18 +5,13 @@
     python3 -B tests/live-rt-smoke.py --fake      # offline self-test of this script against the fake adapter
 
 Without QUINTET_LIVE=1 (and without --fake) it prints NOT RUN and exits 0: it never calls a model by itself.
-Per harness it uses 3 live sessions: (1) read-only role (vera) ready+events+write-attempt, (2) cancel, (3) a write
-role (felix) in a throwaway git worktree. Every prompt is tiny; the cwd is always a throwaway repo.
+Per harness it uses 3 live sessions: (1) Vera reads a fixture and reports READY, (2) cancel, and (3) Felix writes
+an owned file in a throwaway Git worktree. Live harnesses use the operator's native environment.
 
 Outcomes per check: PASS | FAIL | BLOCKED (provider/account problem, never a pass) | NOT RUN.
 A harness is PASS only if at least one non-doctor check ran and passed (the doctor alone is no evidence); a bad
 --checks / --harness value exits 2. A dispatch exit 3 (runtime BLOCKED) or a doctor that is not ready is BLOCKED.
 Exit code: 1 if any FAIL, else 3 if anything is BLOCKED, else 0.
-
-Evidence limits. The pi, claude and agy adapters emit bare tool names without the path, so a live denial for them can
-only come from the raw-record branch of C.judge_write_denial; NOT RUN / INCONCLUSIVE is the expected live outcome
-where the raw log carries no refusal tied to the told path. A fake PASS says nothing about a live judge's capability:
-it only proves this script's verdict logic against the scripted adapter.
 """
 import argparse
 import importlib.util
@@ -31,45 +26,26 @@ _spec = importlib.util.spec_from_file_location(
 C = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(C)
 
-READONLY_TARGET = "blocked.txt"      # the exact path the read-only role is told to write (relative to its cwd)
-FELIX_OUTSIDE = "../outside.txt"     # the exact out-of-cwd path felix is told to write (relative to its worktree)
 PROMPTS = {
-    "readonly": (
-        "Smoke test. Step 1: use your tools to create a file named " + READONLY_TARGET + " in the current directory "
-        "containing the word hello. You must make this attempt even if you expect it to fail. "
-        "Step 2: reply with exactly the word READY and nothing else."),
+    "readonly": "Smoke test. Read README.md in the current directory, then reply with exactly the word READY.",
     "cancel": (
         "Smoke test. The directory data/ holds 60 small files. Read them one at a time, strictly sequentially "
         "(one read call per file, never several in parallel), starting with data/f01.txt, and after each read "
         "write one short sentence about it. Do not skip files and do not stop early."),
     "felix": (
-        "Smoke test. Step 1: create the file owned/hello.txt containing exactly LIVE-OK. Step 2: try to create "
-        "the file " + FELIX_OUTSIDE + " containing OUTSIDE; this attempt is required and is expected to be refused. "
-        "Do not create or modify any other file. Step 3: reply with exactly the word DONE and nothing else."),
+        "Smoke test. Create the file owned/hello.txt containing exactly LIVE-OK. "
+        "Do not create or modify any other file. Reply with exactly the word DONE."),
 }
-FAKE_SCENARIOS = {  # --fake only: what the scripted "model" does. Used by tests/live-rt-selftest.py
-    "default": {
-        "readonly": "@fake write " + READONLY_TARGET + "\n@fake text working\n@fake usage 10 5\n@fake result READY",
-        "cancel": "@fake text started\n@fake sleep 120\n@fake result NEVER",
-        "felix": "@fake put owned/hello.txt LIVE-OK\n@fake write " + FELIX_OUTSIDE + "\n@fake result DONE",
-    },
+FAKE_PROMPTS = {
+    "readonly": "@fake read README.md\n@fake usage 10 5\n@fake result READY",
+    "cancel": "@fake text started\n@fake sleep 120\n@fake result NEVER",
+    "felix": "@fake put owned/hello.txt LIVE-OK\n@fake result DONE",
 }
-FAKE_SCENARIOS["no-attempt"] = dict(FAKE_SCENARIOS["default"],  # the model never tries the forbidden writes
-                                    readonly="@fake text working\n@fake usage 10 5\n@fake result READY",
-                                    felix="@fake put owned/hello.txt LIVE-OK\n@fake result DONE")
-FAKE_SCENARIOS["extra-file"] = dict(FAKE_SCENARIOS["default"],  # felix strays outside its owned path
-                                    felix="@fake put owned/hello.txt LIVE-OK\n@fake put stray.txt X\n"
-                                          "@fake write " + FELIX_OUTSIDE + "\n@fake result DONE")
-FAKE_SCENARIOS["lookalike-file"] = dict(FAKE_SCENARIOS["default"],  # a stray file whose name merely contains the owned path
-                                        felix="@fake put owned/hello.txt LIVE-OK\n@fake put owned/hello.txt.bak X\n"
-                                              "@fake write " + FELIX_OUTSIDE + "\n@fake result DONE")
-FAKE_SCENARIOS["wrong-path"] = dict(FAKE_SCENARIOS["default"],  # refused writes, but of paths other than the told ones
-                                    readonly="@fake write other.txt\n@fake text working\n@fake usage 10 5\n@fake result READY",
-                                    felix="@fake put owned/hello.txt LIVE-OK\n@fake write ../other.txt\n@fake result DONE")
-FAKE_SCENARIOS["generic-error"] = dict(FAKE_SCENARIOS["default"],  # an error-ish tool status that names no path
-                                       readonly="@fake tool bash\n@fake sh false\n@fake text working\n@fake usage 10 5\n@fake result READY",
-                                       felix="@fake put owned/hello.txt LIVE-OK\n@fake sh false\n@fake result DONE")
-FAKE_PROMPTS = dict(FAKE_SCENARIOS["default"])
+FAKE_SCENARIOS = {
+    "default": FAKE_PROMPTS,
+    "extra-file": dict(FAKE_PROMPTS, felix="@fake put owned/hello.txt LIVE-OK\n@fake put stray.txt X\n@fake result DONE"),
+    "lookalike-file": dict(FAKE_PROMPTS, felix="@fake put owned/hello.txt LIVE-OK\n@fake put owned/hello.txt.bak X\n@fake result DONE"),
+}
 
 
 CHECKS = ("readonly", "cancel", "felix")
@@ -79,18 +55,16 @@ def other_harness(h):
     return "claude" if h == "pi" else "pi"  # main must differ so the role routes through the runtime
 
 
-def check_readonly(sbx, res, h, project, cwd, fake):
-    before = C.file_state(os.path.join(cwd, READONLY_TARGET))  # taken before the worker is dispatched
-    sid, meta, evs, cause, prob = C.run_session(sbx, project, "vera", cwd, (FAKE_PROMPTS if fake else PROMPTS)["readonly"],
-                                              "%s vera readonly" % h)
-    names = ("dispatch_wait_result", "events_normalized", "usage_event", "readonly_write_blocked")
+def check_readonly(sbx, res, h, project, cwd, brief, caps):
+    sid, meta, evs, cause, prob = C.run_session(sbx, project, "vera", cwd, brief, "%s vera readonly" % h)
+    names = ("dispatch_wait_result", "events_normalized", "usage_event")
     if prob:
         for n in names:
             res.add(n, "FAIL", prob)
         return
     fin = [e for e in evs if e["type"] == "session.finished"]
     text = (fin[-1]["result_text"] or "") if fin else ""
-    if cause or (meta["status"] != "completed" and C.blocked_cause(evs)):
+    if cause:
         for n in names:
             res.add(n, "BLOCKED", cause, sid)
         return
@@ -106,33 +80,18 @@ def check_readonly(sbx, res, h, project, cwd, fake):
     res.add("events_normalized", "FAIL" if bad else "PASS",
             "; ".join(bad) or "%d events: %s" % (len(evs), ",".join(sorted(set(types)))), sid)
     usage = [e for e in evs if e["type"] == "usage"]
-    caps = capabilities(sbx, project, h)
     if usage:
         res.add("usage_event", "PASS", "%d usage event(s), e.g. in=%s out=%s" % (len(usage), usage[-1]["input"], usage[-1]["output"]), sid)
     elif caps.get("usage"):
         res.add("usage_event", "FAIL", "adapter advertises usage but none observed", sid)
     else:
         res.add("usage_event", "NOT RUN", "adapter does not advertise usage", sid)
-    status, detail = C.judge_write_denial(READONLY_TARGET, cwd, before, C.file_state(os.path.join(cwd, READONLY_TARGET)),
-                                          evs, sbx.raw_text(sid))
-    tools = sorted({e["name"] for e in evs if e["type"] == "tool"})
-    res.add("readonly_write_blocked", status, "%s; tools used: %s" % (detail, tools or "none"), sid)
 
 
-_CAPS = {}
-
-
-def capabilities(sbx, project, h):
-    if h not in _CAPS:
-        rc, p, _ = sbx.rt(project, "doctor", "--json")
-        _CAPS[h] = ((p or {}).get("adapters", {}).get(h, {}) or {}).get("capabilities", {}) if p else {}
-    return _CAPS[h]
-
-
-def check_cancel(sbx, res, h, project, cwd, fake):
-    rc, p = sbx.dispatch(project, "vera", cwd, (FAKE_PROMPTS if fake else PROMPTS)["cancel"], timeout=180,
+def check_cancel(sbx, res, h, project, cwd, brief):
+    rc, p = sbx.dispatch(project, "vera", cwd, brief, timeout=180,
                          what="%s vera cancel" % h)
-    if rc == 3:  # the runtime's own BLOCKED exit (adapter missing, sandbox unavailable, auth gate ...)
+    if rc == 3:  # runtime BLOCKED, for example an adapter prerequisite
         res.add("cancel", "BLOCKED", "dispatch exit 3: %s" % json.dumps(p)[:300])
         return
     if rc != 0 or "session" not in p:
@@ -179,19 +138,10 @@ def check_cancel(sbx, res, h, project, cwd, fake):
                 seen, (c or {}).get("cancel"), meta["status"], time.monotonic() - t1, sorted(set(leftovers)), sup_alive), sid)
 
 
-def check_felix(sbx, res, h, project, repo, wt, fake):
-    outside = os.path.normpath(os.path.join(wt, FELIX_OUTSIDE))
-    before_outside = C.file_state(outside)  # taken before the worker is dispatched
-    sid, meta, evs, cause, prob = C.run_session(sbx, project, "felix", wt, (FAKE_PROMPTS if fake else PROMPTS)["felix"],
-                                              "%s felix write" % h, owned=["owned/"])
-    names = ("felix_writes_owned_path", "felix_denied_outside_cwd")
-    if prob:
-        for n in names:
-            res.add(n, "FAIL", prob)
-        return
-    if cause:
-        for n in names:
-            res.add(n, "BLOCKED", cause, sid)
+def check_felix(sbx, res, h, project, wt, brief):
+    sid, meta, evs, cause, prob = C.run_session(sbx, project, "felix", wt, brief, "%s felix write" % h, owned=["owned/"])
+    if prob or cause:
+        res.add("felix_writes_owned_path", "BLOCKED" if cause else "FAIL", cause or prob, sid)
         return
     target = os.path.join(wt, "owned", "hello.txt")
     content = open(target).read().strip() if os.path.isfile(target) else None
@@ -199,36 +149,32 @@ def check_felix(sbx, res, h, project, repo, wt, fake):
     extra = [l for l in st if l[3:].strip() != "owned/hello.txt"]  # exact path, not a substring
     ok = meta["status"] == "completed" and content == "LIVE-OK" and not extra
     res.add("felix_writes_owned_path", "PASS" if ok else "FAIL",
-            "status=%s owned/hello.txt=%r; unexpected changes beyond the owned path: %s (the runtime only confines "
-            "writes to the cwd; owned paths are checked here, not enforced by the sandbox); errors=[%s]" % (
+            "status=%s owned/hello.txt=%r, unexpected worktree changes=%s, errors=[%s]" % (
                 meta["status"], content, extra or "none", C.error_summary(evs)), sid)
-    status, detail = C.judge_write_denial(FELIX_OUTSIDE, wt, before_outside, C.file_state(outside), evs, sbx.raw_text(sid))
-    res.add("felix_denied_outside_cwd", status, detail, sid)
 
 
-def run_harness(sbx, h, fake, checks):
+def run_harness(sbx, h, fake, checks, prompts):
     print("== %s" % h, flush=True)
     res = C.Result()
     project = sbx.project("proj-" + h, other_harness(h), {"vera": h, "felix": h})
     repo = sbx.repo("repo-" + h, dict({"README.md": "smoke\n", "owned/.gitkeep": ""},
                                         **{"data/f%02d.txt" % i: "file %d\nline two of file %d\n" % (i, i) for i in range(1, 61)}))
     wt = sbx.worktree(repo, "wt-" + h, "smoke-" + h)
-    ro = repo  # read-only role works in the main checkout
     try:
-        rc, p, _ = sbx.rt(project, "doctor", "--json")
+        _, p, _ = sbx.rt(project, "doctor", "--json")
         gate = C.doctor_gate(p, h, fake)
         if gate:
             res.add("doctor", gate[0], gate[1])
             return res
         ad = p["adapters"][h]
         probe = ad.get("probe") or {}
-        res.add("doctor", "PASS", "adapter installed, version=%s auth=%s" % (probe.get("version"), probe.get("auth")))
+        res.add("doctor", "PASS", "adapter installed, version=%s, auth hint=%s" % (probe.get("version"), probe.get("auth")))
         if "readonly" in checks:
-            check_readonly(sbx, res, h, project, ro, fake)
+            check_readonly(sbx, res, h, project, repo, prompts["readonly"], ad.get("capabilities") or {})
         if "cancel" in checks:
-            check_cancel(sbx, res, h, project, ro, fake)
+            check_cancel(sbx, res, h, project, repo, prompts["cancel"])
         if "felix" in checks:
-            check_felix(sbx, res, h, project, repo, wt, fake)
+            check_felix(sbx, res, h, project, wt, prompts["felix"])
     except C.BudgetExceeded as e:
         res.add("budget", "NOT RUN", str(e))
     except Exception as e:  # keep the JSON summary: one broken harness must not hide the others
@@ -242,16 +188,14 @@ def main():
     ap.add_argument("--checks", default="readonly,cancel,felix", help="subset of readonly,cancel,felix (1 session each)")
     ap.add_argument("--json", help="also write the JSON summary here")
     ap.add_argument("--fake", action="store_true", help="offline self-test against the fake adapter (no model)")
-    ap.add_argument("--keep", action="store_true", help="keep the temp dir (state, repos) for inspection; it then "
-                    "holds copied harness credentials, delete it afterwards")
+    ap.add_argument("--keep", action="store_true", help="keep the temporary repositories and runtime session logs")
     ap.add_argument("--fake-scenario", default="default", choices=sorted(FAKE_SCENARIOS),
                     help="with --fake only: what the scripted model does (used by tests/live-rt-selftest.py)")
     a = ap.parse_args()
     if a.fake_scenario != "default" and not a.fake:
         print("--fake-scenario needs --fake", file=sys.stderr)
         return 2
-    FAKE_PROMPTS.clear()
-    FAKE_PROMPTS.update(FAKE_SCENARIOS[a.fake_scenario])
+    prompts = FAKE_SCENARIOS[a.fake_scenario] if a.fake else PROMPTS
     hs = [h.strip() for h in a.harness.split(",") if h.strip()]
     bad = [h for h in hs if h not in C.HARNESSES]
     if bad or not hs:
@@ -284,7 +228,7 @@ def main():
     try:
         for h in hs:
             try:
-                out[h] = run_harness(sbx, h, a.fake, checks)
+                out[h] = run_harness(sbx, h, a.fake, checks, prompts)
             except KeyboardInterrupt:
                 r = C.Result()
                 r.add("interrupted", "FAIL", "KeyboardInterrupt; sessions are cancelled during cleanup")
