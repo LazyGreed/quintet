@@ -1,0 +1,48 @@
+# 0006. A role uses the runtime only when it differs from the coordinator
+
+## Status
+
+Accepted, 2026-11-29.
+
+## Context
+
+Most users run Quintet on a single harness with native subagents. The runtime
+must not change that path, and it must be obvious which roles go where.
+
+## Decision
+
+`runtime.json` binds `main` (the coordinator's harness) and optionally each of
+`felix`, `vera`, `iris`, `nora` to `{harness, model, effort, account}`. A role
+routes `native` when its harness equals `main`'s and its model, effort and
+account are all null. Otherwise it routes `runtime`. Roles not listed default
+to the main harness with null overrides, so they are native.
+
+With no `runtime.json`, `quintet-rt` reports everything native and the
+installer writes no runtime files. The installer copies the runtime and writes a
+config only when at least one role routes through the runtime, or with
+`--with-runtime`. A project config overrides a global one per role (whole
+binding replaced). `quintet-rt dispatch` on a native role exits 2 and says to
+use the host's native subagent.
+
+Four harnesses and five bindings (`main` plus four roles) give 4^5 = 1024
+combinations. Every one validates and routes.
+
+## Consequences
+
+- A native-only install adds no runtime directory, no `runtime.json` and no
+  instruction section. `tests/install-e2e.sh` asserts this for the all-native
+  case in global and project scope.
+- Adding a model or effort override to a role on the main harness also moves
+  it to the runtime, with the sandbox and its limits.
+- The coordinator's instruction file gets a short `## Runtime` section only
+  when routing is active. The Antigravity rules budget (24,000 bytes) has a
+  10-byte margin in the observed case; see
+  [compatibility](../runtime-compatibility.md).
+
+## Alternatives considered
+
+- **Route every role through the runtime.** Not chosen. Most users run Quintet on a single harness with native subagents, and the runtime must not change that path.
+
+## Related
+
+[Runtime guide](../../runtime/README.md), [Runtime compatibility](../runtime-compatibility.md)

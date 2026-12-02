@@ -1,0 +1,3 @@
+{"type":"system","subtype":"init","session_id":"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb","cwd":"/work","tools":["Glob","Grep","Read"],"mcp_servers":[],"model":"claude-test","permissionMode":"dontAsk","apiKeySource":"none","claude_code_version":"2.1.332"}
+{"type":"control_request","request_id":"req-9","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}
+{"type":"result","subtype":"success","is_error":false,"session_id":"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb","result":"denied and finished","num_turns":1,"total_cost_usd":0.0123,"usage":{"input_tokens":120,"output_tokens":45,"cache_read_input_tokens":300,"cache_creation_input_tokens":7}}

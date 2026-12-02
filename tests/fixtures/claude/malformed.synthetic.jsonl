@@ -1,0 +1,9 @@
+this is not json {
+[1,2,3]
+
+{"type":"system","subtype":"init","session_id":"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb","cwd":"/work","tools":["Glob","Grep","Read"],"mcp_servers":[],"model":"claude-test","permissionMode":"dontAsk","apiKeySource":"none","claude_code_version":"2.1.332"}
+{"type":"never_heard_of_it","x":1}
+{"type":"assistant","message":"not-a-dict"}
+{"type":"assistant","message":{"content":[null,5,{"type":"text","text":"ok"}]}}
+{"type":"user","message":{"content":"str"}}
+{"type":"result","subtype":"success","is_error":false,"session_id":"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb","result":"ok","num_turns":1,"total_cost_usd":0.0123,"usage":{"input_tokens":120,"output_tokens":45,"cache_read_input_tokens":300,"cache_creation_input_tokens":7}}

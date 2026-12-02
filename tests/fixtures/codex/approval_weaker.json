@@ -1,0 +1,75 @@
+{
+ "_synthetic": "SYNTHETIC hand-written scenario for tests/fixtures/codex/fake_server.py; not captured from a real Codex.",
+ "_scenario": "server answers thread/start with a different approval policy than requested",
+ "on": {
+  "initialize": [
+   {
+    "reply": {
+     "userAgent": "synthetic/0",
+     "codexHome": "/tmp/qhome",
+     "platformFamily": "unix",
+     "platformOs": "linux"
+    }
+   },
+   {
+    "send": {
+     "method": "remoteControl/status/changed",
+     "params": {
+      "status": "disabled"
+     }
+    }
+   }
+  ],
+  "thread/start": [
+   {
+    "reply": {
+     "thread": {
+      "id": "0194f0aa-0000-7000-8000-000000000001"
+     },
+     "model": "synthetic-model",
+     "approvalPolicy": "on-request",
+     "sandbox": {
+      "type": "readOnly",
+      "networkAccess": false
+     },
+     "cwd": "/work",
+     "approvalsReviewer": "user"
+    }
+   },
+   {
+    "send": {
+     "method": "thread/started",
+     "params": {
+      "thread": {
+       "id": "0194f0aa-0000-7000-8000-000000000001"
+      }
+     }
+    }
+   }
+  ],
+  "turn/start": [
+   {
+    "reply": {
+     "turn": {
+      "id": "turn-1",
+      "status": "inProgress",
+      "items": []
+     }
+    }
+   },
+   {
+    "send": {
+     "method": "turn/started",
+     "params": {
+      "threadId": "0194f0aa-0000-7000-8000-000000000001",
+      "turn": {
+       "id": "turn-1",
+       "status": "inProgress",
+       "items": []
+      }
+     }
+    }
+   }
+  ]
+ }
+}

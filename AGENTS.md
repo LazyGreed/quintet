@@ -97,6 +97,26 @@ approval.
 
 Source default is [v2](workflows/v2.md). <!-- QUINTET WORKFLOW -->
 
+<!-- QUINTET ROUTED WORKFLOW START -->
+## Workflow v2
+
+Use the [full v2 procedure](workflows/v2.md) and [checker and recovery reference](docs/workflow.md) for native work and for any gates run by hand.
+
+For a runtime-managed task, use `task submit`, event-driven `task run` (or `task step`), and `task status` to advance and inspect the DAG. Use `task attach` for independently obtained native verdicts, `task retry` for scoped recovery, `task resume` to reconcile after interruption, and `task land` for the verified integration branch. Use `--help` for the task spec and options. Keep prepared worktrees and interrupted tasks for inspection. Native delegation remains available.
+
+- For one native stream, use the single-stream fast path: `scripts/v2-gate.py verify-stream --base TARGET@SHA`, repeated with `--expected-ref` immediately before landing; for consequential changes, add `--landing --verdict-file` with Vera's independent `PASS` (`VERIFIED_AGAINST none`) for the same `REF` and `BASE`. Skip the plan, DAG gates, and integration branch; ownership and clean-worktree checks still apply.
+- For parallel work, declare one acyclic graph with hard and read-only edges, one writer per path, and narrow reads bound to their providers. Use separate full worktrees. Brief each worker with `WORKFLOW: v2`, `STREAM`, `CHECKOUT`, `GOAL`, `WRITE OWNERSHIP`, `DO NOT EDIT`, `ACCEPT`, and applicable `DEPENDENCIES` and `READS`.
+- For parallel or dependent streams, require actual clean committed `REF` (`branch@sha`), target `BASE`, `VERIFIED_AGAINST` for every direct upstream, ownership checks, and independent read-only Vera review. Bind verdicts and observed checks to the exact revisions. Recheck stale dependencies and verify dependent changes in clean trials. Never attach a verdict without its evidence.
+- For parallel or dependent streams, require current ready and invalidate gates, then a separate combined check and join gate for DAG integration. Bind the combined verdict to `INTEGRATION_REF`, `BASE`, and all `INPUT_REFS`.
+- On a failed or stale gate, keep the original stream ID and recovery ledger, bound attempts, and verify the proposed recovery before advancing. Route edits to the owner, use a separate integration scope for combined recovery, and stop on exhaustion or a documented blocker.
+- On every path, require native approval for target merge, push, deployment, and publication.
+<!-- QUINTET ROUTED WORKFLOW END -->
+
+<!-- QUINTET RUNTIME START -->
+## Runtime
+`<launcher> plan <role>`; route: runtime via `task submit|step|land|resume` or `dispatch|wait|result`; never poll. Same authority.
+<!-- QUINTET RUNTIME END -->
+
 ## Web research
 
 - Prefer local evidence for repo behavior; use native web tools for missing

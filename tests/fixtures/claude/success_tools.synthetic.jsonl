@@ -1,0 +1,8 @@
+{"type":"system","subtype":"init","session_id":"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb","cwd":"/work","tools":["Glob","Grep","Read"],"mcp_servers":[],"model":"claude-test","permissionMode":"dontAsk","apiKeySource":"none","claude_code_version":"2.1.332"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Looking at the file."},{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"/work/a.py"}}]},"parent_tool_use_id":null,"session_id":"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"print(1)"}]},"session_id":"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_2","name":"Grep","input":{"pattern":"x"}}]},"parent_tool_use_id":null,"session_id":"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"no such dir","is_error":true}]},"session_id":"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"All done."}]},"parent_tool_use_id":null,"session_id":"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb"}
+{"type":"control_response","response":{"subtype":"success","request_id":"x","response":{}}}
+{"type":"result","subtype":"success","is_error":false,"session_id":"aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb","result":"All done.","num_turns":1,"total_cost_usd":0.0123,"usage":{"input_tokens":120,"output_tokens":45,"cache_read_input_tokens":300,"cache_creation_input_tokens":7}}

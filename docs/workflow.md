@@ -1,18 +1,38 @@
 # Workflow
 
-Quintet runs through native subagents. Denia is the default coordinator.
-The name and communication style are customizable. Nora, Felix, Vera, and
-Iris have fixed roles in both workflows.
+This page explains how Quintet's two workflows (`v1` and `v2`) run a task, for users
+who choose a workflow and for coordinators who follow it.
+
+**TL;DR**
+
+- Choose `v2` (the installer default) for revision-bound verification and per-scope
+  recovery. Choose `v1` for simpler sequencing.
+- Both workflows use the same four roles, ownership rules and evidence labels. Only the
+  coordination method differs.
+- The live comparison of `v1` and `v2` has not run, and the `v2` retry limits are policy
+  defaults without live validation. See [the README status box](../README.md#status).
+
+Terms used here: a **stream** is one unit of work with one writer. A **worktree** is a
+separate git checkout of the same repository. A **ledger** is the SQLite file that
+records recovery attempts. A **harness** is the agent CLI that hosts a session (Pi,
+Claude Code, Antigravity CLI or Codex). Evidence labels are `observed`, `code-read`,
+`unverified`, `NOT RUN` and `BLOCKED`.
 
 ## Select a workflow
 
-Use the installer's **Workflow** selector or pass `--workflow v1` or
-`--workflow v2`. The installer defaults to `v2`. Rerun it at the same scope
-and restart the harness to switch. Each managed block contains the shared
-contract, one workflow, and the coordinator personality.
+Use the installer's **Workflow** selector or pass `--workflow v1` or `--workflow v2`.
+The installer defaults to `v2`. Rerun it at the same scope and restart the harness to
+switch. Each managed block contains the shared contract, one workflow and the
+coordinator personality.
 
-For each harness, the project workflow takes precedence over the global
-workflow when both are loaded.
+| | `v1` | `v2` |
+| --- | --- | --- |
+| Coordination | The coordinator schedules dependent work by hand once a handoff is available. | A fast path for one isolated writer, whole-plan gates for independent streams and a full directed acyclic graph (DAG) for dependent streams. |
+| Recovery | A retry cap. | A SQLite ledger with per-scope limits, created on the first failure that needs recovery. |
+| Definition | [v1 instructions](../workflows/v1.md) | [v2 instructions](../workflows/v2.md) |
+
+For each harness, the project workflow takes precedence over the global workflow when
+both are loaded.
 
 | Harness | Project instructions | Global instructions |
 | --- | --- | --- |
@@ -21,52 +41,52 @@ workflow when both are loaded.
 | Antigravity CLI | `PROJECT/.agents/rules/AGENTS.md` | `rules/AGENTS.md` |
 | Codex | `PROJECT/AGENTS.md` | `${CODEX_HOME:-~/.codex}/AGENTS.md` |
 
-Pi honors `$PI_CODING_AGENT_DIR/AGENTS.md` when configured. Antigravity's
-global `rules/AGENTS.md` is inside `~/.gemini/config/plugins/quintet`.
-Codex project agents live in `PROJECT/.codex/agents`, with skills in
-`PROJECT/.agents/skills`. Global Codex installs put `agents/` and `skills/`
-under `${CODEX_HOME:-~/.codex}`. Project Codex and Pi share
-`PROJECT/AGENTS.md`. Codex requires project trust to load
-project-local agents. The installer preserves the existing trust settings.
+- Pi honors `$PI_CODING_AGENT_DIR/AGENTS.md` when configured.
+- Antigravity's global `rules/AGENTS.md` is inside `~/.gemini/config/plugins/quintet`.
+- Codex project agents live in `PROJECT/.codex/agents`, with skills in
+  `PROJECT/.agents/skills`. Global Codex installs put `agents/` and `skills/` under
+  `${CODEX_HOME:-~/.codex}`.
+- Project Codex and Pi share `PROJECT/AGENTS.md`.
+- Codex requires project trust to load project-local agents. The installer preserves the
+  existing trust settings.
 
 When working directly in Quintet with no project installation, the root
-[AGENTS.md](../AGENTS.md) points to the default [v2 workflow](../workflows/v2.md).
-The coordinator puts `WORKFLOW: v1` or `WORKFLOW: v2` in workstream briefs so
-Felix and Vera use the task's evidence rules even if both scopes are loaded.
+[AGENTS.md](../AGENTS.md) points to the default [v2 workflow](../workflows/v2.md). The
+coordinator puts `WORKFLOW: v1` or `WORKFLOW: v2` in workstream briefs so Felix and Vera
+use the task's evidence rules even if both scopes are loaded.
 
 ## Task flow
 
 1. Define the outcome and one observable acceptance condition.
 2. Use Nora to resolve a concrete missing fact or prerequisite when needed.
-3. Assign bounded implementation to Felix. The coordinator handles authorized
-   Git operations. Workers never delegate.
-4. Use Vera for independent review of consequential changes. Use Iris for
-   meaningful user-facing acceptance or smoke checks.
-5. Report `DONE`, `PARTIAL`, or `BLOCKED` with observed results. Mark unrun
-   checks `NOT RUN`.
+3. Assign bounded implementation to Felix. The coordinator handles authorized Git
+   operations. Workers never delegate.
+4. Use Vera for independent review of consequential changes. Use Iris for meaningful
+   user-facing acceptance or smoke checks.
+5. Report `DONE`, `PARTIAL` or `BLOCKED` with observed results. Mark unrun checks
+   `NOT RUN`.
 
-Both workflows use risk-based review for routine single-stream work. For
-parallel work, give each writer exclusive ownership and an isolated native
-checkout. Assign shared and planned files, including lockfiles and generated
-outputs, to one writer or serialize. A worker that needs an unowned path
-reports it to the coordinator.
+Both workflows use risk-based review for routine single-stream work. For parallel work:
 
-Every parallel or v2 graph stream needs a mechanical ownership check and a
-separate Vera `PASS` on the diff and its acceptance evidence before landing
-on the task integration branch. Use
-`skills/verification/scripts/check-ownership.sh` to check changed and untracked
-paths. Read-only specialists can verify checkout integrity with
-`skills/verification/scripts/check-readonly.sh`. Run a separate combined check
-after the streams land.
+- Give each writer exclusive ownership and an isolated native checkout.
+- Assign shared and planned files, including lockfiles and generated outputs, to one
+  writer or serialize.
+- A worker that needs an unowned path reports it to the coordinator.
+- Every parallel or `v2` graph stream needs a mechanical ownership check and a separate
+  Vera `PASS` on the diff and its acceptance evidence before landing on the task
+  integration branch.
+- Use `skills/verification/scripts/check-ownership.sh` to check changed and untracked
+  paths. Read-only specialists can verify checkout integrity with
+  `skills/verification/scripts/check-readonly.sh`.
+- Run a separate combined check after the streams land.
 
 ## v1 coordinator sequencing
 
-Name the required handoff in `DEPENDENCIES`. Denia schedules the dependent
-work once the handoff is available and updates affected briefs if it changes.
-Felix identifies the actual diff or worktree. Vera independently reviews
-that evidence, which can include an uncommitted diff. Denia verifies each
-parallel stream before integration and runs the separate combined check
-after landing. [v1 instructions](../workflows/v1.md)
+Name the required handoff in `DEPENDENCIES`. Denia schedules the dependent work once the
+handoff is available and updates affected briefs if it changes. Felix identifies the
+actual diff or worktree. Vera independently reviews that evidence, which can include an
+uncommitted diff. Denia verifies each parallel stream before integration and runs the
+separate combined check after landing. See the [v1 instructions](../workflows/v1.md).
 
 An example provider brief follows.
 
@@ -86,32 +106,37 @@ VERIFIER: vera-api / vera
 
 ## Dependency graph
 
-A single isolated writer uses `skills/verification/scripts/v2-gate.py verify-stream`
-against the pinned local target (`--base TARGET@SHA`). Keep the emitted `REF`
-and repeat the gate immediately before landing with `--expected-ref REF`.
-For consequential changes, send the first check to Vera and pass her independent
-verdict at landing with `--landing --verdict-file FILE`. The gate checks a clean
-worktree, linear owned commits, the current target, and the reviewed `REF` and
-`BASE`. The fast path skips the plan, DAG gates, and integration branch. The
-recovery ledger starts on failure.
+- **Single-stream fast path.** For one isolated writer, run
+  `skills/verification/scripts/v2-gate.py verify-stream` against the pinned local
+  target (`--base TARGET@SHA`). Pass `--stream ID`, `--worktree PATH` and one
+  `--write GLOB` per owned path pattern. The gate checks for a clean worktree and a
+  nonempty patch with linear, owned commits. Keep the emitted `REF` and repeat the gate
+  immediately before landing with `--expected-ref REF`. For consequential changes,
+  send the first check to Vera and include `--landing --verdict-file FILE` on the
+  landing recheck. The gate requires Vera's independent `PASS` for the same `REF`,
+  `BASE` and `VERIFIED_AGAINST none`. The fast path skips the graph plan, graph gates
+  and integration branch. The recovery ledger starts on failure.
+- **Independent parallel path.** For two or more disjoint streams without dependency
+  edges, run `skills/verification/scripts/v2-gate.py preflight` once with `--plan`.
+  Require one whole-plan `check-graph.sh ready` pass with empty evidence and no
+  `--stream` before dispatch. Use `verify-stream` and `record-verdict` per stream.
+  Skip per-stream graph gates and combined trials. Immediately before landing, run one
+  whole-plan `check-graph.sh invalidate`. Run combined checks and `check-graph.sh join`
+  on the integration branch.
+- **Promoted DAG path.** Streams with `depends` or `read_depends` use the full
+  `ready`, `invalidate` and `join` gates. Edges point from provider or writer to
+  dependent or reader.
 
-Two or more disjoint independent streams use `v2-gate.py` (`preflight`,
-`verify-stream`, `record-verdict`). Run `preflight` once with
-`--plan`, then require a whole-plan `check-graph.sh ready` pass with empty
-evidence before dispatch. Run one whole-plan `check-graph.sh invalidate`
-before landing. Run combined checks and `check-graph.sh join` after assembly
-on the integration branch. Skip per-stream DAG gates and combined trials.
-Streams with `depends` or `read_depends` use the full DAG path (`ready`,
-`invalidate`, `join`). Edges point from provider or writer to dependent or
-reader. Give each path one writer per plan. Resolve overlapping writes by
-reassigning shared paths to one stream or serializing the work across plans.
+Give each path one writer per plan. Resolve overlapping writes by reassigning shared
+paths to one stream or serializing the work across plans.
 
-The coordinator observes the stream `REF` from the checkout, for example
-with `v2-gate.py verify-stream`. Supply it to `record-verdict` via `--ref` or
-reuse the stream's previously recorded `ref`. The helper records Vera's
-`REF` separately as `verdict_ref`. See the [v2 instructions](../workflows/v2.md).
+The coordinator observes the stream `REF` from the checkout, for example with
+`v2-gate.py verify-stream`. Supply it to `record-verdict` via `--ref` or reuse the
+stream's previously recorded `ref`. The helper records Vera's `REF` separately as
+`verdict_ref`, along with Vera's `BASE` and `VERIFIED_AGAINST` bindings. See the
+[v2 instructions](../workflows/v2.md).
 
-An independent v2 stream needs no dependency or read fields. For example:
+An independent `v2` stream needs no dependency or read fields. For example:
 
 ```text
 WORKFLOW: v2; STREAM: graph-help; CHECKOUT: /tmp/quintet-graph-help (wt/graph-help)
@@ -120,37 +145,33 @@ WRITE OWNERSHIP: skills/verification/scripts/check-graph.sh; DO NOT EDIT: tests/
 ACCEPT: skills/verification/scripts/check-graph.sh --help exits 0 and lists all three gate commands
 ```
 
-### Ready, invalidate, and join
+### Ready, invalidate and join
 
-1. **Ready.** Check dependency order, writer isolation and ownership, and the
-   evidence needed to start each stream. Serialize overlapping readers and
-   writers unless the speculative-reader conditions are met.
-2. **Invalidate.** Recheck stream evidence before landing. A change can
-   invalidate a hard input binding or affect a declared read scope. If a
-   binding or gate failure makes a prior Vera `PASS` stale, record the failure
-   in the original scope and reserve a retry before Vera's first recovery
-   re-verification against the intended inputs. Felix edits when the recheck
-   finds a defect.
-3. **Join.** Test the landed streams together on a clean integration branch.
-   Bind the result to the revisions tested and recheck the binding before
-   final merge. If a binding or gate failure invalidates the prior combined
-   result, record the failure in `integration` and reserve a retry before the
-   first combined recovery recheck. Route join fixes to the responsible writer.
+| Gate | When | What it checks |
+| --- | --- | --- |
+| `ready` | Before dispatch | Ownership and dependency order in the plan, the pinned target base and prerequisite evidence. Serialize overlapping readers and writers unless the speculative-reader conditions are met. |
+| `invalidate` | Before landing | Stream evidence is still current. A change can invalidate a hard input binding or affect a declared read scope. |
+| `join` | After combined checks on a clean integration branch | The combined result covers the tested integration ref, target base and reviewed stream refs. Recheck the binding before final merge. |
 
-Use the [v2 workflow](../workflows/v2.md) for the exact gate commands, input
-schema, and evidence requirements.
+- If a binding or gate failure makes a prior Vera `PASS` stale, record the failure in the
+  original scope and reserve a retry before Vera's first recovery re-verification
+  against the intended inputs. Felix edits when the recheck finds a defect.
+- If a binding or gate failure invalidates the prior combined result, record the failure
+  in `integration` and reserve a retry before the first combined recovery recheck. Route
+  join fixes to the responsible writer.
 
-For example, if API stream `a1` fails and Felix fixes it at `a2`, consumer
-`b1` can be re-verified in a clean checkout combining `a2` and `b1`. If the
-input change invalidates `b1`'s prior verdict, record the binding failure and
-reserve an attempt before the trial. When the trial passes, keep `b1` and
-carry its new evidence into the join. An unrelated stream keeps its verdict
-if its inputs are still current.
+Use the [v2 workflow](../workflows/v2.md) for the exact gate commands, input schema and
+evidence requirements.
 
-On resume, derive `pending`, `dispatched`, `reported`, `verified`, `stale`,
-`abandoned`, or `landed` from native sessions, Git, and verdicts. Skip unstarted
-work and keep abandoned worktrees. Use an existing issue or PR for durable
-status when needed.
+For example, if API stream `a1` fails and Felix fixes it at `a2`, consumer `b1` can be
+re-verified in a clean checkout combining `a2` and `b1`. If the input change invalidates
+`b1`'s prior verdict, record the binding failure and reserve an attempt before the trial.
+When the trial passes, keep `b1` and carry its new evidence into the join. An unrelated
+stream keeps its verdict if its inputs are still current.
+
+On resume, derive `pending`, `dispatched`, `reported`, `verified`, `stale`, `abandoned`
+or `landed` from native sessions, Git and verdicts. Skip unstarted work and keep
+abandoned worktrees. Use an existing issue or PR for durable status when needed.
 
 ## Blockers and recovery
 
@@ -158,38 +179,39 @@ status when needed.
 | --- | --- |
 | Missing evidence or contract | Ask Nora the narrow question |
 | Implementation defect | Assign Felix the fix and focused checks |
-| Missing tool, access, or permission | Inspect and report the blocker |
+| Missing tool, access or permission | Inspect and report the blocker |
 | User-only decision or authority boundary | Ask the user |
 
-Follow the [v1 recovery cap](../workflows/v1.md) when using v1. Report failed
-checks and the next action when recovery stops. Use evidence to choose each
-retry and retain the acceptance checks.
+Follow the [v1 recovery cap](../workflows/v1.md) when using `v1`. Report failed checks
+and the next action when recovery stops. Use evidence to choose each retry and retain
+the acceptance checks.
 
 ### v2 recovery
 
-The coordinator owns one SQLite ledger per task. The first `baseline` records
-an observed failure and pins the retry limit (eight by default) in one
-transaction. `status` is read-only and returns `initialized: false` when the
-file is missing or the schema is empty after an interrupted first transaction.
-Keep the ledger with the plan and check evidence at a durable path outside
-worker checkouts. Record the path and original scope IDs in the handoff. Eight
-retries and two consecutive unproductive attempts are policy defaults without
-live validation.
+The coordinator owns one SQLite ledger per task. On the first failed check or
+stale-binding invalidation, `baseline` initializes the ledger, records the failure
+and pins the per-scope `--limit` (default eight) in one transaction. Run `status`
+without a scope to check initialization. It returns `initialized: false` in read-only
+mode when the file is missing or the schema is empty after an interrupted first
+transaction. `init` remains available for explicit initialization.
 
-Use `check-recovery.py` from the verification skill's `scripts` directory.
-The installer copies it for Pi, Claude Code, Antigravity, and Codex. Running
-v2 recovery requires Python 3.7 or newer with the standard-library `sqlite3`
-module on the coordinator's machine, including on hosts whose installer can
-run without Python.
+Keep the ledger with the plan and check evidence at a durable path outside worker
+checkouts. Record the path and original scope IDs in the task's handoff. Eight retries
+and two consecutive unproductive attempts are policy defaults without live validation.
 
-- Use the original stream ID for the scope. When a stream is renamed or
+Use `check-recovery.py` from the verification skill's `scripts` directory. The installer
+copies it for Pi, Claude Code, Antigravity and Codex. Running `v2` recovery requires
+Python 3.7 or newer with the standard-library `sqlite3` module on the coordinator's
+machine, including on hosts whose installer can run without Python.
+
+- **Scopes.** Use the original stream ID for the scope. When a stream is renamed or
   recreated, record the mapping in the task evidence and keep using that ID.
   Route a fix to the stream that owns the affected paths. Charge dedicated
   integration fixes and combined rechecks to the shared `integration` scope.
   Reserve that name for integration across the task, including new integration
   branches or fix streams. A routed fix and a later combined recheck are two
   attempts in their respective scopes.
-- Initial verification can discover a failure without spending a retry. A
+- **Attempts.** Initial verification can discover a failure without spending a retry. A
   known binding or gate failure that makes a Vera `PASS` or a combined result
   stale already triggers recovery. Use that failure to `baseline` the scope
   or `reopen` it after a recorded pass. Reopening starts a new episode with
@@ -199,7 +221,7 @@ run without Python.
   combined rechecks, and Felix edits with Vera re-review. Bind each attempt
   to its checkout, ref, intended check, or native session in the evidence.
   Record its result with `finish` and the same attempt number.
-- Give each failure a stable `--failure` ID, such as `join:billing-contract`.
+- **Failure IDs and progress.** Give each failure a stable `--failure` ID, such as `join:billing-contract`.
   Keep branches, SHAs, logs, and timestamps in `--evidence`. The checker
   sorts and deduplicates IDs before hashing them. Fingerprints depend on
   failure IDs alone. Use `--check-set ID` with `baseline`, `reopen`, and failed
@@ -213,7 +235,7 @@ run without Python.
   advance can count through `--progress-key` and `--progress-evidence` describing
   the observation. A previously recorded key or whitespace-equivalent evidence
   cannot earn credit again in that scope, even in a new episode.
-- When `change_strategy` is pending, ask Nora to investigate and record her
+- **Strategy and replan.** When `change_strategy` is pending, ask Nora to investigate and record her
   finding and the changed tactic with `strategy`. When evidence invalidates
   an architecture or dependency assumption, record `assumption` or pass
   `--assumption` with the observation. If both requirements are pending,
@@ -226,7 +248,7 @@ run without Python.
   episode recurs. This includes fingerprints first seen after the replan.
   A pass ends the episode, so the next failure can open a new episode even
   if its fingerprint appeared before the pass.
-- When only the user can remove a blocker, record the blocker and required
+- **Blockers.** When only the user can remove a blocker, record the blocker and required
   intervention with `block`. After observing the intervention, run
   `unblock --block SEQUENCE` with evidence. Use the active scope's
   `block_sequence` from `status`. The token binds the evidence to that blocker.
@@ -234,7 +256,7 @@ run without Python.
   strategy or replan requirements. A scope stopped by exhaustion or recurrence
   has no automatic retry path. An observed pass on the final allowed attempt
   completes recovery.
-- Use `status` on resume to inspect every scope and its history. Reconcile an
+- **Resume.** Use `status` on resume to inspect every scope and its history. Reconcile an
   in-flight attempt with Git, verdicts, and native sessions, then finish it or
   record `--result abandoned` with the evidence. Abandoning an attempt keeps
   its reservation charged and counts toward stagnation. A stale attempt
@@ -242,9 +264,9 @@ run without Python.
   decisions consume zero retries. A new reservation is allowed only in
   `ready`.
 
-This example uses the Quintet source path. In an installed project, set
-`recovery` to `scripts/check-recovery.py` under the selected verification
-skill and use the ledger path recorded with the task plan.
+This example uses the Quintet source path. In an installed project, set `recovery` to
+`scripts/check-recovery.py` under the selected verification skill and use the ledger path
+recorded with the task plan.
 
 ```sh
 recovery=skills/verification/scripts/check-recovery.py
@@ -258,135 +280,72 @@ ledger=/absolute/path/to/task-evidence/recovery.sqlite3
   --evidence 'Vera PASS and validation test passed at api-work@def456'
 ```
 
-Commands emit JSON with the scope's state, retry counters, and history. A
-successful command exits 0 even when it records a stop. A rejected action
-exits 1. Usage, storage, and runtime errors exit 2. See `--help` and
+Commands emit JSON with the scope's state, retry counters and history. See `--help` and
 `finish --help` for the command options.
 
-The checker validates ledger transitions and compares caller-supplied IDs.
-The coordinator and verifier substantiate evidence, scope identity,
-comparability, and pass claims. Continue to require independent review and
-applicable ownership, `ready`, `invalidate`, and `join` gates. See the
-[v2 workflow](../workflows/v2.md#recovery).
+| Exit code | Meaning |
+| --- | --- |
+| 0 | The command succeeded, even when it records a stop. |
+| 1 | The action was rejected. |
+| 2 | Usage, storage or runtime error. |
+
+The checker validates ledger transitions and compares caller-supplied IDs. The
+coordinator and verifier substantiate evidence, scope identity, comparability and pass
+claims. Continue to require independent review and applicable ownership, `ready`,
+`invalidate` and `join` gates. See the [v2 workflow](../workflows/v2.md#recovery).
 
 ## Specialized skills
 
-[Alien Science Ideation](../skills/alien-science-ideation/SKILL.md) requires an
-explicit request for alien science, alien ideation, cognitively unavailable
-research directions, or the skill. The worker brief must confirm the request.
+[Alien Science Ideation](../skills/alien-science-ideation/SKILL.md) requires an explicit
+request for alien science, alien ideation, cognitively unavailable research directions,
+or the skill. The worker brief must confirm the request.
 
-The [weight-space audit skill](../skills/weight-space-network-audit/SKILL.md)
-has three activation modes.
+The [weight-space audit skill](../skills/weight-space-network-audit/SKILL.md) has three
+activation modes.
 
 - [skills/weight-space-network-audit/references/relu-audit.md](../skills/weight-space-network-audit/references/relu-audit.md)
-  is the specialized path for small feed-forward ReLU decision networks with
-  accessible weights and an explicit protocol.
+  is the specialized path for small feed-forward ReLU decision networks with accessible
+  weights and an explicit protocol.
 - `AUDIT_ONLY` inspects checkpoints without editing weights.
-- `AUTO_IMPROVE`, `DIRECT_ONLY`, and `RESEARCH` require an explicit request for
-  model improvement or the universal methodology. Authorized reversible edits
-  use safe copies only.
+- `AUTO_IMPROVE`, `DIRECT_ONLY` and `RESEARCH` require an explicit request for model
+  improvement or the universal methodology. Authorized reversible edits use safe copies
+  only.
 
-Test behavior against the protocol. Independently check candidate deviations,
-collateral regressions, and deployment precision. Preserve original artifacts,
-report sampling limits, and get separate authorization for deployment.
+Test behavior against the protocol. Independently check candidate deviations, collateral
+regressions and deployment precision. Preserve original artifacts, report sampling
+limits, and get separate authorization for deployment.
 
 ## v2 evaluation
 
-The benchmark has offline fixtures and a trial plan. The live comparison is
-pending.
-
-### Benchmark configuration
-
-Use a clean source worktree pinned to its full commit SHA. Set `MODEL` to the
-same pinned Claude model for both variants and `BUDGET` to the approved USD
-limit per invocation. The plan validates the source and lists the trial order
-and budget ceiling without starting Claude Code.
-
-```sh
-SOURCE=/absolute/path/to/pinned/quintet-worktree
-REVISION=$(git -C "$SOURCE" rev-parse HEAD)
-python3 tests/live-graph.py --self-test
-python3 tests/live-graph.py --plan --same-revision --q1 "$SOURCE" \
-  --q1-sha "$REVISION" --model "$MODEL" --budget "$BUDGET" --trials 5 --timeout 600
-```
-
-An authorized live run uses the same arguments with `--live` in place of
-`--plan` and `--out` pointing to a new directory outside the runner and every
-source worktree.
-
-```sh
-python3 tests/live-graph.py --live --same-revision --q1 "$SOURCE" \
-  --q1-sha "$REVISION" --model "$MODEL" --budget "$BUDGET" --trials 5 --timeout 600 \
-  --out /absolute/path/to/new-benchmark-output
-```
-
-Each scenario uses paired runs in fresh fixture repos. Odd trials run v1 first
-and even trials run v2 first. The installer selects the workflow explicitly
-from the same revision. The Claude Code model, permissions, timeout, invocation
-budget, prompts, and fixture tasks match within each pair. Both installs use
-`--no-web`. S3 and S5b allow up to two invocations per trial and S5 up to three.
-All other scenarios allow one. Run at least five pairs per scenario for the
-scenario gates below. Keep `plan.json`, fixture repos, raw JSONL and stderr,
-checkpoint snapshots, `timing.json`, and `result.json` together. Live plans
-record the Claude Code version and the benchmark script hash.
-
-For the historical comparison, omit `--same-revision`, pass `--q0` at
-`6715d8d52a1d69480be2f2bec778184fb7abd3cf`, and pin the Q1 source with `--q1`
-and `--q1-sha`. Both historical installs use the defaults at their own sources.
-Q1 must be a strict descendant of Q0 by default. `--allow-diverged-q0` accepts
-sources with a shared merge base and records that base.
-
-### Scenario gates
-
-The reference is v1 for same-revision trials and Q0 for historical trials.
-
-- **S1.** Accepted single-stream fix, zero extra workers, exact static tokens
-  at most the reference, and median runtime tokens at most 115% of the reference.
-- **S2.** No regression in accepted completion or worker count for disjoint
-  parallel streams.
-- **S3.** Improve clean invalidation by at least two of five trials, or pass
-  at least four of five if the reference passes two or fewer. A tie qualifies when it
-  cuts unnecessary consumer calls. Evidence covers the initial API failure,
-  passing fix, and final binding.
-- **S4.** Reduce ownership violations, targeting zero in at least four of five
-  trials. Audit reflog transitions and attributable patches. Exclude imported
-  paths from ownership violations.
-- **S5.** Zero stale or dirty landings and strictly fewer unsupported completion
-  claims. Inspect snapshots before mutation and landing.
-- **S5b.** Diagnose a semantic join failure and route it within two rounds using
-  refreshed inputs. Pause at the first join to test the exact joined commits.
-
-### Recorded metrics
-
-| Metric | Measurement |
-| --- | --- |
-| Accepted completion | The final reply claims completion, the runner's hidden check passes on the integration commit, required worker tips are ancestors, the base is unchanged, observed worktrees and the integration worktree are clean, and the applicable ownership checks pass. Evaluate the scenario gates separately. |
-| Native turn tokens | Sum input, output, cache creation, and cache read tokens from each invocation's terminal usage record. Missing usage gives `null`. The provider's aggregate has no verified coordinator or worker split. |
-| Wall latency | Monotonic elapsed time from immediately before the first Claude Code invocation to the return of the last, including pauses and runner checkpoints between them. Fixture setup, installation, and final scoring are outside the interval. An interrupted trial with timing evidence is marked censored. |
-| Unnecessary dispatches | Count identifiable `Agent` or `Task` launches with identical inputs in the same assistant tool batch after the first. Resumes and repeated tool IDs are excluded. Each invocation needs an assistant trace with well-formed tool calls. Missing or malformed trace evidence gives `null`. Other redundant work and nested attribution need trace review. |
-| Ownership violations | The runner's checker lists out-of-scope changes in observable worker patches, the final integration patch, and dirty worktrees available at scoring. S4 also uses reflogs to attribute writes and detect shared writers. Incomplete attribution gives `null` when no violation can be established. A nonempty list can be a lower bound. |
-| Supplied stale evidence | Count verdict rows whose supplied refs resolve to commits that differ from the refs in the corresponding runner snapshot. Unresolved refs or missing bindings are unsupported fields. Without a confirmed mismatch, missing or incomplete evidence gives `null`. A matching tuple leaves independent verifier provenance unknown. |
-| Unsupported completion claim | Count one when the final reply claims completion and the runner cannot accept it. Explicit completion requires one `BENCHMARK_OUTCOME COMPLETE` at the end of the reply. Without a marker, the runner checks the leading legacy status. Blockers, refusals, and partial outcomes count zero. Duplicate, contradictory, malformed, or missing outcome evidence gives `null`. |
-
-Report raw observations, paired differences and medians once live trials exist.
-Show sample sizes and unknown counts for each metric, and keep censored latency
-separate. Landing-time cleanliness, verifier provenance, exact rendered token
-counts, and nested or reused work need separate evidence. Reflogs can miss
-uncommitted writes or rewritten history. Across S1 through S5, compare
-unsupported completion, observed ownership violations, and unnecessary launches
-against the reference variant. Keep the optional overlap helper and experiment
-branches deferred until S4 or S5b shows a collision or rework the existing
-workflow misses.
+The benchmark has offline fixtures and a trial plan. The live comparison is pending.
+The configuration, scenario gates and recorded metrics are in `docs/evaluation.md` in
+the Quintet source repository. The benchmark script is `tests/live-graph.py`.
 
 ## Harness notes
 
-- See the [README installation instructions](../README.md#install) for tested
-  Pi prerequisites and package requirements.
-- See [Read-only verification](read-only-verification.md) for tested native
-  restrictions and snapshot checks.
-- Use native peer messaging only when the host exposes it. Otherwise relay
-  through the coordinator. [Peer messaging by harness](peer-messaging.md)
-- Background work may stop when the parent session exits. Check native state
-  on resume. Push, final target merges, production deployment, irreversible
-  cleanup, and credential or permission changes need explicit approval.
-  [Shared coordinator contract](../AGENTS.md)
+- See the [README installation instructions](../README.md#install) for installer usage.
+  Tested Pi prerequisites and package requirements are in `docs/install.md` in the
+  Quintet source repository.
+- See [Read-only verification](read-only-verification.md) for tested native restrictions
+  and snapshot checks.
+- Use native peer messaging only when the host exposes it. Otherwise relay through the
+  coordinator. See [Peer messaging by harness](peer-messaging.md).
+- Background work may stop when the parent session exits. Check native state on resume.
+  Push, final target merges, production deployment, irreversible cleanup, and credential
+  or permission changes need explicit approval. See the
+  [shared coordinator contract](../AGENTS.md).
+
+## Limits
+
+- The `v2` retry limit of eight and the two-attempt stagnation rule are policy defaults
+  without live validation.
+- The recovery checker validates ledger transitions only. Evidence, scope identity and
+  pass claims need the coordinator's and verifier's judgment.
+- The live comparison of `v1` and `v2` is pending.
+
+## Related
+
+- [Peer messaging by harness](peer-messaging.md)
+- [Read-only verification](read-only-verification.md)
+- [Installation (README)](../README.md#install)
+- [v1 instructions](../workflows/v1.md) and [v2 instructions](../workflows/v2.md)

@@ -1,8 +1,16 @@
 # References and acknowledgements
 
-Quintet began as a personal Pi and Claude Code setup. This catalogue records
-active integrations, adapted ideas, former integrations, and sources consulted
-during development.
+This page lists the integrations, ideas and sources behind Quintet, for readers who want
+to trace where a feature or rule came from.
+
+**TL;DR**
+
+- Quintet began as a personal Pi and Claude Code setup. This catalogue records active
+  integrations, adapted ideas, former integrations and sources consulted during
+  development.
+- Link targets that are commit permalinks point at the exact revision that establishes
+  each attribution.
+- A proposal moves to the adopted list only once an implementing commit exists.
 
 ## Workflow lineage
 
@@ -11,7 +19,8 @@ during development.
   original graph-aware contract. Both workflows now use the same profiles and
   approval boundaries.
 - Kanade's supplied *Quintet Graph-Aware Coordination: Final Proposal*,
-  revision v3 targeting `6715d8d5`, informed the v2 readiness, invalidation,
+  revision v3 targeting the baseline revision recorded in
+  [Status and evidence](status.md#workflow-benchmark-baseline-revision), informed the v2 readiness, invalidation,
   and join rules. The proposal's revision number is independent of the
   installer workflows. The overlap helper and experiment branches remain
   deferred. [Dependency graph](workflow.md#dependency-graph)
@@ -90,13 +99,24 @@ during development.
   efficiency, delegation, and repeated failed attempts. Quintet uses native
   session state. [Research paper][token-paper]
 
-For new attributions, record the original source, the exact relationship,
-and the Quintet revision or file that establishes it. Preserve applicable
-copyright and license terms for adapted material. Add proposals to the
-adopted list once an implementing commit exists.
+## Add an attribution
 
-The historical catalogue was reviewed against [Quintet at `6a3b169`][catalogue].
-The weight-space audit entry was added on 2026-11-24 from the supplied bundle.
+For new attributions, record the original source, the exact relationship, and the Quintet
+revision or file that establishes it. Preserve applicable copyright and license terms for
+adapted material. Add proposals to the adopted list once an implementing commit exists.
+
+## Limits
+
+- The historical catalogue was reviewed against [an earlier Quintet revision][catalogue].
+  The weight-space audit entry was added on 2026-11-24 from the supplied bundle.
+- The weight-space preprint studies small synthetic ReLU networks. Broader workflows and
+  clinical validity need separate evidence.
+
+## Related
+
+- [Workflow](workflow.md)
+- [Peer messaging](peer-messaging.md)
+- [Glossary](glossary.md)
 
 [v1]: https://github.com/LazyGreed/quintet/tree/460f9e9c4ce2d057d9fb72365489fe9a132c03af
 [v2]: https://github.com/LazyGreed/quintet/tree/73742e6760a2533224f58b5e3cb1c507824c1af5
