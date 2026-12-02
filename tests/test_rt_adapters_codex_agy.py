@@ -22,7 +22,7 @@ sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "runtime"))
 
-from quintet_rt import adapters, events, policy  # noqa: E402
+from quintet_rt import adapters, events, policy, supervisor  # noqa: E402
 from quintet_rt.adapters import agy, base, codex  # noqa: E402
 from quintet_rt.policy import Blocked  # noqa: E402
 
@@ -85,10 +85,11 @@ class Harness(unittest.TestCase):
 
     def reap(self):
         for p in self.procs:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except OSError:
-                pass
+            if p.returncode is None:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             try:
                 p.wait(5)
             except subprocess.TimeoutExpired:
@@ -485,6 +486,19 @@ class CodexDriveTests(CodexHarness):
         self.assertEqual(em.of("session.started"), [], "no session may be announced under a rejected policy")
         return res, em
 
+    def test_writable_root_resolves_symlink_before_parent_segment(self):
+        work = os.path.join(self.tmp, "work")
+        outside = os.path.join(self.tmp, "outside")
+        leaf = os.path.join(outside, "leaf")
+        os.makedirs(work)
+        os.makedirs(leaf)
+        os.symlink(leaf, os.path.join(work, "link"))
+        root = os.path.join(work, "link", "..")
+        session = codex._Session(codex.Adapter(), None, spec_for("write", cwd=work), Emit(), threading.Event())
+        self.assertIn("writable root outside the worktree",
+                      session.roots_problem({"writableRoots": [root]}, "workspace-write"))
+        self.assertTrue(codex._same(root, outside))
+
     def test_writable_roots_must_be_the_worktree_only(self):
         for scenario in ("write_roots_extra", "write_roots_traversal", "write_roots_scratch"):
             self.assert_refused(scenario, "write", cwd="/work")
@@ -742,7 +756,7 @@ class AgyDriveTests(AgyHarness):
         def hook():
             until(lambda: holder.get("em") and holder["em"].of("text"), what="running agy")
             cancel.set()
-            holder["adapter"].cancel(holder["proc"])
+            supervisor._request_cancel(holder["adapter"], holder["proc"])
         adapter, emit = agy.Adapter(), Emit()
         proc = self.spawn([sys.executable, "-I", "-B", os.path.join(FIX, "agy", "fake_agy.py"),
                            os.path.join(FIX, "agy", "hang_sigint.jsonl")])
@@ -753,17 +767,10 @@ class AgyDriveTests(AgyHarness):
         self.assertEqual(proc.wait(10), 130, "the child saw SIGINT (its handler exits 130)")
 
     def test_cancel_never_signals_a_foreign_process_group(self):
-        seen = []
-        old = signal.signal(signal.SIGINT, lambda *a: seen.append(1))
-        self.addCleanup(signal.signal, signal.SIGINT, old)
-
-        class Pipe:
-            def close(self):
-                pass
-        fake = mock.Mock(pid=os.getpid(), stdin=Pipe())
-        agy.Adapter().cancel(fake)
-        time.sleep(0.1)
-        self.assertEqual(seen, [], "cancel() must only signal the child's own process group")
+        fake = mock.Mock(pid=os.getpid(), returncode=None)
+        with mock.patch.object(os, "killpg") as kill:
+            supervisor._request_cancel(agy.Adapter(), fake)
+        kill.assert_not_called()
 
 
 if __name__ == "__main__":

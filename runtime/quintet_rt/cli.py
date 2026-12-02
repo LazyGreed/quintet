@@ -1,7 +1,7 @@
 """quintet-rt command line. JSON on stdout (doctor: text unless --json).
 
-Exit codes: 0 ok, 1 session failed, 2 usage/config error, 3 BLOCKED (policy/capability; doctor: sandbox
-unavailable, or not dispatch_ready with --strict), 124 timeout.
+Exit codes: 0 ok, 1 session failed, 2 usage/config error, 3 blocked by policy, capability, or strict doctor
+readiness checks, 124 timeout.
 """
 import argparse
 import json
@@ -280,7 +280,7 @@ def _doctor_text(r):
 
 def _guard_worker():
     """Mutating commands (dispatch, resume, cancel, reconcile) are refused inside a worker. Any non-empty value of a
-    marker counts, including "0"; the markers are set by policy.clean_env for every sandboxed worker."""
+    marker counts, including "0". policy.clean_env sets the markers for every runtime worker."""
     marker = policy.guard_marker()
     if marker:
         raise Blocked("recursion guard: %s is set; workers must not dispatch, resume or cancel workers" % marker)

@@ -61,7 +61,6 @@ WRITE_MODE = "accept-edits"
 # a boundary): never push, and for read roles no edits.
 DENY_ALL = ("command(git push)",)
 DENY_READ = ("edit(*)", "write(*)")
-EXIT_WAIT = 5.0
 
 
 def classify_error(text):
@@ -232,14 +231,12 @@ class _Session:
             self.proc.stdin.close()
         except (OSError, ValueError, AttributeError):
             pass
-        try:
-            self.proc.wait(EXIT_WAIT)
-        except (subprocess.TimeoutExpired, AttributeError, OSError):
-            pass
 
 
 class Adapter(base.Adapter):
     name = "agy"
+    shutdown_grace = 5.0
+    cancel_signal = signal.SIGINT  # agy reports an interrupted turn before the supervisor escalates
     # Conversations live in the host home. --conversation continues that native session. It is not task reconcile.
     RESUME_PERSISTED = True
 
@@ -313,14 +310,3 @@ class Adapter(base.Adapter):
 
     def drive(self, proc, spec, emit, cancel_event):
         return _Session(self, proc, spec, emit, cancel_event).run()
-
-    def cancel(self, proc):
-        """SIGINT to the harness process group (agy ends the turn with INTERRUPTED); the supervisor escalates to
-        SIGTERM and SIGKILL. Never signals a group other than the child's own."""
-        try:
-            pgid = os.getpgid(proc.pid)
-            if pgid == proc.pid and pgid != os.getpgrp():
-                os.killpg(pgid, signal.SIGINT)
-        except (OSError, AttributeError, TypeError, ValueError):
-            pass
-        base.Adapter.cancel(self, proc)

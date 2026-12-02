@@ -157,8 +157,7 @@ def load(project, env=None):
 
 
 def guard_cwd(project, cwd, access, env=None):
-    """Config is operator-owned: a write role must not have a config path (existing or not) inside its cwd.
-    Read-only roles may use such a cwd; the sandbox exposes it read-only."""
+    """Keep operator-owned config paths outside a write role's cwd, even if they do not exist yet."""
     if access != "write":
         return
     for path in config_paths(project, env):

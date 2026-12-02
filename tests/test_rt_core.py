@@ -484,6 +484,22 @@ class SessionTests(Base):
         self.assertEqual(self.evs(new)[0]["native_session_id"], native)
         self.assertEqual(self.rt("result", new)[1]["result_text"], "back")
 
+    def test_normal_finish_stops_harness_group_members_before_releasing_claim(self):
+        _, wt1, wt2 = self.git_worktrees()
+        pid_file = os.path.join(self.tmp, "grandchild.pid")
+        script = self.brief("import pathlib, subprocess, sys\n"
+                            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+                            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                            "pathlib.Path(%r).write_text(str(child.pid))\n" % pid_file, "grandchild.py")
+        sid = self.run_to_end("felix", "@fake sh %s %s" % (sys.executable, script), wt1, "--owned", "shared/**")
+        self.assertEqual(self.meta(sid)["status"], "completed", self.evs(sid))
+        self.assertEqual(self.meta(sid)["exit_code"], 0)
+        with open(pid_file) as f:
+            grandchild = int(f.read())
+        self.assertFalse(pid_alive(grandchild), "the process group must stop before terminal publication")
+        replacement = self.run_to_end("felix", "@fake text replacement", wt2, "--owned", "shared/**")
+        self.assertEqual(self.meta(replacement)["status"], "completed", self.evs(replacement))
+
     def test_reconcile_stops_harness_group_members_before_releasing_claim(self):
         _, wt1, wt2 = self.git_worktrees()
         pid_file = os.path.join(self.tmp, "grandchild.pid")
@@ -1390,6 +1406,55 @@ class GitSymlinkAndOverlapTests(Base):
         replacement = self.run_to_end("felix", "@fake text replacement", wt2, "--owned", "src/a.py")
         self.assertEqual(self.meta(replacement)["status"], "completed", self.evs(replacement))
         self.assertFalse(os.path.isfile(claim))
+
+    def test_claim_listing_requires_access(self):
+        store = state.Store(self.state)
+        common = self.cwd("common")
+        supervisor._owned_conflict(store, "new", ["src/**"], common)  # missing directory
+        with mock.patch.object(os, "listdir", side_effect=PermissionError(13, "access denied")):
+            with self.assertRaisesRegex(policy.Blocked, "cannot list ownership claims"):
+                supervisor._owned_conflict(store, "new", ["src/**"], common)
+
+    def test_unreadable_or_invalid_claim_survives_grace(self):
+        store = state.Store(self.state)
+        common = self.cwd("common")
+        path = supervisor.claim_owned(common, "old", self.state, ["src/**"], self.cwd())
+        stale = time.time() - 2 * supervisor.ACTIVE_GRACE
+        with mock.patch.object(supervisor, "_read_json", side_effect=PermissionError(13, "access denied")):
+            os.utime(path, (stale, stale))
+            with self.assertRaisesRegex(policy.Blocked, "cannot read ownership claim"):
+                supervisor._owned_conflict(store, "new", ["src/**"], common)
+        for data in ("{invalid", '{"sid": 42}', '{"sid":"old","owned":[]}'):
+            with self.subTest(data=data):
+                with open(path, "w") as f:
+                    f.write(data)
+                os.utime(path, (stale, stale))
+                with self.assertRaisesRegex(policy.Blocked, "ownership claim"):
+                    supervisor._owned_conflict(store, "new", ["src/**"], common)
+                self.assertTrue(os.path.isfile(path))
+
+    @needs_git
+    def test_legacy_terminal_claim_uses_session_worktree_before_reclaiming(self):
+        _, wt1, wt2 = self.git_worktrees()
+        common = policy.git_dirs(wt1)[1]
+        store = state.Store(self.state)
+        sid = "legacy-terminal"
+        store.create(sid, {"status": "completed", "access": "write", "cwd": wt1}, "")
+        path = supervisor.claim_owned(common, sid, self.state, ["src/**"], wt1)
+        with open(path) as f:
+            claim = json.load(f)
+        del claim["cwd"]
+        with open(path, "w") as f:
+            json.dump(claim, f)
+        fd = supervisor._worktree_lease(common, wt1, sid)
+        try:
+            with self.assertRaisesRegex(policy.Blocked, "lease"):
+                supervisor._owned_conflict(store, "new", ["src/a.py"], common)
+        finally:
+            os.close(fd)
+        replacement = self.run_to_end("felix", "@fake text replacement", wt2, "--owned", "src/a.py")
+        self.assertEqual(self.meta(replacement)["status"], "completed", self.evs(replacement))
+        self.assertFalse(os.path.exists(path))
 
     @needs_bwrap
     @needs_git

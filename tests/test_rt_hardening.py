@@ -157,6 +157,54 @@ class CancelNeverDependsOnProtocolIoTests(core.Base):
         self.check("pi", "timeout", "timeout")
 
 
+class NormalTeardownTests(core.Base):
+    def run_writer_with_teardown_failure(self, fail_group):
+        _, wt1, wt2 = self.git_worktrees()
+        sid = state.new_id()
+        store = state.Store(self.state)
+        common = policy.git_dirs(wt1)[1]
+        store.create(sid, {"id": sid, "status": "starting", "access": "write", "role": "felix", "stream": None,
+                           "harness": "codex", "cwd": wt1, "git": {"common": common}, "native_session_id": None,
+                           "owned_paths": ["src/**"], "model": None, "effort": None, "timeout": None,
+                           "resume_id": None}, "@fake text finished")
+        claim = supervisor.claim_owned(common, sid, self.state, ["src/**"], wt1)
+        with supervisor.contextlib.ExitStack() as leases:
+            fds = supervisor._hold_write_leases(leases, store, sid, common, wt1, "felix", None)
+            if fail_group:
+                leases.enter_context(mock.patch.object(supervisor, "_group_alive", return_value=True))
+                err = policy.Blocked
+                message = "process group.*has not stopped"
+            else:
+                close = os.close
+
+                def fail_close(fd):
+                    if fd == fds[1]:
+                        raise OSError("injected lease close failure")
+                    close(fd)
+
+                # Hand the descriptors to run. Restore the failed descriptor for the competing dispatch check.
+                leases.pop_all()
+                leases.callback(close, fds[1])
+                leases.enter_context(mock.patch.object(os, "close", side_effect=fail_close))
+                err, message = OSError, "injected lease close failure"
+            with mock.patch.object(signal, "signal"), mock.patch.object(supervisor, "GRACE", 0.05):
+                with self.assertRaisesRegex(err, message):
+                    supervisor.run(store, sid, lease_fds=fds)
+            self.assertEqual(store.read(sid)["status"], "running")
+            self.assertNotIn("session.finished", [e["type"] for e in self.evs(sid)])
+            with self.assertRaisesRegex(policy.Blocked, "overlaps"):
+                supervisor._owned_conflict(store, "replacement", ["src/**"], common)
+            self.assertTrue(os.path.isfile(claim))
+
+    @core.needs_git
+    def test_stuck_group_prevents_terminal_publication(self):
+        self.run_writer_with_teardown_failure(fail_group=True)
+
+    @core.needs_git
+    def test_lease_close_failure_does_not_publish_terminal(self):
+        self.run_writer_with_teardown_failure(fail_group=False)
+
+
 class WorktreeLeaseCrossStateDirTests(core.Base):
     """Fix 3: the worktree lease lives in the git common dir and is independent of QUINTET_STATE_DIR."""
 

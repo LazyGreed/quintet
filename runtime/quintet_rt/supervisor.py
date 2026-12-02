@@ -121,6 +121,17 @@ def _worktree_lease(common, cwd, sid):
         raise Blocked("cannot acquire worktree lease in %s: %s" % (d, e))
 
 
+def _hold_write_leases(stack, store, sid, common, cwd, role, stream):
+    fds = [store.lease("cwd-" + state.digest(os.path.realpath(cwd)), sid)]
+    stack.callback(os.close, fds[-1])
+    fds.append(_worktree_lease(common, cwd, sid))
+    stack.callback(os.close, fds[-1])
+    if stream:
+        fds.append(store.lease("stream-%s-%s" % (role, state.digest(stream)), sid))
+        stack.callback(os.close, fds[-1])
+    return fds
+
+
 def claim_guard(common):
     """Serialize writer dispatch and terminal publication across all state dirs for one repository."""
     try:
@@ -131,48 +142,60 @@ def claim_guard(common):
 
 
 def _read_json(path):
-    try:
-        with open(path) as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else None
-    except (OSError, ValueError):
-        return None
+    with open(path) as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object")
+    return data
 
 
-def _owned_conflict(store, sid, owned, common, cwd):
-    """Reject overlapping active claims and verify the leases of stale claims before reclaiming them.
+def _claim_path(value):
+    return isinstance(value, str) and os.path.isabs(value) and "\0" not in value
 
-    Call under claim_guard while holding the new session's own worktree lease.
-    """
-    cwd = os.path.realpath(cwd)
+
+def _owned_conflict(store, sid, owned, common):
+    """Check claims under claim_guard, before acquiring the new writer's worktree lease."""
     cdir = os.path.join(_claims_dir(common), "claims")
     try:
         names = sorted(os.listdir(cdir))
-    except OSError:
+    except FileNotFoundError:
         return
+    except OSError as e:
+        raise Blocked("cannot list ownership claims in %s: %s" % (cdir, e)) from e
     now = time.time()
     for n in names:
+        if not n.endswith(".json"):
+            continue
         path = os.path.join(cdir, n)
-        if not n.endswith(".json") or n == sid + ".json":
+        try:
+            c = _read_json(path)
+        except FileNotFoundError:
             continue
-        c = _read_json(path)
-        if c is None:  # unreadable claim: it cannot be attributed, so hold for its age and then drop it
-            try:
-                young = now - os.lstat(path).st_mtime < ACTIVE_GRACE
-            except OSError:
-                continue
-            if young:
-                raise Blocked("an unreadable ownership claim %s is younger than %ds; retry shortly" % (path, ACTIVE_GRACE))
-            release_claim(common, n[:-5])
+        except (OSError, ValueError, RecursionError) as e:
+            raise Blocked("cannot read ownership claim %s: %s" % (path, e)) from e
+        other, root, cwd, patterns, created = (c.get(k) for k in ("sid", "store", "cwd", "owned", "t"))
+        if (not isinstance(other, str) or other != n[:-5] or not state.ID_RE.fullmatch(other)
+                or not _claim_path(root) or ("cwd" in c and not _claim_path(cwd))
+                or not isinstance(patterns, list) or not patterns
+                or not all(isinstance(p, str) and policy._comps(p) for p in patterns)
+                or type(created) not in (int, float) or not 0 < created < float("inf")):
+            raise Blocked("invalid ownership claim %s" % path)
+        if other == sid:
             continue
-        other, root = str(c.get("sid")), str(c.get("store"))
-        m = _read_json(os.path.join(root, "sessions", other, "session.json")) if state.ID_RE.match(other) else None
-        overlap = next(((a, b) for a in owned for b in c.get("owned") or () if policy.owned_overlap(a, b)), None)
+        overlap = next(((a, b) for a in owned for b in patterns if policy.owned_overlap(a, b)), None)
         if overlap is None:
             continue
+        try:
+            m = _read_json(os.path.join(root, "sessions", other, "session.json"))
+        except FileNotFoundError:
+            m = None
+        except (OSError, ValueError, RecursionError) as e:
+            raise Blocked("cannot read session %s for ownership claim %s: %s" % (other, path, e)) from e
         if m is None:
-            active = now - float(c.get("t") or 0) < ACTIVE_GRACE
-        elif m.get("status") in events.TERMINAL or m.get("access") != "write":
+            active = now - created < ACTIVE_GRACE
+        elif m.get("access") != "write" or not isinstance(m.get("status"), str):
+            raise Blocked("invalid session %s for ownership claim %s" % (other, path))
+        elif m["status"] in events.TERMINAL:
             active = False
         else:
             try:
@@ -184,20 +207,20 @@ def _owned_conflict(store, sid, owned, common, cwd):
             a, b = overlap
             raise Blocked("--owned %r overlaps %r owned by active session %s; owned paths of concurrent "
                           "write sessions must be disjoint" % (a, b, other))
-        if m and m.get("child_pid") and m.get("status") not in events.TERMINAL and m.get("access") == "write":
+        if m and m.get("child_pid") and m["status"] not in events.TERMINAL:
             other_store = state.Store(root)
             reconcile_one(other_store, other)
             if other_store.read(other)["status"] not in events.TERMINAL:
                 raise Blocked("cannot confirm cleanup of write session %s before releasing its claim" % other)
-        claimed_cwd = c.get("cwd") or (m or {}).get("cwd")
-        if claimed_cwd and os.path.realpath(claimed_cwd) != cwd:
-            # The harness can hold this lease before it has a recorded child identity.
-            try:
-                fd = _worktree_lease(common, claimed_cwd, other)
-            except Blocked as e:
-                raise Blocked("cannot reclaim overlapping paths from session %s: %s" % (other, e)) from e
+        if cwd is None and m is not None:
+            cwd = m.get("cwd")  # claims written before trusted execution stored cwd only in the session
+            if not _claim_path(cwd):
+                raise Blocked("cannot verify the worktree for ownership claim %s" % path)
+        if cwd is not None:
+            # Even an unregistered harness can inherit the worktree lease.
+            fd = _worktree_lease(common, cwd, other)
             os.close(fd)
-        release_claim(common, n[:-5])
+        release_claim(common, other)
 
 
 def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, owned=(),
@@ -291,14 +314,8 @@ def _start_session(store, role, binding, cwd, prompt, stream, timeout, owned, re
         launch_fd = store.lease("launch-" + sid, sid)
         launch.callback(os.close, launch_fd)
         if git:
-            lease_fds.append(store.lease("cwd-" + state.digest(os.path.realpath(cwd)), sid))
-            launch.callback(os.close, lease_fds[-1])
-            lease_fds.append(_worktree_lease(git["common"], cwd, sid))
-            launch.callback(os.close, lease_fds[-1])
-            if stream:
-                lease_fds.append(store.lease("stream-%s-%s" % (role, state.digest(stream)), sid))
-                launch.callback(os.close, lease_fds[-1])
-            _owned_conflict(store, sid, owned, git["common"], cwd)
+            _owned_conflict(store, sid, owned, git["common"])
+            lease_fds = _hold_write_leases(launch, store, sid, git["common"], cwd, role, stream)
             claim_owned(git["common"], sid, store.root, owned, cwd)
         sock_path, _ = notify.sock_path_for(store, sid)
         try:
@@ -331,18 +348,21 @@ def _start_session(store, role, binding, cwd, prompt, stream, timeout, owned, re
     token = None
     for _ in range(40):  # the identity token is mandatory: without it reconcile could never tell dead from alive
         token = state.pid_token(proc.pid)
-        if token is not None or proc.poll() is not None:
+        if token is not None or _child_exited(proc.pid):
             break
         time.sleep(0.05)
-    if token is None and proc.poll() is not None and store.read(sid)["status"] in events.TERMINAL:
-        return store.read(sid)  # the session was so quick it already finished and was reaped: nothing to identify
     if token is None:
+        current = store.read(sid)
+        if current["status"] in events.TERMINAL:
+            return current
         _killpg(proc, signal.SIGKILL)
         try:
             proc.wait(5)
         except subprocess.TimeoutExpired:
             pass
-        _terminate(store, sid, "crashed", "crash", "supervisor exited or could not be identified at startup")
+        else:
+            # Once running, the supervisor may have launched a harness in its own group.
+            reconcile_one(store, sid)
         raise Blocked("supervisor for session %s exited or could not be identified at startup" % sid)
     store.update(sid, supervisor={"pid": proc.pid, "token": token})
     return store.read(sid)
@@ -511,8 +531,10 @@ def run(store, sid, notify_fd=None, lease_fds=()):
     stop = threading.Event()
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, lambda *_: stop.set())
-    cancel_ev, reason, result, failure = threading.Event(), None, None, None
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)  # keep exited children waitable until cleanup
+    cancel_ev, reason, failure = threading.Event(), None, None
     proc, t = None, None
+    box = {}
     splice = None
     err_thread = None
     violated = False
@@ -550,21 +572,27 @@ def run(store, sid, notify_fd=None, lease_fds=()):
                     os.close(err_w)
                 child_token = state.pid_token(proc.pid)
                 store.update(sid, child_pid=proc.pid, child_token=child_token)
-                if child_token is None and proc.poll() is None:
+                if child_token is None and not _child_exited(proc.pid):
                     raise Blocked("cannot identify the harness process before sending the prompt")
-                box = {}
+                exited = threading.Event()
+
+                def observe_exit():
+                    if _child_exited(proc.pid, block=True):
+                        exited.set()
 
                 def drive():
                     try:
                         box["result"] = adapter.drive(proc, spec, emit, cancel_ev)
-                    except BaseException as e:  # adapter bug: recorded below, never lost
+                    except BaseException as e:
                         box["error"] = e
+
+                threading.Thread(target=observe_exit, daemon=True).start()
                 t = threading.Thread(target=drive, daemon=True)
                 t.start()
                 deadline = time.monotonic() + meta["timeout"] if meta["timeout"] else None
+                shutdown_deadline = None
                 t0, termed = None, False
-                while t.is_alive():
-                    t.join(0.1)
+                while True:
                     now = time.monotonic()
                     if reason is None:
                         if _stop_requested(store, sid, stop):
@@ -573,61 +601,70 @@ def run(store, sid, notify_fd=None, lease_fds=()):
                             reason = "timeout"
                         if reason:
                             cancel_ev.set()
-                            t0 = now  # the escalation clock starts at the request, whatever the adapter does next
+                            t0 = now
                             _request_cancel(adapter, proc)
-                    else:
-                        if now - t0 > GRACE and not termed:
-                            termed = True
-                            _killpg(proc, signal.SIGTERM)
-                        if now - t0 > 2 * GRACE:
-                            _killpg(proc, signal.SIGKILL)
-                        if now - t0 > 3 * GRACE:
-                            break  # adapter thread is stuck; it is a daemon thread
-                result = box.get("result")
-                if "error" in box:
-                    failure = "adapter error: %r" % (box["error"],)
-                try:
-                    proc.wait(GRACE)
-                except subprocess.TimeoutExpired:
-                    pass
+                    elif now - t0 >= 2 * GRACE:
+                        break  # final cleanup sends SIGKILL even if the adapter is stuck
+                    elif now - t0 >= GRACE and not termed:
+                        termed = True
+                        _killpg(proc, signal.SIGTERM)
+                    if t.is_alive():
+                        t.join(0.1)
+                        continue
+                    if shutdown_deadline is None:
+                        shutdown_deadline = now + getattr(adapter, "shutdown_grace", GRACE)
+                    if exited.is_set() or now >= shutdown_deadline:
+                        break
+                    exited.wait(min(0.1, shutdown_deadline - now))
     except BaseException as e:
         failure = "supervisor error: %s: %s" % (type(e).__name__, e)
         if isinstance(e, Blocked):
             _err(emit, "policy_violation", str(e))
     finally:
-        if proc is not None:
-            _killpg(proc, signal.SIGKILL)  # sweep stragglers
-            try:
-                proc.wait(5)
-            except subprocess.TimeoutExpired:
-                pass
-            if t is not None:
-                t.join(GRACE)
-            if t is None or not t.is_alive():
-                _close_harness_pipes(proc)
-        if err_thread is not None:
-            err_thread.join(2)
-        if splice is not None:
-            _unsplice_stderr(*splice)
-            splice = None
         try:
-            guard = claim_guard(meta["git"]["common"]) if lease_fds else contextlib.nullcontext()
-            with guard:
-                # Keep ownership checks serialized until the terminal state is visible.
-                for fd in lease_fds:
-                    os.close(fd)
-                _finish(store, sid, emit, writer, result, reason or ("cancelled" if stop.is_set() else None),
-                        failure, proc, violated)
+            if proc is not None:
+                _stop_harness(proc, sid)
+                if t is not None and t.ident is not None:
+                    t.join(GRACE)
+                if t is None or not t.is_alive():
+                    _close_harness_pipes(proc)
+            if err_thread is not None:
+                err_thread.join(2)
+            if "error" in box:
+                failure = "adapter error: %r" % (box["error"],)
+            _publish_finish(store, meta, lease_fds, emit, writer, box.get("result"),
+                            reason or ("cancelled" if stop.is_set() else None), failure, proc, violated)
         finally:
+            if splice is not None:
+                _unsplice_stderr(*splice)
             if srv is not None:
                 srv.close()
+
+
+def _stop_harness(proc, sid):
+    _killpg(proc, signal.SIGKILL)
+    try:
+        proc.wait(5)
+    except subprocess.TimeoutExpired as e:
+        raise Blocked("harness leader of session %s has not stopped" % sid) from e
+    _confirm_group_stopped(proc.pid, sid)
+
+
+def _publish_finish(store, meta, lease_fds, emit, writer, result, reason, failure, proc, violated):
+    sid, git = meta["id"], meta["git"]
+    guard = claim_guard(git["common"]) if git else contextlib.nullcontext()
+    with guard:
+        # The group has stopped. Serialize lease release and terminal publication with new writers.
+        for fd in lease_fds:
+            os.close(fd)
+        _finish(store, sid, emit, writer, result, reason, failure, proc, violated)
 
 
 def _close_harness_pipes(proc):
     # A descendant can keep a pipe open. Closing while another thread is blocked on it can hang.
     for pipe in (proc.stdin, proc.stdout):
         if pipe is not None and not pipe.closed:
-            with contextlib.suppress(OSError, ValueError):
+            with contextlib.suppress(AttributeError, OSError, ValueError):
                 poller = select.poll()
                 poller.register(pipe, select.POLLHUP | select.POLLERR)
                 if poller.poll(0):
@@ -639,6 +676,10 @@ def _request_cancel(adapter, proc):
     harness stdin under a lock that prompt delivery also holds, so a harness that stopped reading stdin blocks it
     indefinitely; the SIGTERM/SIGKILL escalation must not depend on protocol I/O. Once the process group is killed
     the blocked write fails and the thread ends on its own."""
+    sig = getattr(adapter, "cancel_signal", None)
+    if sig is not None:
+        _killpg(proc, sig)
+
     def go():
         try:
             adapter.cancel(proc)
@@ -682,9 +723,19 @@ def _err(emit, cls, msg):
     emit({"type": "error", "class": cls, "message": msg})
 
 
-def _killpg(proc, sig):
+def _child_exited(pid, block=False):
     try:
-        os.killpg(proc.pid, sig)
+        flags = os.WEXITED | os.WNOWAIT | (0 if block else os.WNOHANG)
+        return os.waitid(os.P_PID, pid, flags) is not None
+    except (AttributeError, OSError):
+        return False  # without waitid, use the full shutdown grace before sweeping
+
+
+def _killpg(proc, sig):
+    # Only the caller can reap this child. Its unreaped PID pins the group ID through the signal.
+    try:
+        if proc.returncode is None and proc.pid != os.getpgrp() and os.getpgid(proc.pid) == proc.pid:
+            os.killpg(proc.pid, sig)
     except (ProcessLookupError, PermissionError):
         pass
 
@@ -729,28 +780,35 @@ def _terminate_locked(store, sid, status, cls, msg):
 
 
 def _group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
     # Orphans can remain as zombies until their new parent reaps them.
     try:
         entries = os.listdir("/proc")
-    except OSError:
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        return True
-    for name in entries:
-        if name.isdecimal():
-            try:
-                with open("/proc/%s/stat" % name) as f:
-                    line = f.read()
-                fields = line[line.rindex(")") + 2:].split()
-                if int(fields[2]) == pgid and fields[0] not in ("Z", "X"):
-                    return True
-            except (FileNotFoundError, ProcessLookupError, PermissionError, IndexError, ValueError):
-                continue
+        for name in entries:
+            if name.isdecimal():
+                try:
+                    with open("/proc/%s/stat" % name) as f:
+                        line = f.read()
+                    fields = line[line.rindex(")") + 2:].split()
+                    if int(fields[2]) == pgid and fields[0] not in ("Z", "X"):
+                        return True
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+    except (OSError, IndexError, ValueError):
+        return True  # the group exists and we cannot rule out live members
     return False
+
+
+def _confirm_group_stopped(pid, sid):
+    if _group_alive(pid):
+        time.sleep(min(GRACE, 0.2))
+        if _group_alive(pid):
+            raise Blocked("harness process group of session %s has not stopped" % sid)
 
 
 def _reconcile_child(meta):
@@ -767,8 +825,9 @@ def _reconcile_child(meta):
     if token is None:
         raise Blocked("session %s still has a child pid but no recorded process identity" % meta["id"])
     try:
-        if os.getpgid(pid) != pid:
-            raise Blocked("harness of session %s is no longer its process group leader" % meta["id"])
+        if pid == os.getpgrp() or os.getpgid(pid) != pid:
+            raise Blocked("cannot verify the harness process group of session %s" % meta["id"])
+        # Orphans cannot be pinned by a portable group handle. Recheck identity immediately before signaling.
         if state.pid_token(pid) != token:
             raise Blocked("harness of session %s exited while checking its process group" % meta["id"])
         os.killpg(pid, signal.SIGKILL)
@@ -776,16 +835,12 @@ def _reconcile_child(meta):
         pass
     except PermissionError as e:
         raise Blocked("cannot stop the orphan harness of session %s" % meta["id"]) from e
-    if _group_alive(pid):
-        # Give SIGKILL one short interval to take effect. Keep the claim if the group is still alive.
-        time.sleep(min(GRACE, 0.2))
-        if _group_alive(pid):
-            raise Blocked("orphan harness process group of session %s has not stopped" % meta["id"])
+    _confirm_group_stopped(pid, meta["id"])
 
 
 def reconcile_one(store, sid):
     """Mark a running/starting session crashed when its supervisor is gone. Returns True if changed."""
-    with store.locked(sid):
+    with store.locked(sid), contextlib.ExitStack() as leases:
         meta = store.read(sid)
         if meta["status"] in events.TERMINAL or store.alive(meta):
             return False
@@ -796,6 +851,9 @@ def reconcile_one(store, sid):
             if time.time() - _age(meta["created_at"]) < ACTIVE_GRACE:
                 return False  # Dispatch has not recorded the supervisor yet.
         _reconcile_child(meta)
+        git = meta.get("git")
+        if git:
+            _hold_write_leases(leases, store, sid, git["common"], meta["cwd"], meta["role"], meta["stream"])
         evs = events.read_events(store.path(sid, "events.jsonl"))
         if evs and evs[-1]["type"] == "session.finished":  # died between journal and session.json
             store.write(sid, dict(meta, status=evs[-1]["status"], finished_at=events.now(),

@@ -69,7 +69,6 @@ DISABLED_FEATURES = ("multi_agent", "multi_agent_v2", "plugins", "apps", "hooks"
 CONFIG_OVERRIDES = ('web_search="disabled"', 'approval_policy="never"', "mcp_servers={}", "agents.enabled=false")
 
 HANDSHAKE_TIMEOUT = 60.0
-EXIT_WAIT = 5.0
 
 # Answers to server-to-client requests. Nothing is ever approved, granted, answered, or executed.
 DENIALS = {
@@ -151,10 +150,9 @@ def below_minimum(version):
 
 
 def _same(a, b):
-    if not (isinstance(a, str) and isinstance(b, str)):
+    if not all(isinstance(path, str) and os.path.isabs(path) for path in (a, b)):
         return False
-    na, nb = os.path.normpath(a), os.path.normpath(b)
-    return na == nb or os.path.realpath(na) == os.path.realpath(nb)
+    return os.path.realpath(a) == os.path.realpath(b)
 
 
 def _iso(epoch):
@@ -471,7 +469,7 @@ class _Session:
 
     def roots_problem(self, sb, sandbox):
         """Writable roots must be exactly the worktree (implicit when the list is empty). A read role has none.
-        Paths are compared after normalisation, so `/work/../etc` is not `/work`. Bypass does not check roots."""
+        Paths are compared after resolving symlinks and parent segments. Bypass skips the root check."""
         if sandbox == "danger-full-access":
             return None
         roots = sb.get("writableRoots")
@@ -508,14 +506,11 @@ class _Session:
             self.proc.stdin.close()
         except (OSError, ValueError, AttributeError):
             pass
-        try:
-            self.proc.wait(EXIT_WAIT)
-        except (subprocess.TimeoutExpired, AttributeError, OSError):
-            pass  # the supervisor escalates and sweeps the process group
 
 
 class Adapter(base.Adapter):
     name = "codex"
+    shutdown_grace = 5.0
     RESUME_PERSISTED = True  # host CODEX_HOME keeps the thread; this is not task reconcile
 
     def __init__(self, name=None):

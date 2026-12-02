@@ -39,7 +39,6 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 LOCKDOWN_FLAGS = ("--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-context-files",
                   "--no-approve", "--offline")
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@*+-]{0,127}")
-EXIT_WAIT = 10.0
 VERSION_RE = re.compile(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.]+)?)")
 SESSION_NS = uuid.UUID("0b5a1f0e-93d6-4a8f-b2c1-7a6f4e0d9c52")
 PROMPT_ID, STATE_ID = "qrt-prompt", "qrt-state"
@@ -156,6 +155,7 @@ def assistant_text(message):
 
 class Adapter(base.Adapter):
     name = "pi"
+    shutdown_grace = 10.0
 
     def __init__(self, name=None):
         base.Adapter.__init__(self, name)
@@ -305,10 +305,6 @@ class Adapter(base.Adapter):
             if st["result"] is not None:
                 break
         self._close_stdin(proc)
-        try:
-            proc.wait(EXIT_WAIT)
-        except subprocess.TimeoutExpired:
-            pass
         return st["result"]
 
     def start(self, emit, st, native):
