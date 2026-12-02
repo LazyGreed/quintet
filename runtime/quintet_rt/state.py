@@ -21,7 +21,7 @@ def digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-def state_dir(project, env=None):
+def state_path(project, env=None):
     env = os.environ if env is None else env
     if env.get("QUINTET_STATE_DIR"):
         root = os.path.abspath(env["QUINTET_STATE_DIR"])
@@ -30,6 +30,11 @@ def state_dir(project, env=None):
         if not os.path.isabs(base):
             base = os.path.join(os.path.expanduser("~"), ".local", "state")
         root = os.path.join(base, "quintet", digest(os.path.realpath(project)))
+    return root
+
+
+def state_dir(project, env=None):
+    root = state_path(project, env)
     os.makedirs(root, mode=0o700, exist_ok=True)
     os.chmod(root, 0o700)
     if os.stat(root).st_uid != os.geteuid():

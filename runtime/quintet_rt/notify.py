@@ -313,15 +313,15 @@ def follow_events(store, sid, after, out, reconcile_fn=None):
 
 
 def build_handoff_brief(stream_id, base_ref, owned=(), read_paths=(), upstream_records=(),
-                        base_brief="", stage="felix", integration_ref=None):
+                        base_brief="", stage="felix", integration_ref=None, checkout=None):
     """Format a deterministic cross-harness handoff brief with pinned refs and upstream summaries."""
     parts = [base_brief.strip()] if base_brief and base_brief.strip() else []
-    meta_lines = [
-        "## Automated Handoff Context",
-        "WORKFLOW: v2",
-        "STREAM: %s" % stream_id,
-        "BASE: %s" % base_ref,
-    ]
+    meta_lines = ["## Automated Handoff Context"]
+    if checkout:
+        meta_lines.append("WORKFLOW: v2 | STREAM: %s | CHECKOUT: %s" % (stream_id, checkout))
+    else:
+        meta_lines.extend(("WORKFLOW: v2", "STREAM: %s" % stream_id))
+    meta_lines.append("BASE: %s" % base_ref)
     if owned:
         meta_lines.append("WRITE_OWNERSHIP: %s" % ", ".join(owned))
     if read_paths:

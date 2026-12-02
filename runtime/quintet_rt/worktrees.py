@@ -1,4 +1,5 @@
 """Automated Git linked-worktree, branch, and integration assembly helpers (Python 3.8+ stdlib)."""
+import importlib.util
 import os
 import re
 import subprocess
@@ -43,20 +44,19 @@ def git(cwd, *args, check=True, env_extra=None, binary=False):
     return r.returncode, r.stdout, r.stderr
 
 
-def default_worktree_root(repo):
-    """Return a worktree root outside both `repo` and `state_dir`."""
-    real = os.path.realpath(repo)
-    parent = os.path.dirname(real)
-    cand = os.path.join(parent, ".quintet-worktrees")
-    try:
-        os.makedirs(cand, mode=0o755, exist_ok=True)
-        if os.access(cand, os.W_OK):
-            return os.path.realpath(cand)
-    except OSError:
-        pass
-    fb = os.path.join(tempfile.gettempdir(), "quintet-wt-" + state.digest(real))
-    os.makedirs(fb, mode=0o755, exist_ok=True)
-    return os.path.realpath(fb)
+_PLACEMENT_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+                               "skills", "verification", "scripts", "worktree-placement.py")
+_placement_spec = importlib.util.spec_from_file_location("quintet_worktree_placement", _PLACEMENT_PATH)
+placement_rules = importlib.util.module_from_spec(_placement_spec)
+_placement_spec.loader.exec_module(placement_rules)
+
+
+def project_root(path, *, required=False):
+    return placement_rules.project_root(path, git, required=required)
+
+
+def validate_state_root(project, state_root, *, worktree_root=None):
+    placement_rules.validate_state_root(project, os.path.realpath(state_root), git, worktree_root=worktree_root)
 
 
 def parse_branch_ref(ref_str):
@@ -105,41 +105,28 @@ def _branch_exists(repo, branch):
     return rc == 0
 
 
-def _sanitize_branch_part(s):
-    return re.sub(r"[^A-Za-z0-9._-]+", "-", s).strip("-.") or "stream"
-
-
 def create_worktree(repo, wt_root, tid, stream_id, base_sha, branch_name=None):
-    """Create a linked worktree and branch from pinned base_sha. Returns {worktree, branch}."""
-    real_repo = os.path.realpath(repo)
-    wt_dir = os.path.realpath(os.path.join(wt_root, tid, _sanitize_branch_part(stream_id)))
-    os.makedirs(os.path.dirname(wt_dir), exist_ok=True)
-    if branch_name is None:
-        cand = "wt/" + _sanitize_branch_part(stream_id)
-        branch_name = cand if not _branch_exists(real_repo, cand) else "wt/%s-%s" % (
-            _sanitize_branch_part(tid), _sanitize_branch_part(stream_id)
-        )
-    git(real_repo, "worktree", "add", "-b", branch_name, wt_dir, base_sha)
-    return {"worktree": os.path.realpath(wt_dir), "branch": branch_name}
+    placement = placement_rules.Placement(repo, wt_root, git)
+    path = placement.path(tid, "stream", stream_id)
+    branch = branch_name or placement_rules.stream_branch(tid, stream_id)
+    with placement.locked():
+        return placement.create(path, base_sha, branch=branch)
 
 
-def create_integration_worktree(repo, wt_root, tid, base_sha, branch_name, operation):
+def create_integration_worktree(repo, wt_root, path, base_sha, branch_name, operation):
     """Create the branch by compare-and-swap and identify it on resume by its reflog."""
-    wt_dir = os.path.join(wt_root, tid, "_integration")
+    placement = placement_rules.Placement(repo, wt_root, git)
     ref = "refs/heads/" + branch_name
     marker = "quintet create " + operation
-    os.makedirs(os.path.dirname(wt_dir), exist_ok=True)
-    if not _branch_exists(repo, branch_name):
-        if os.path.lexists(wt_dir):
-            raise RuntimeError("integration path already exists: %s" % wt_dir)
-        git(repo, "update-ref", "--create-reflog", "-m", marker, ref, base_sha, "0" * len(base_sha))
-    _, reflog, _ = git(repo, "reflog", "show", "-1", "--format=%H%x09%gs", ref)
-    if reflog.strip() != base_sha + "\t" + marker:
-        raise RuntimeError("integration branch changed during creation: %s" % branch_name)
-    if os.path.islink(wt_dir):
-        raise RuntimeError("integration path is a symlink: %s" % wt_dir)
-    if not os.path.lexists(wt_dir):
-        git(repo, "worktree", "add", "--", wt_dir, branch_name)
+    with placement.locked():
+        found = placement.prepare(path, base_sha, branch=branch_name, recover=True, existing_branch=True)
+        if not _branch_exists(repo, branch_name):
+            git(repo, "update-ref", "--create-reflog", "-m", marker, ref, base_sha, "0" * len(base_sha))
+        _, reflog, _ = git(repo, "reflog", "show", "-1", "--format=%H%x09%gs", ref)
+        if reflog.strip() != base_sha + "\t" + marker:
+            raise RuntimeError("integration branch changed during creation: %s" % branch_name)
+        if not found:
+            placement.add(path, base_sha, branch=branch_name, existing_branch=True)
 
 
 def integration_candidate(repo, base, entries, operation, timestamp):
@@ -192,13 +179,13 @@ def apply_integration_candidate(cwd, candidate, operation, from_head, branch, fr
 
 def check_stream_worktree(cwd, base, branch=None, *, check_status=False):
     _, common, _ = policy.require_linked_worktree(cwd)
-    info = checkout_info(cwd, check_status=check_status)
-    if (info["worktree"] != os.path.realpath(cwd) or os.path.realpath(common) != base["common"] or not info["branch"]
+    info = placement_rules.verify_checkout(base["repo"], cwd, git)
+    if (os.path.realpath(common) != base["common"] or not info["branch"]
             or info["branch"] == base["branch"] or (branch and info["branch"] != branch)):
         raise ValueError("expected a separate linked worktree on the stream branch in the target repository: %s" % cwd)
     if not is_ancestor(cwd, base["sha"], info["head"]):
         raise ValueError("worktree %s does not descend from BASE %s" % (cwd, base["ref"]))
-    return info
+    return checkout_info(cwd) if check_status else info
 
 
 def checkout_info(wt_dir, *, check_status=True):
@@ -261,29 +248,49 @@ def check_integration_assembly(repo, base_sha, head, tips):
         raise RuntimeError("assembly does not descend from pinned inputs")
 
 
-def create_review_trial(base, wt_root, tid, sid, attempt, candidate):
-    path = os.path.join(wt_root, tid, ".review", "%s-%d" % (sid, attempt))
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    if not os.path.lexists(path):
-        git(base["repo"], "worktree", "add", "--detach", "--", path, candidate)
+def review_trial_path(base, wt_root, tid, sid, attempt):
+    placement = placement_rules.Placement(base["repo"], wt_root, git)
+    return placement.path(tid, "review", sid, attempt, legacy=True)
+
+
+def create_review_trial(base, wt_root, path, candidate):
+    placement = placement_rules.Placement(base["repo"], wt_root, git)
+    with placement.locked():
+        return placement.create(path, candidate, recover=True)
+
+
+def check_review_trial(base, path, candidate):
     _, common, _ = policy.require_linked_worktree(path)
-    info = checkout_info(path, check_status=False)
-    if (info["worktree"] != path or os.path.realpath(common) != base["common"]
-            or info["branch"] is not None or info["head"] != candidate):
+    info = placement_rules.verify_checkout(base["repo"], path, git)
+    if (os.path.realpath(common) != base["common"] or info["branch"] is not None
+            or (candidate is not None and info["head"] != candidate)):
         raise RuntimeError("review trial does not match prepared commit: %s" % path)
     return info
 
 
-def remove_worktree(repo, wt_path, branch=None, force=False):
-    """Remove a linked worktree (and optionally delete its branch) cleanly."""
-    real_repo = os.path.realpath(repo)
-    args = ["worktree", "remove"]
-    if force:
-        args.append("--force")
-    args.append(wt_path)
-    rc, _, err = git(real_repo, *args, check=False)
-    if rc != 0:
-        return False, err.strip()
-    if branch:
-        git(real_repo, "branch", "-D" if force else "-d", branch, check=False)
-    return True, ""
+def remove_worktree(repo, wt_path, expected_ref, integrated_head, check_clean):
+    """Remove a clean, integrated checkout and keep its branch."""
+    try:
+        placement = placement_rules.Placement(repo, git=git)
+        with placement.locked():
+            branch, expected = parse_branch_ref(expected_ref)
+            if not branch:
+                return False, "missing verified stream REF for cleanup: %s" % wt_path
+            _, tip, _ = git(repo, "show-ref", "--verify", "--hash", "refs/heads/" + branch)
+            if tip.strip() != expected or not is_ancestor(repo, expected, integrated_head):
+                return False, "stream branch no longer matches the integrated REF: %s" % expected_ref
+            info = placement_rules.verify_checkout(repo, wt_path, git, allow_absent=True)
+            if info is None:
+                return True, ""
+            if info["ref"] != expected_ref:
+                return False, "worktree no longer matches the integrated stream REF: %s" % wt_path
+            check_clean(info)
+            _, others, _ = git(wt_path, "ls-files", "--others", "-z", binary=True)
+            if others:
+                return False, "worktree contains untracked or ignored files: %s" % wt_path
+            if placement_rules.verify_checkout(repo, wt_path, git)["ref"] != expected_ref:
+                return False, "worktree moved during cleanup: %s" % wt_path
+            rc, _, err = git(repo, "worktree", "remove", "--", wt_path, check=False)
+            return rc == 0, err.strip()
+    except (ValueError, RuntimeError, OSError) as exc:
+        return False, str(exc)

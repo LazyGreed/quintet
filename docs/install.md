@@ -59,7 +59,7 @@ For scripts, pass flags. Omitting `--workflow` selects `v2`.
 | --- | --- |
 | `--harness pi,claude,antigravity,codex` | Install any comma-separated subset. |
 | `--scope global` | Apply across projects. |
-| `--scope project --target PATH` | Apply to one project. `--target` defaults to `.`. |
+| `--scope project --target PATH` | Apply to one project. `--target` defaults to `.`. Git subdirectories and linked checkouts resolve to the primary checkout. |
 | `--workflow v1` or `--workflow v2` | Select the workflow. Default `v2`. |
 | `--with-web` / `--no-web` | Add (default) or omit web tool grants in worker profiles. |
 | `--dry-run` | Print the planned writes without writing files. |

@@ -97,6 +97,42 @@ Both workflows use risk-based review for routine single-stream work. For paralle
   `skills/verification/scripts/check-readonly.sh`.
 - Run a separate combined check after the streams land.
 
+## Checkout placement
+
+The coordinator prepares native V1 and V2 checkouts. V3 uses the same layout
+under the target repository's primary checkout:
+
+| Checkout | Path relative to the primary checkout |
+| --- | --- |
+| Stream | `.wt/<task-id>/<stream-id>` |
+| Integration | `.wt/<task-id>/_integration` |
+| Detached review trial | `.wt/<task-id>/.review/<stream-id>-<attempt>` |
+
+Use `worktree-placement.py` from the selected verification skill. From the
+Quintet source checkout, with `$project` set to the project path, `$base` set to
+its pinned commit SHA and `$candidate` set to the reviewed trial commit SHA:
+
+```bash
+helper=skills/verification/scripts/worktree-placement.py
+python3 -B "$helper" --repo "$project" create stream --task parser-fix --stream api --commit "$base"
+python3 -B "$helper" --repo "$project" create integration --task parser-fix --commit "$base"
+python3 -B "$helper" --repo "$project" create review --task parser-fix --stream api --attempt 1 --commit "$candidate"
+```
+
+Each command reports the actual absolute path, branch and commit. Run `verify
+--path PATH --commit SHA --branch BRANCH` to confirm an existing registered
+checkout. Omit `--branch` to verify a detached checkout. Bind the prepared path
+and branch or detached commit in `CHECKOUT` and pass that directory to the host,
+including hosts with automatic worktree isolation. On recovery, keep the bound
+checkout and validate its registration and revision before proceeding.
+
+The helper adds `/.wt/` to the common Git directory's `info/exclude` and checks
+that Git ignores the path. A tracked `.wt` in the primary index, HEAD or intended
+commit, an overriding negation, a symlink, or a destination collision blocks
+creation. An operator may authorize an external `create --root DIR` outside
+existing checkouts. Git scratch indexes, plans and evidence can use temporary
+storage outside worker checkouts.
+
 ## v1 coordinator sequencing
 
 Name the required handoff in `DEPENDENCIES`. Denia schedules the dependent work once the
@@ -114,7 +150,7 @@ INSTANCE/ROLE: felix-api / felix
 GOAL: Return stable validation errors
 WRITE OWNERSHIP: server/validation/**, tests/validation/**
 DO NOT EDIT: server/routes/**, shared/config/**
-CHECKOUT: verified isolated worktree/branch
+CHECKOUT: /src/parser/.wt/parser-fix/api (wt/parser-fix/api)
 ACCEPT: valid input succeeds, invalid input returns documented fields
 CHECKS: focused API tests and an error-path regression
 DEPENDENCIES: none; hand off the verified error fields to the UI stream
@@ -156,7 +192,7 @@ stream's previously recorded `ref`. The helper records Vera's `REF` separately a
 An independent `v2` stream needs no dependency or read fields. For example:
 
 ```text
-WORKFLOW: v2; STREAM: graph-help; CHECKOUT: /tmp/quintet-graph-help (wt/graph-help)
+WORKFLOW: v2 | STREAM: graph-help | CHECKOUT: /src/quintet/.wt/gate-docs/graph-help (wt/gate-docs/graph-help)
 GOAL: Clarify the graph gate usage text
 WRITE OWNERSHIP: skills/verification/scripts/check-graph.sh; DO NOT EDIT: tests/**
 ACCEPT: skills/verification/scripts/check-graph.sh --help exits 0 and lists all three gate commands

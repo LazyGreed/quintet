@@ -1,16 +1,16 @@
 """Event-driven DAG and single-stream fast-path task orchestrator (Python 3.8+ stdlib)."""
 from contextlib import contextmanager
 from contextvars import ContextVar
+import hashlib
+import json
 import math
 import os
-import re
 import shlex
 import textwrap
 import time
 
 from . import config, events, gates, notify, policy, recovery, state, supervisor, worktrees
 
-_STREAM_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _OWNERSHIP_CACHE = ContextVar("task_ownership_cache", default=None)
 
 
@@ -57,10 +57,10 @@ def validate_spec(spec):
     for raw in raw_streams:
         if not isinstance(raw, dict):
             raise ValueError("each stream must be an object")
-        sid = raw.get("id")
-        if (not isinstance(sid, str) or not _STREAM_ID_RE.fullmatch(sid)
-                or sid in (".", "..", "_integration", "integration", ".review")):
-            raise ValueError("invalid stream id %r" % (sid,))
+        sid = worktrees.placement_rules.stream_id(raw.get("id"))
+        for field in ("worktree", "branch"):
+            if field in raw and raw[field] is not None and (not isinstance(raw[field], str) or not raw[field]):
+                raise ValueError("stream %s: %s must be a nonempty string" % (sid, field))
         if sid in seen:
             raise ValueError("duplicate stream id %r" % (sid,))
         seen.add(sid)
@@ -145,7 +145,7 @@ def submit_task(store, cfg, spec, project, quintet_root, tid=None, force_dag=Fal
     tid = tid or _new_tid()
     tdir = _task_dir(store, tid)
     os.makedirs(tdir, mode=0o700, exist_ok=True)
-    with state.file_guard(os.path.join(tdir, "advance.lock")):
+    with state.advance_guard(os.path.join(tdir, "advance.lock")):
         if os.path.isfile(os.path.join(tdir, "task.sqlite3")):
             raise ValueError("task %s already exists" % tid)
         return _submit_task(store, cfg, spec, project, quintet_root, tid, force_dag)
@@ -153,11 +153,11 @@ def submit_task(store, cfg, spec, project, quintet_root, tid=None, force_dag=Fal
 
 def _submit_task(store, cfg, spec, project, quintet_root, tid, force_dag):
     streams, order = validate_spec(spec)
-    repo = os.path.realpath(spec.get("repo") or project)
+    project = worktrees.project_root(project)
+    placement = worktrees.placement_rules.Placement(spec.get("repo") or project, spec.get("worktree_root"), worktrees.git)
+    repo, wt_root = placement.repo, placement.root
     base = worktrees.pin_base(repo, spec.get("base"))
-    wt_root = os.path.realpath(spec.get("worktree_root") or worktrees.default_worktree_root(repo))
-    if policy.inside(wt_root, repo) or policy.inside(wt_root, store.root):
-        raise ValueError("worktree root must be outside the target checkout and runtime state")
+    worktrees.validate_state_root(repo, store.root, worktree_root=wt_root)
     verify_default = spec.get("verify", True)
     if not isinstance(verify_default, bool):
         raise ValueError("verify must be a boolean")
@@ -167,7 +167,8 @@ def _submit_task(store, cfg, spec, project, quintet_root, tid, force_dag):
     retry_limit = int(spec.get("retry_limit", recovery.DEFAULT_LIMIT))
     if retry_limit < 1:
         raise ValueError("retry_limit must be positive")
-    int_branch = spec.get("integration_branch") or ("integration/" + tid)
+    int_branch = spec.get("integration_branch") or worktrees.placement_rules.integration_branch(tid)
+    placement.check_branch(int_branch)
 
     is_fast = (len(streams) == 1 and not streams[0]["depends"] and not streams[0]["read_depends"] and not force_dag)
     mode = "fast" if is_fast else "dag"
@@ -189,19 +190,43 @@ def _submit_task(store, cfg, spec, project, quintet_root, tid, force_dag):
             if not res["ok"]:
                 raise RuntimeError("check-graph.sh ready failed at submit: %s" % (res["stderr"] or res["stdout"]))
 
-    stream_map = {}
+    binding = {"state": os.path.realpath(tdir), "root": wt_root, "base": base["ref"], "mode": mode,
+               "spec": hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()}
+    prepared = {}
     branches = {base["branch"], int_branch}
+    with placement.locked():
+        placement.validate_root()
+        recovering = placement.check_task(tid, binding, [os.path.abspath(s["worktree"]) for s in streams if s["worktree"]])
+        placement.check_new_branch(int_branch)
+        for s in streams:
+            sid = s["id"]
+            if s["worktree"]:
+                info = worktrees.check_stream_worktree(s["worktree"], base, s["branch"])
+                if policy.inside(store.root, info["worktree"]):
+                    raise ValueError("runtime state is inside the provided worktree: %s" % info["worktree"])
+                placement.check_commit(info["head"])
+            else:
+                branch = s["branch"] or worktrees.placement_rules.stream_branch(tid, sid)
+                path = placement.path(tid, "stream", sid)
+                found = placement.prepare(path, base["sha"], branch=branch, recover=recovering)
+                info = {"worktree": path, "branch": branch}
+                s["provision"] = found is None
+            branch = info["branch"]
+            if any(branch == old or branch.startswith(old + "/") or old.startswith(branch + "/") for old in branches):
+                raise ValueError("stream %s has a conflicting branch %s" % (sid, branch))
+            branches.add(branch)
+            prepared[sid] = info
+        if not recovering:
+            placement.reserve_task(tid, binding)
+        for s in streams:
+            if s.get("provision"):
+                info = prepared[s["id"]]
+                placement.add(info["worktree"], base["sha"], branch=info["branch"])
+
+    stream_map = {}
     for s in streams:
         rf, rv = _resolve_routes(cfg, s["route"], s["route_vera"])
-        if s["branch"] in branches:
-            raise ValueError("stream %s shares branch %s" % (s["id"], s["branch"]))
-        if s["worktree"]:
-            wt_info = worktrees.check_stream_worktree(s["worktree"], base, s["branch"])
-        else:
-            wt_info = worktrees.create_worktree(repo, wt_root, tid, s["id"], base["sha"], branch_name=s["branch"])
-        if wt_info["branch"] in branches:
-            raise ValueError("stream %s shares branch %s" % (s["id"], wt_info["branch"]))
-        branches.add(wt_info["branch"])
+        wt_info = prepared[s["id"]]
         stream_map[s["id"]] = {
             "id": s["id"],
             "brief": s["brief"],
@@ -214,6 +239,7 @@ def _submit_task(store, cfg, spec, project, quintet_root, tid, force_dag):
             "route_felix": rf,
             "route_vera": rv,
             "worktree": wt_info["worktree"],
+            "worktree_managed": not s["worktree"],
             "branch": wt_info["branch"],
             "state": "pending",
             "ref": None,
@@ -236,6 +262,7 @@ def _submit_task(store, cfg, spec, project, quintet_root, tid, force_dag):
         "quintet_root": os.path.realpath(quintet_root),
         "repo": repo,
         "worktree_root": wt_root,
+        "worktree_root_explicit": spec.get("worktree_root") is not None,
         "base": base,
         "integration_branch": int_branch,
         "integration": None,
@@ -370,6 +397,7 @@ def _build_handoff(doc, stream_id, stage):
                        "Use BASE %s and the listed input refs in your verdict."
                        % (integration["worktree"], doc["base"]["sha"]),
             stage="combined", integration_ref=integration["ref"],
+            checkout="%s (%s)" % (integration["worktree"], integration["branch"]),
         )
     if stream_id not in doc["streams"]:
         raise ValueError("unknown stream %r in task %s" % (stream_id, doc["tid"]))
@@ -385,11 +413,14 @@ def _build_handoff(doc, stream_id, stage):
             "diff_stat": worktrees.diff_stat(doc["repo"], doc["base"]["sha"], head) if head else "",
             "result_text": s.get("result_text"),
         }]
-        base_brief = s.get("vera_brief") or s.get("brief")
         active = s.get("active_session") or {}
-        base_brief += ("\n\nRun the acceptance checks in %s and report commands and results. "
-                       "Use the reviewed stream REF and bare BASE %s in your verdict."
-                       % (active.get("review_worktree") or s["worktree"], doc["base"]["sha"]))
+        checkout = active.get("review_worktree") or s["worktree"]
+        branch = s["branch"] if checkout == s["worktree"] else "detached"
+        if checkout != s["worktree"] and active.get("review_candidate"):
+            branch += " at " + active["review_candidate"]
+        base_brief = (s.get("vera_brief") or s["brief"]) + (
+            "\n\nRun the acceptance checks in %s and report commands and results. "
+            "Use the reviewed stream REF and bare BASE %s in your verdict." % (checkout, doc["base"]["sha"]))
         ownership = s.get("ownership_evidence") or {}
         base_sha = doc["base"]["sha"]
         if ownership.get("ref") == reviewed_ref and ownership.get("base") == base_sha and ownership.get("checks"):
@@ -404,6 +435,7 @@ def _build_handoff(doc, stream_id, stage):
         return notify.build_handoff_brief(
             stream_id, base_ref, owned=s["write"], read_paths=s["read"],
             upstream_records=self_rec + ups, base_brief=base_brief, stage="vera",
+            checkout="%s (%s)" % (checkout, branch),
         )
     base_brief = s.get("brief") or ""
     if s.get("last_error"):
@@ -411,6 +443,7 @@ def _build_handoff(doc, stream_id, stage):
     return notify.build_handoff_brief(
         stream_id, base_ref, owned=s["write"], read_paths=s["read"],
         upstream_records=ups, base_brief=base_brief, stage="felix",
+        checkout="%s (%s)" % (s["worktree"], s["branch"]),
     )
 
 
@@ -553,7 +586,7 @@ def _process_felix_completion(doc, tstore, sid, attempt, session_id, status, res
 
 
 def _process_vera_completion(doc, tstore, sid, attempt, session_id, status, result_text,
-                             snap_path=None, review_worktree=None):
+                             snap_path=None, review_worktree=None, review_candidate=None):
     s = doc["streams"][sid]
     base_sha = doc["base"]["sha"]
 
@@ -589,7 +622,8 @@ def _process_vera_completion(doc, tstore, sid, attempt, session_id, status, resu
         info = _bound_stream_checkout(doc, s)
         _check_stream_history(doc, s, info["head"])
         if review_worktree and review_worktree != s["worktree"]:
-            gates.require_clean_checkout(_ownership_script(doc), worktrees.checkout_info(review_worktree, check_status=False))
+            review = worktrees.check_review_trial(doc["base"], review_worktree, review_candidate)
+            gates.require_clean_checkout(_ownership_script(doc), review)
     except (RuntimeError, ValueError, OSError, policy.Blocked) as exc:
         detail = str(exc)
         s.update(state="failed", evidence_status="FAIL", last_error=detail)
@@ -708,6 +742,7 @@ def _reconcile_active_sessions(store, doc, tstore):
                 _process_vera_completion(
                     doc, outcome, sid, act["attempt"], sess_id, status, rtext,
                     snap_path=act.get("snap_path"), review_worktree=act.get("review_worktree"),
+                    review_candidate=act.get("review_candidate"),
                 )
         changed = True
     return changed
@@ -762,6 +797,47 @@ def _dispatch_stage(store, cfg, doc, tstore, tdir, sid, stage):
     return _continue_dispatch(store, cfg, doc, tstore, tdir, sid)
 
 
+def _guard_task_checkout(store, doc, cwd, access):
+    worktrees.validate_state_root(doc["repo"], store.root, worktree_root=doc["worktree_root"])
+    if policy.inside(store.root, cwd):
+        raise ValueError("runtime state is inside the worker checkout: %s" % cwd)
+    config.guard_cwd(worktrees.project_root(doc["project"]), cwd, access)
+
+
+def _new_worktree_root(doc):
+    if "worktree_root_explicit" in doc:
+        return doc["worktree_root"]
+    return os.path.join(worktrees.project_root(doc["repo"], required=True), ".wt")
+
+
+def _claim_migrated_namespace(doc, tstore, root):
+    if "worktree_root_explicit" in doc or root == doc["worktree_root"]:
+        return
+    placement = worktrees.placement_rules.Placement(doc["repo"], root, worktrees.git)
+    binding = {"state": os.path.realpath(tstore.task_dir), "root": root}
+    authorized = [stream["worktree"] for stream in doc["streams"].values()]
+    with placement.locked():
+        placement.validate_root()
+        if not placement.check_task(doc["tid"], binding, authorized, existing_task=True):
+            placement.reserve_task(doc["tid"], binding)
+
+
+def _bind_review_trial(doc, tstore, stream, attempt, had_candidate):
+    active = stream["active_session"]
+    base, tid, sid = doc["base"], doc["tid"], stream["id"]
+    if active.get("review_worktree"):
+        return
+    root = _new_worktree_root(doc)
+    saved_root = doc["worktree_root"]
+    if had_candidate and saved_root != root:
+        prior_path = worktrees.review_trial_path(base, saved_root, tid, sid, attempt)
+        if worktrees.placement_rules.registration_at(doc["repo"], prior_path, worktrees.git):
+            root = saved_root
+    _claim_migrated_namespace(doc, tstore, root)
+    active["review_root"] = root
+    active["review_worktree"] = worktrees.review_trial_path(base, root, tid, sid, attempt)
+
+
 def _continue_dispatch(store, cfg, doc, tstore, tdir, sid):
     s = doc["streams"][sid]
     act = s["active_session"]
@@ -773,8 +849,10 @@ def _continue_dispatch(store, cfg, doc, tstore, tdir, sid):
         s.update(active_session=None, state="blocked", last_error=str(exc))
         tstore.save_task(doc["tid"], doc)
         return None
-    failure = "review_preparation"
+    failure = "review_preparation" if stage == "vera" else "invalid_worktree"
     try:
+        worktrees.check_stream_worktree(s["worktree"], doc["base"], s["branch"])
+        _guard_task_checkout(store, doc, s["worktree"], config.ACCESS[stage])
         if stage == "vera" and act["snap_path"] is None:
             worktrees.pin_base(doc["repo"], doc["base"]["ref"])
             info = _bound_stream_checkout(doc, s)
@@ -786,23 +864,28 @@ def _continue_dispatch(store, cfg, doc, tstore, tdir, sid):
                 entries = [_entry(doc, k) for k in doc["order"] if k in upstream or k == sid]
                 if not _ref_maps_match(s["pending_verified_against"], _verified_against_snapshot(doc, s), doc["repo"]):
                     raise RuntimeError("upstream refs changed before preparing review trial")
-                if not act.get("review_candidate"):
+                had_candidate = bool(act.get("review_candidate"))
+                if not had_candidate:
                     act["review_candidate"] = worktrees.integration_candidate(
                         doc["repo"], doc["base"]["sha"], entries, "%s/%s/%d" % (doc["tid"], sid, att), act["timestamp"],
                     )
                     worktrees.check_integration_assembly(doc["repo"], doc["base"]["sha"],
                                                          act["review_candidate"], [e["head"] for e in entries])
-                    tstore.save_task(doc["tid"], doc)
-                info = worktrees.create_review_trial(doc["base"], doc["worktree_root"], doc["tid"], sid, att,
-                                                     act["review_candidate"])
+                _bind_review_trial(doc, tstore, s, att, had_candidate)
+                tstore.save_task(doc["tid"], doc)
+                info = worktrees.create_review_trial(doc["base"], act.get("review_root", doc["worktree_root"]),
+                                                     act["review_worktree"], act["review_candidate"])
                 cwd = info["worktree"]
                 gates.require_clean_checkout(_ownership_script(doc), info)
             act["review_worktree"] = cwd
             act["snap_path"] = _snapshot(doc, tdir, "%s-%d" % (sid, att), cwd)
             tstore.save_task(doc["tid"], doc)
+        cwd = act["review_worktree"] or s["worktree"]
+        if cwd != s["worktree"]:
+            worktrees.check_review_trial(doc["base"], cwd, act.get("review_candidate"))
+            _guard_task_checkout(store, doc, cwd, config.ACCESS[stage])
         if sess_id:
             failure = "dispatch_failed"
-            cwd = act["review_worktree"] or s["worktree"]
             operation = "%s/%s/%d" % (doc["tid"], sid, att)
             if not supervisor.adopt_session(store, sess_id, operation, stage, cwd, sid):
                 if config.route(cfg, stage) != "runtime":
@@ -1018,7 +1101,8 @@ def _accept_native_attachment(doc, tstore, stream):
     with tstore.publish(doc) as outcome:
         if act["stage"] == "vera":
             _process_vera_completion(doc, outcome, sid, attempt, session_id, "completed", attachment["text"],
-                                     snap_path=act["snap_path"], review_worktree=act.get("review_worktree"))
+                                     snap_path=act["snap_path"], review_worktree=act.get("review_worktree"),
+                                     review_candidate=act.get("review_candidate"))
         else:
             try:
                 info = worktrees.checkout_info(stream["worktree"], check_status=False)
@@ -1074,12 +1158,14 @@ def _land_locked(store, cfg, doc, tstore, tdir, integration_branch=None, verdict
         raise RuntimeError("cannot land until every stream is verified")
     if integration and integration["status"] == "PASS":
         if cleanup and not dag_mode:
-            _cleanup_fast_stream(doc)
+            _cleanup_fast_stream(doc, tstore)
         return _save_summary(doc, tstore)
     if not integration:
-        integration = {"branch": int_branch, "worktree": os.path.join(doc["worktree_root"], doc["tid"], "_integration"),
-                       "head": None, "ref": None, "input_refs": {}, "status": "assembling",
-                       "create_operation": doc["tid"]}
+        root = _new_worktree_root(doc)
+        _claim_migrated_namespace(doc, tstore, root)
+        integration = {"branch": int_branch, "worktree": os.path.join(root, doc["tid"], "_integration"),
+                       "worktree_root": root, "head": None, "ref": None, "input_refs": {},
+                       "status": "assembling", "create_operation": doc["tid"]}
         doc.update(integration=integration, integration_branch=int_branch)
     sess = integration.get("session_id")
     if sess and integration["status"] == "FAIL" and os.path.isfile(store.path(sess, "session.json")):
@@ -1128,7 +1214,7 @@ def _land_locked(store, cfg, doc, tstore, tdir, integration_branch=None, verdict
                     outcome.finish_recovery_pass("integration", attempt, "integration ownership PASS",
                                                  ref=integration["ref"])
                 if cleanup:
-                    _cleanup_fast_stream(doc)
+                    _cleanup_fast_stream(doc, tstore)
         except (RuntimeError, ValueError, OSError, policy.Blocked) as exc:
             _integration_failure(doc, tstore, str(exc), fingerprint)
             return _save_summary(doc, tstore)
@@ -1142,11 +1228,21 @@ def _land_locked(store, cfg, doc, tstore, tdir, integration_branch=None, verdict
     return _save_summary(doc, tstore)
 
 
-def _cleanup_fast_stream(doc):
+def _cleanup_fast_stream(doc, tstore):
     s = doc["streams"][doc["order"][0]]
     if s.get("cleaned_up"):
         return
-    s["cleaned_up"], s["cleanup_error"] = worktrees.remove_worktree(doc["repo"], s["worktree"])
+    if not s.get("worktree_managed"):
+        s["cleanup_error"] = "cleanup requires a stream checkout created by this runtime"
+    else:
+        if not s.get("cleanup_requested"):
+            s["cleanup_requested"] = True
+            tstore.save_task(doc["tid"], doc)
+        s["cleaned_up"], s["cleanup_error"] = worktrees.remove_worktree(
+            doc["repo"], s["worktree"], s["ref"], doc["integration"]["head"],
+            lambda info: gates.require_clean_checkout(_ownership_script(doc), info))
+        s.pop("cleanup_requested", None)
+    tstore.save_task(doc["tid"], doc)
 
 
 def _integration_inputs(doc):
@@ -1226,8 +1322,9 @@ def _assemble_integration(doc, tstore):
     if intent["inputs"] != _integration_inputs(doc):
         raise RuntimeError("integration inputs changed during assembly")
     creating = integration["head"] is None
+    root = integration.get("worktree_root", doc["worktree_root"])
     if creating:
-        worktrees.create_integration_worktree(doc["repo"], doc["worktree_root"], doc["tid"], base,
+        worktrees.create_integration_worktree(doc["repo"], root, integration["worktree"], base,
                                              integration["branch"], integration["create_operation"])
     info = _integration_checkout_info(doc)
     if creating:
@@ -1254,6 +1351,7 @@ def _assemble_integration(doc, tstore):
         candidate = worktrees.integration_candidate(doc["repo"], base, entries, intent["operation"],
                                                     intent["timestamp"])
         worktrees.check_integration_assembly(doc["repo"], base, candidate, [e["head"] for e in entries])
+        worktrees.placement_rules.Placement(doc["repo"], root, worktrees.git).check_commit(candidate)
         intent.update(candidate=candidate, from_reflogs=reflogs)
         integration.pop("assembly_inputs", None)
         tstore.save_task(doc["tid"], doc)
@@ -1261,8 +1359,12 @@ def _assemble_integration(doc, tstore):
     if reconciled:
         return reconciled
     _validate_landing_inputs(doc, tstore)
-    worktrees.apply_integration_candidate(info["worktree"], intent["candidate"], intent["operation"],
-                                          intent["from_head"], integration["branch"], intent["from_reflogs"])
+    placement = worktrees.placement_rules.Placement(doc["repo"], root, worktrees.git)
+    with placement.locked():
+        placement.prepare(info["worktree"], intent["from_head"], branch=integration["branch"], recover=True)
+        placement.check_commit(intent["candidate"])
+        worktrees.apply_integration_candidate(info["worktree"], intent["candidate"], intent["operation"],
+                                              intent["from_head"], integration["branch"], intent["from_reflogs"])
     reconciled = _reconcile_assembly(doc, tstore, intent)
     if not reconciled:
         raise RuntimeError("Git did not install the integration candidate")
@@ -1311,6 +1413,9 @@ def _reconcile_integration(doc, tstore):
         if integration["status"] == "PASS" and doc["mode"] == "dag":
             _verify_join(doc, tstore, integration.get("verdict"))
         else:
+            if integration["status"] == "PASS" and doc["streams"][doc["order"][0]].get("cleanup_requested"):
+                _check_integration_binding(doc)
+                _cleanup_fast_stream(doc, tstore)
             _validate_landing_inputs(doc, tstore)
             _check_integration_binding(doc)
     except (RuntimeError, ValueError, OSError, policy.Blocked) as exc:
@@ -1371,6 +1476,7 @@ def _dispatch_combined(store, cfg, doc, tstore):
     sess, attempt = integration["session_id"], integration["attempt"]
     try:
         cwd = integration["worktree"]
+        _guard_task_checkout(store, doc, cwd, "read")
         operation = "%s/integration/%d" % (doc["tid"], attempt)
         if not supervisor.adopt_session(store, sess, operation, "vera", cwd, "integration"):
             if config.route(cfg, "vera") != "runtime":
@@ -1477,6 +1583,8 @@ def _reconcile_task(store, doc, tstore, cfg=None, continue_dispatch=False):
                 outcome.abandon_recovery_attempt(sid, detail, attempt=att["ledger_attempt"])
             outcome.update_attempt(sid, att["attempt"], "abandoned", detail=detail)
 
+    if doc["mode"] == "fast" and doc["streams"][doc["order"][0]].get("cleanup_requested"):
+        _reconcile_integration(doc, tstore)
     for s in doc["streams"].values():
         if s.get("cleaned_up") or s["state"] not in ("verified", "felix_done", "stale") or s.get("needs_felix"):
             continue
@@ -1587,6 +1695,8 @@ def _summary_doc(doc, tstore, recovery_status=None):
                 "route_felix": doc["streams"][sid]["route_felix"],
                 "route_vera": doc["streams"][sid]["route_vera"],
                 "active_session": doc["streams"][sid]["active_session"],
+                "cleaned_up": doc["streams"][sid].get("cleaned_up", False),
+                "cleanup_error": doc["streams"][sid].get("cleanup_error"),
                 "last_error": doc["streams"][sid]["last_error"],
                 "blocked_by": [up for up in doc["order"] if up in _upstream_ids(doc, doc["streams"][sid])
                                and doc["streams"][up]["state"] != "verified"],

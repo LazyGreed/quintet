@@ -9,7 +9,7 @@ import os
 import platform
 import sys
 
-from . import adapters, config, dag, events, notify, policy, recovery, state, supervisor
+from . import adapters, config, dag, events, notify, policy, recovery, state, supervisor, worktrees
 from .policy import Blocked
 
 ROOT_DEFAULT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -21,7 +21,7 @@ class UsageError(Exception):
 
 def _parser():
     p = argparse.ArgumentParser(prog="quintet-rt", description="Quintet heterogeneous runtime")
-    p.add_argument("--project", help="project dir (default: current dir)")
+    p.add_argument("--project", help="project directory (default: primary Git checkout for the current directory)")
     p.add_argument("--quintet-root", help="dir holding agents/<role>.md (default: parent of the runtime dir)")
     sub = p.add_subparsers(dest="cmd", required=True)
     d = sub.add_parser("doctor"); d.add_argument("--json", action="store_true"); d.add_argument("--strict", action="store_true")
@@ -56,7 +56,7 @@ def _parser():
     ts.add_argument("--repo", help="git repository path (default: project)")
     ts.add_argument("--base", help="pinned base branch or branch@sha")
     ts.add_argument("--integration-branch", help="integration branch name")
-    ts.add_argument("--worktree-root", help="root directory for linked worktrees")
+    ts.add_argument("--worktree-root", help="explicit external root for new worktrees (default: target project's .wt)")
     ts.add_argument("--tid", help="explicit task id")
     ts.add_argument("--no-verify", action="store_true")
     ts.add_argument("--force-dag", action="store_true")
@@ -286,10 +286,12 @@ def _guard_worker():
         raise Blocked("recursion guard: %s is set; workers must not dispatch, resume or cancel workers" % marker)
 
 
-def _launch(a, store, cfg, role, cwd, prompt, **kw):
+def _launch(a, store, cfg, project, role, cwd, prompt, **kw):
     if config.route(cfg, role) == "native":
         raise UsageError("role %s routes native (same harness as main, no overrides); use the host's native subagent" % role)
-    config.guard_cwd(os.path.realpath(a.project or os.getcwd()), cwd, config.ACCESS[role])
+    config.guard_cwd(project, cwd, config.ACCESS[role])
+    if policy.inside(store.root, cwd):
+        raise Blocked("runtime state is inside the worker checkout: %s" % cwd)
     meta = supervisor.start_session(store, role, cfg["agents"][role], cwd, prompt, timeout=_timeout(a), **kw)
     return {"session": meta["id"], "status": meta["status"], "role": role, "harness": meta["harness"],
             "route": "runtime"}
@@ -297,7 +299,7 @@ def _launch(a, store, cfg, role, cwd, prompt, **kw):
 
 def run(a, out):
     """Returns (payload, exit_code)."""
-    project = os.path.realpath(a.project or os.getcwd())
+    project = worktrees.project_root(a.project or os.getcwd())
     root = os.path.realpath(a.quintet_root or ROOT_DEFAULT)
     if a.cmd == "doctor":
         try:
@@ -312,15 +314,19 @@ def run(a, out):
             code = 0 if (not a.strict or r["dispatch_ready"]) else 3
         return (r if a.json else _doctor_text(r)), code
     cfg, _ = config.load(project)
+    state_root = state.state_path(project)
+    worktrees.validate_state_root(project, state_root)
     if a.cmd == "plan":
         return _plan(cfg, a.role, _cwd(a.cwd or os.getcwd()), state.state_dir(project)), 0
+    if a.cmd == "dispatch" and policy.inside(state_root, _cwd(a.cwd)):
+        raise Blocked("runtime state is inside the worker checkout: %s" % a.cwd)
     store = state.Store(state.state_dir(project))
     if a.cmd == "dispatch":
         _guard_worker()
         _timeout(a)
         cwd = _cwd(a.cwd)
         prompt = compose_prompt(root, a.role, config.ACCESS[a.role], a.stream, a.owned, _brief(a.brief))
-        return _launch(a, store, cfg, a.role, cwd, prompt, stream=a.stream, owned=a.owned), 0
+        return _launch(a, store, cfg, project, a.role, cwd, prompt, stream=a.stream, owned=a.owned), 0
     if a.cmd == "resume":
         _guard_worker()
         _timeout(a)
@@ -337,7 +343,7 @@ def run(a, out):
         if cfg["agents"][old["role"]].get("account") != old.get("account"):
             raise Blocked("configured account for %s no longer matches the session's account binding" % old["role"])
         prompt = compose_prompt(root, old["role"], old["access"], old["stream"], old["owned_paths"], _brief(a.brief))
-        res = _launch(a, store, cfg, old["role"], old["cwd"], prompt, stream=old["stream"],
+        res = _launch(a, store, cfg, project, old["role"], old["cwd"], prompt, stream=old["stream"],
                       owned=old["owned_paths"], resume_of=a.id, resume_id=old["native_session_id"])
         return res, 0
     if a.cmd == "wait":
@@ -407,7 +413,7 @@ def _run_task_cmd(a, store, cfg, project, root):
             spec["base"] = a.base
         if a.integration_branch:
             spec["integration_branch"] = a.integration_branch
-        if a.worktree_root:
+        if a.worktree_root is not None:
             spec["worktree_root"] = a.worktree_root
         if a.no_verify:
             spec["verify"] = False

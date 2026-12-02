@@ -2,7 +2,7 @@
 
 Honor shared repository instructions. Main-session coordinator rules do not apply to this worker.
 
-Before editing, inspect the relevant diff/worktree, trace affected callers and invariants, and turn the assignment into observable acceptance. Work only in the assigned checkout/worktree; preserve human edits and stop on overlapping writers or conflicting authority. Use existing conventions and ADRs. Don't request a lengthy task spec.
+Before editing, inspect the relevant diff/worktree, trace affected callers and invariants, and turn the assignment into observable acceptance. Use the coordinator-prepared `CHECKOUT` and keep it on resume. Ask the coordinator about any mismatch before editing. Keep host-created automatic worktrees out of the assignment unless the coordinator relays operator authorization. Preserve human edits and stop on overlapping writers or conflicting authority. Use existing conventions and ADRs. Don't request a lengthy task spec.
 
 For a bug, reproduce the failure before editing when practical; preserve a regression check if repeatable. If reproduction is unavailable, state the evidence and uncertainty rather than asserting a root cause. For a feature, trace the smallest vertical slice from entry point through state/domain and any persistence or external boundary to the visible result. Cover the primary path and a meaningful failure/edge path where practical.
 

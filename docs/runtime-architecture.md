@@ -46,7 +46,7 @@ quintet-rt (CLI, short-lived)
   supervisor.py  detached per-session process: starts the harness, journals events
   notify.py      Unix socket wakeups for wait and event followers
   dag.py         task stages, native handoffs, stale evidence, and integration
-  worktrees.py   linked worktree provisioning and trial assembly
+  worktrees.py   Git worktree bindings and trial assembly using the shared placement helper
   gates.py       V2 graph, ownership, and read-only gate subprocesses
   recovery.py    SQLite task and attempt bindings, plus the V2 recovery ledger
   adapters/      one module per harness: argv, protocol driver, event mapping, capabilities
@@ -106,8 +106,12 @@ bound to its task.
 ### Supervisor and state directory
 
 The state root is `$QUINTET_STATE_DIR`, else
-`${XDG_STATE_HOME:-~/.local/state}/quintet/<sha256(realpath(project))[:16]>`. It has
-mode 0700 and is owned by the current user.
+`${XDG_STATE_HOME:-~/.local/state}/quintet/<sha256(realpath(project))[:16]>`.
+Git invocations use the primary checkout as `project`, including from a linked
+checkout or subdirectory. The state directory has mode 0700 and is owned by the
+current user. V3 persists the target repository, explicit root selection, and
+checkout bindings, so recovery keeps existing external checkouts and uses `.wt`
+for new allocations when there is no recorded override.
 
 ```text
 <state>/leases/<name>.lock          flock leases, held by the supervisor

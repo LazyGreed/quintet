@@ -76,6 +76,14 @@ approval.
   (including tests, lockfiles, generated outputs). Parallel writers need
   disjoint ownership, isolated checkouts, and a landing plan; otherwise serialize.
   Pause unowned edits until reassigned.
+- **Checkout placement.** Prepare linked checkouts with the verification skill's
+  `python3 -B scripts/worktree-placement.py create` helper or use the runtime's
+  prepared checkout. Use `<primary-project>/.wt/<task-id>/` with `<stream-id>`,
+  `_integration`, or `.review/<stream-id>-<attempt>`. Bind the absolute path and
+  branch or detached commit in `CHECKOUT`. Launch workers there even when the
+  host offers automatic worktree isolation. Obtain operator authorization for
+  other placements. Keep existing bindings on resume, and resolve project config
+  from the primary checkout. Temporary Git indexes and scratch files may use `TMPDIR`.
 - **Independent verification gate.** Follow the selected workflow for mechanical
   ownership and revision checks. For parallel streams and consequential changes,
   require a separate read-only Vera verdict (`PASS | FAIL | NOT RUN | BLOCKED`)

@@ -40,6 +40,8 @@ assert_workflow() {
 assert_recovery_helper() {
   local verification="$1"
   [[ -x "$verification/scripts/check-recovery.py" ]]
+  [[ -x "$verification/scripts/worktree-placement.py" ]]
+  python3 -B "$verification/scripts/worktree-placement.py" create --help | grep -F 'pinned commit SHA' >/dev/null
   COLUMNS=100 "$verification/scripts/check-recovery.py" --help | grep -F 'standard-library sqlite3' >/dev/null
   grep -Fq 'references/workflow.md#v2-recovery' "$verification/SKILL.md"
   grep -Fqx '### v2 recovery' "$verification/references/workflow.md"
@@ -1058,10 +1060,17 @@ fi
 grep -q 'Personality must start' "$tmp/invalid"
 assert_absent '^WRITE ' "$tmp/invalid"
 
+# Use standalone source copies so an in-source install never resolves the source's linked checkout.
+copy_installer_source() {
+  local dest="$1" entry
+  mkdir -p -- "$dest"
+  while IFS= read -r -d '' entry; do cp -a -- "$entry" "$dest/"; done < <(
+    find "$root" -mindepth 1 -maxdepth 1 ! -name .git ! -name .wt -print0
+  )
+}
 # Global identity comes from the repository root; the installer never edits it.
 custom_source="$tmp/custom-source"
-mkdir -p "$custom_source"
-cp -a "$root/." "$custom_source/"
+copy_installer_source "$custom_source"
 "$custom_source/install.sh" --harness pi --scope project --target "$custom_source" --workflow v1 --no-web > "$tmp/install-in-source"
 "$custom_source/install.sh" --harness pi --scope project --target "$custom_source" --workflow v1 --no-web > "$tmp/install-in-source-again"
 assert_absent '^WRITE ' "$tmp/install-in-source-again"
@@ -1248,7 +1257,7 @@ done
 unread_source="$tmp/unread-source"
 unread_project="$tmp/unread-project"
 mkdir -p "$unread_source" "$unread_project"
-cp -a "$root/." "$unread_source/"
+copy_installer_source "$unread_source"
 chmod a-r "$unread_source/agents/nora.md"
 printf 'leave me\n' > "$unread_project/NOTES.txt"
 snapshot_tree "$unread_project" "$tmp/unread-before"
@@ -1643,7 +1652,7 @@ cmp -- <(printf '# Claude contract\nKeep this blocker text.\n') "$size_roll/CLAU
 quote_source="$tmp/quote-source"
 quote_project="$tmp/quote-project"
 mkdir -p "$quote_source" "$quote_project"
-cp -a "$root/." "$quote_source/"
+copy_installer_source "$quote_source"
 printf '%s\n' "'''" >> "$quote_source/agents/nora.md"
 printf 'leave me\n' > "$quote_project/NOTES.txt"
 printf '# Pi contract\nKeep the pi rule.\n' > "$quote_project/AGENTS.md"
@@ -1663,7 +1672,7 @@ diff -u "$tmp/quote-before" "$tmp/quote-after"
 unread_codex_source="$tmp/unread-codex-source"
 unread_codex_project="$tmp/unread-codex-project"
 mkdir -p "$unread_codex_source" "$unread_codex_project"
-cp -a "$root/." "$unread_codex_source/"
+copy_installer_source "$unread_codex_source"
 chmod a-r "$unread_codex_source/agents/nora.md"
 printf 'leave me\n' > "$unread_codex_project/NOTES.txt"
 snapshot_tree "$unread_codex_project" "$tmp/unread-codex-before"
@@ -1829,7 +1838,8 @@ PY
 # Runtime code lives only under the user's data directory; the project gets runtime.json and nothing else,
 # so a write-role worker in the project cannot change code the coordinator runs.
 [[ -x "$XDG_DATA_HOME/quintet/runtime/quintet-rt" && -f "$XDG_DATA_HOME/quintet/runtime/quintet_rt/cli.py" ]]
-rt_helpers=(skills/verification/scripts/check-{graph,ownership,readonly}.sh skills/verification/scripts/check-recovery.py)
+rt_helpers=(skills/verification/scripts/check-{graph,ownership,readonly}.sh
+            skills/verification/scripts/{check-recovery,worktree-placement}.py)
 for helper in "${rt_helpers[@]}"; do
   [[ -x "$XDG_DATA_HOME/quintet/$helper" && ! -e "$rt_proj/$helper" ]]
   cmp -- "$root/$helper" "$XDG_DATA_HOME/quintet/$helper"
@@ -2468,6 +2478,27 @@ diff -u "$tmp/rt-legacy-before" "$tmp/rt-legacy-after"
 [[ -n "$(find "$rt_legacy/runtime.json" -prune -perm 400 -print)" ]]
 grep -Fqx '# Keep me' "$rt_proj/AGENTS.md"
 # S3R2-END
+
+# Project scope resolves a linked checkout and its subdirectories to the primary directory.
+rt_fresh
+git -C "$rt_proj" init -q -b main
+mkdir -p "$rt_proj/src"
+printf 'baseline\n' > "$rt_proj/src/example"
+git -C "$rt_proj" add src/example
+git -C "$rt_proj" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm baseline
+fixture_sha="$(git -C "$rt_proj" rev-parse HEAD)"
+python3 -B "$root/skills/verification/scripts/worktree-placement.py" --repo "$rt_proj" \
+  create stream --task install-check --stream worker --commit "$fixture_sha" > "$tmp/rt-worktree"
+fixture_worker="$rt_proj/.wt/install-check/worker"
+snapshot_tree "$fixture_worker" "$tmp/rt-worker-before"
+rt_inst --harness claude --scope project --target "$fixture_worker/src" --with-runtime --felix codex
+[[ "$rt_rc" -eq 0 ]]
+[[ -f "$rt_proj/.quintet/runtime.json" && -f "$rt_proj/CLAUDE.md" ]]
+grep -Fq "Use a separate linked checkout under $rt_proj/.wt" "$tmp/rt-out"
+(cd "$fixture_worker/src" && "$XDG_DATA_HOME/quintet/runtime/quintet-rt" plan felix) > "$tmp/rt-worker-plan"
+grep -Fq '"route": "runtime"' "$tmp/rt-worker-plan"
+snapshot_tree "$fixture_worker" "$tmp/rt-worker-after"
+diff -u "$tmp/rt-worker-before" "$tmp/rt-worker-after"
 
 unset QUINTET_RT_TESTING QUINTET_RT_FAKE_ADAPTER
 

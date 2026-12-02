@@ -37,8 +37,8 @@ coordination and verification. See [Runtime security](runtime-security.md).
   a verifiable leader, may require operator cleanup before an overlapping dispatch
   can proceed.
 - **Config and logs.** A write-role working directory cannot contain a global or
-  project runtime config. A separate linked worktree outside the project works with
-  project scope. Log redaction covers known literals and cannot cover every secret
+  project runtime config. Use a separate linked checkout under the project's `.wt`
+  with project scope. Log redaction covers known literals and cannot cover every secret
   a host process can read.
 
 ## P3

@@ -39,7 +39,7 @@ supervisor process, and every command is a short process that reads the state di
   environment, whose behavior in a runtime-launched turn remains unverified.
   Minimum versions are `claude` 2.1.259, `codex` 0.172.0 and `agy` 1.5.20. Both
   `doctor` and `dispatch` probe the applicable minimum versions.
-- For Felix, a linked git worktree (`git worktree add`). A main checkout is refused.
+- For Felix, a linked Git checkout. Use the [shared placement helper](../docs/workflow.md#checkout-placement) or `task submit` to prepare it under `.wt`.
 
 ## Install
 
@@ -62,7 +62,7 @@ and succeeds when only readiness checks fail. `quintet-rt doctor --strict` exits
 - In a source checkout the launcher is `runtime/quintet-rt` and the profiles come from
   `agents/`.
 - Runtime installs bundle `check-graph.sh`, `check-ownership.sh`, `check-readonly.sh`
-  and `check-recovery.py` under `skills/verification/scripts/` alongside the runtime.
+  `check-recovery.py`, and `worktree-placement.py` under `skills/verification/scripts/` alongside the runtime.
   Existing V3 tasks use the helpers shipped with the running `quintet-rt` after an
   upgrade. Their saved `quintet_root` still locates role profiles.
 
@@ -114,8 +114,7 @@ Unknown keys are rejected. Treat the config as operator-owned.
 > A write role (Felix) cannot be dispatched with a working directory that contains
 > either config path, because configs are operator-owned. `quintet-rt` refuses. A
 > project `runtime.json` therefore cannot serve Felix when his working directory is the
-> project or a parent. Use a separate worktree outside the project, or the global file.
-> Read-only roles are not affected.
+> project or a parent. Give Felix a separate linked checkout under the project's `.wt`.
 
 ### Routing: native or runtime
 
@@ -132,9 +131,10 @@ the runtime.
 
 ## Commands
 
-Global options go before the command: `--project DIR` (default: the current directory;
-it selects the project config and state directory) and `--quintet-root DIR` (the
-directory holding `agents/<role>.md`).
+Global options go before the command. `--project DIR` selects the project config and
+state directory. It defaults to the current directory and resolves a Git subdirectory
+or linked checkout to the primary checkout. An explicit non-Git directory can hold
+project config. `--quintet-root DIR` selects the directory holding `agents/<role>.md`.
 
 | Command | What it does |
 | --- | --- |
@@ -172,8 +172,8 @@ and `events` prints one JSON object per line. Errors are
 
 ```sh
 quintet-rt doctor --strict              # config and adapter readiness
-quintet-rt plan felix --cwd ../wt-parser    # what would run
-id=$(quintet-rt dispatch felix --cwd ../wt-parser --stream parser --owned 'src/**' \
+quintet-rt plan felix --cwd .wt/parser-fix/parser
+id=$(quintet-rt dispatch felix --cwd .wt/parser-fix/parser --stream parser --owned 'src/**' \
        --brief brief.md | python3 -c 'import sys,json;print(json.load(sys.stdin)["session"])')
 quintet-rt wait "$id" --timeout 1800    # 0 completed, 1 failed, 124 still running
 quintet-rt result "$id"
@@ -203,6 +203,20 @@ Submit a single stream from a brief, or submit a JSON spec for a graph of stream
 hard dependencies and `read_depends` with `read` patterns for read-only dependencies.
 Use `vera_brief` and the task-level `combined_brief` to specify acceptance checks.
 
+The target repository defaults to the resolved project. Use `--repo` or spec `repo`
+for an explicit target while retaining the selected project's config and state.
+New worktrees use `.wt/<task-id>/<stream-id>`, `.wt/<task-id>/_integration`, and
+`.wt/<task-id>/.review/<stream-id>-<attempt>` under the target's primary checkout.
+Branches default to `wt/<task-id>/<stream-id>` and `integration/<task-id>`, with
+Git-incompatible components encoded. A new V3 task reserves its task ID within the
+repository, including across different state directories.
+
+Set `--worktree-root DIR` or spec `worktree_root` to authorize an external directory
+for new worktrees. Spec `streams[].worktree` authorizes binding to an existing linked
+stream checkout in the target repository. Relative explicit paths resolve from the
+invocation directory. Use paths without symlink components or `..`. Runtime state
+must stay outside worktree roots and linked checkouts.
+
 ```sh
 quintet-rt task submit --base main --brief brief.md --owned 'src/**'
 quintet-rt task run "$tid" --timeout 1800
@@ -212,7 +226,8 @@ quintet-rt task status "$tid"
 Set `tid` from the `task_id` returned by submit. `run` advances runtime stages until
 it needs a native handoff, reaches a terminal state, or times out. `step --wait`
 advances one round and waits for a session to finish. For a native stage, use the
-worktree and brief in `native_ready`. After Felix commits, attach the result with
+prepared `CHECKOUT` and brief in `native_ready`, including when the host offers
+automatic worktree isolation. After Felix commits, attach the result with
 `task attach "$tid" STREAM --stage felix`. Attach native Vera's structured `STREAM`
 verdict with `task attach "$tid" STREAM --stage vera --verdict-file verdict.txt`.
 `task handoff "$tid" STREAM --stage vera` prints the bindings and review instructions.
@@ -229,8 +244,18 @@ checkout, then record the `JOIN` verdict with
 landing prepares the integration branch for separate target-merge approval.
 
 Use `task resume "$tid"` to reconcile session and checkout state, or add `--run`
-to continue advancing available stages. Review preserved worktrees and recovery
-state before retrying a blocked stream.
+to continue advancing available stages. Saved tasks retain their bound paths,
+including external stream, integration, and prepared review worktrees. New
+allocations use the canonical root unless the task records an explicit override.
+If an older invocation selected state by a noncanonical
+subdirectory or linked checkout, set `QUINTET_STATE_DIR` to that existing state
+folder to recover its records. If Git cannot resolve the primary checkout from a
+linked checkout, pass its path with `--project`.
+
+After successful fast-path landing, `--cleanup` can remove a runtime-created stream
+checkout if it still matches the integrated ref and contains no changed, untracked
+or ignored files. The branch and task ledger stay available. Review worktrees and
+recovery state before retrying a blocked stream.
 
 ### Leases and ownership claims
 

@@ -166,8 +166,8 @@ rewrites it.
 A project `runtime.json` cannot serve Felix when his working directory is the
 project or a parent: `quintet-rt` refuses a write role whose working directory
 contains a config path. The installer prints a `RUNTIME WARN` for a project-scope
-install that routes a write role. Use a global install or a worktree outside the
-project.
+install that routes a write role. Give Felix a separate linked checkout under the
+project's `.wt`.
 
 The installer keeps bookkeeping files in `${XDG_DATA_HOME:-~/.local/share}/quintet/`.
 

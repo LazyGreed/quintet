@@ -487,7 +487,9 @@ class OrchestratorE2ETests(core.Base):
         self.assertNotIn("Confirm mechanical ownership evidence", brief)
         self.assertIn("Observed by the runtime", brief)
         self.assertIn("REF %s and BASE %s" % (ref, base), brief)
-        self.assertIn("Run the acceptance checks in " + review["review_worktree"], brief)
+        expected_trial = os.path.join(repo, ".wt", tid, ".review", "consumer-2")
+        self.assertEqual(review["review_worktree"], expected_trial)
+        self.assertIn("CHECKOUT: %s (detached at %s)" % (expected_trial, review["review_candidate"]), brief)
         self.assertIn(verified["streams"]["api"]["ref"], brief)
         script = gates.find_script("check-ownership.sh", quintet_root=core.ROOT)
         argv = ["bash", script, "--repo", consumer, "--base", base, "--head", head,
@@ -679,6 +681,11 @@ class OrchestratorE2ETests(core.Base):
         core.until(lambda: not core.pid_alive(self.meta(sid)["supervisor"]["pid"]), what="sup dead")
 
         rc, res2 = self.rt("task", "resume", tid2)
+        if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+            self.assertEqual(rc, 3, res2)
+            self.assertIn("Python pidfd signaling is unavailable", res2["reason"])
+            self.assertTrue(core.pid_alive(self.meta(sid)["child_pid"]))
+            return
         self.assertEqual(rc, 1)
         self.assertEqual(res2["streams"]["b"]["state"], "failed")
         self.assertTrue(res2["recovery"]["initialized"])

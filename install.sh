@@ -90,8 +90,7 @@ Heterogeneous runtime (optional): run a role on another harness through quintet-
   exits 3. All-native choices without --with-runtime leave runtime files alone.
   quintet-rt refuses a config path inside a write role's cwd, so a project runtime.json
   cannot serve a write role (Felix) whose cwd is the
-  project or a parent; use a cwd outside the project (a separate worktree) or a global install (read-only
-  roles are unaffected).
+  project or a parent. Give Felix a separate linked checkout under PROJECT/.wt.
   --routing-preview prints the resolved routing and exits. --uninstall-runtime removes only
   what the installer added for this scope (files changed since are kept; the shared code goes
   with the last scope using it) and restores the backed-up runtime.json; rerun the plain install to refresh coordinator instructions.
@@ -176,6 +175,17 @@ if [[ "$scope" == project ]]; then
   target="${target:-$PWD}"
   [[ -d "$target" ]] || { echo "Not a directory: $target" >&2; exit 2; }
   target="$(cd -- "$target" && pwd -P)"
+  if command -v python3 >/dev/null && command -v git >/dev/null; then
+    target="$(python3 -B "$source_dir/skills/verification/scripts/worktree-placement.py" --repo "$target" project)" || exit 2
+  elif command -v git >/dev/null && top="$(git -C "$target" rev-parse --show-toplevel 2>/dev/null)"; then
+    git_dir="$(git -C "$top" rev-parse --absolute-git-dir)" || exit 2
+    common_dir="$(git -C "$top" rev-parse --path-format=absolute --git-common-dir)" || exit 2
+    if [[ "$git_dir" != "$common_dir" ]]; then
+      echo 'Pass the primary project checkout to --target or install Python 3 to resolve it from a linked checkout.' >&2
+      exit 2
+    fi
+    target="$top"
+  fi
 fi
 
 has_harness() { [[ ",$harness," == *",$1,"* ]]; }
@@ -918,7 +928,7 @@ rt_resolve() {
   # The core refuses a config path inside a write role's cwd (configs are operator-owned),
   # so a project runtime.json cannot serve a write role whose cwd is the project or a parent.
   if [[ "$scope" == project ]] && printf '%s\n' "$rt_report" | grep -q ' route=runtime access=write '; then
-    rt_report="$rt_report"$'\n'"RUNTIME WARN a write role routed through the runtime cannot use the project config $rt_cfg while its cwd contains it (the project or a parent): quintet-rt refuses to dispatch. Use a cwd outside the project (such as a separate worktree) or a global install."
+    rt_report="$rt_report"$'\n'"RUNTIME WARN a write role routed through the runtime cannot use the project config $rt_cfg while its cwd contains it (the project or a parent): quintet-rt refuses to dispatch. Use a separate linked checkout under $target/.wt."
   fi
   if ((rt_preview_only)); then
     printf '%s\n' "$rt_report"
@@ -931,7 +941,7 @@ rt_resolve() {
 install_runtime() {
   local f dst mode role st state prior_backup='-' backup='-' ours=0 write_cfg=1 keep_record=0 manifest record tmp
   local -a rels=(skills/verification/scripts/check-{graph,ownership,readonly}.sh
-                 skills/verification/scripts/check-recovery.py) dsts=()
+                 skills/verification/scripts/{check-recovery,worktree-placement}.py) dsts=()
   manifest="$rt_qroot/.quintet-runtime-manifest"
   record="$(rt_scope_record)" || return 1
   while IFS= read -r f; do rels+=("$f"); done < <(cd "$source_dir" && find runtime/quintet-rt runtime/quintet_rt -type f -not -name '*.pyc' -not -path '*/__pycache__/*' | LC_ALL=C sort)

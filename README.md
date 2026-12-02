@@ -98,8 +98,9 @@ your explicit approval.*
 | Runtime-managed tasks (optional) | [V3](runtime/README.md#v3-task-orchestration) | `quintet-rt task` advances stages and runs V2 gates. The coordinator launches any native roles and attaches their evidence. |
 
 The installer accepts `--workflow v1` or `--workflow v2`. V3 is available through
-`--with-runtime` or a routed install. See [Workflow](docs/workflow.md) and
-[Model guide](docs/model-guide.md).
+`--with-runtime` or a routed install. All three workflows place linked checkouts
+under `<primary-project>/.wt/<task-id>/`. See [Checkout placement](docs/workflow.md#checkout-placement)
+and [Model guide](docs/model-guide.md).
 
 ## Optional: heterogeneous runtime
 
