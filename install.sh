@@ -757,17 +757,11 @@ def mode_with_added_bits(st):
 
 def chmod_unreadable():
     if sys.platform == "linux" and hasattr(os, "O_PATH"):
-        import ctypes
-        fchmodat = getattr(ctypes.CDLL(None, use_errno=True), "fchmodat", None)
-        if fchmodat is None:
-            raise NotImplementedError("fchmodat is unavailable for unreadable files")
-        fchmodat.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint, ctypes.c_int]
-        fchmodat.restype = ctypes.c_int
         fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
         try:
             mode = mode_with_added_bits(os.fstat(fd))
-            if fchmodat(fd, b"", mode, 0x1000) != 0:  # AT_EMPTY_PATH
-                raise OSError("fchmodat: " + os.strerror(ctypes.get_errno()))
+            # procfs refers to the inode held open by fd even if path is replaced.
+            os.chmod(f"/proc/self/fd/{fd}", mode)
         finally:
             os.close(fd)
     elif os.chmod in os.supports_follow_symlinks:
