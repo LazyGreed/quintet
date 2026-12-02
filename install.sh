@@ -77,15 +77,19 @@ Heterogeneous runtime (optional): run a role on another harness through quintet-
   Environment: QUINTET_COORDINATOR, QUINTET_FELIX/VERA/IRIS/NORA (harness),
   QUINTET_<ROLE>_MODEL/_EFFORT/_ACCOUNT, QUINTET_WITH_RUNTIME=1; flags win.
   A role routes through the runtime when its harness differs from the coordinator's or it
-  has a model, effort, or account. Only then (or with --with-runtime) the installer writes
+  has a model, effort, or account. A worker binding with "permissions": "bypass" in
+  runtime.json also routes through the runtime, even on the coordinator's harness.
+  Use --with-runtime without binding options to keep an existing runtime.json.
+  A runtime-routed role or --with-runtime enables runtime installation. The installer manages
   runtime.json (global: ${XDG_CONFIG_HOME:-~/.config}/quintet; project: PROJECT/.quintet),
   copies the runtime and agent profiles to ${XDG_DATA_HOME:-~/.local/share}/quintet for both
   scopes (launcher: runtime/quintet-rt; a project install writes nothing else under PROJECT,
   so a write-role worker cannot change code the coordinator runs), adds a short routing section
   to the coordinator's instructions, and runs `quintet-rt doctor` (read-only; no model calls).
   A BLOCKED doctor keeps the config, writes .quintet-runtime-blocked beside the runtime, and
-  exits 3. All-native choices write nothing. quintet-rt refuses a config path inside a write
-  role's cwd, so a project runtime.json cannot serve a write role (Felix) whose cwd is the
+  exits 3. All-native choices without --with-runtime leave runtime files alone.
+  quintet-rt refuses a config path inside a write role's cwd, so a project runtime.json
+  cannot serve a write role (Felix) whose cwd is the
   project or a parent; use a cwd outside the project (a separate worktree) or a global install (read-only
   roles are unaffected).
   --routing-preview prints the resolved routing and exits. --uninstall-runtime removes only
@@ -655,11 +659,11 @@ rt_py() { python3 -I -B -c "$RT_PY" "$@"; }
 rt_norm() { if [[ "$1" == antigravity ]]; then printf agy; else printf '%s' "$1"; fi; }
 rt_coord=''
 rt_qroot=''; rt_qstop=''; rt_cfg=''; rt_cfgstop=''; rt_used=''; rt_blocked=0
-# Drop trailing slashes so a path and its stop directory still compare equal. Keep "/".
+# Normalize the stop directories before comparing them to dirname output.
 rt_trim_slashes() {
-  local p="$1"
-  while [[ "$p" == */ && "$p" != / ]]; do p="${p%/}"; done
-  printf '%s' "$p"
+  local value="${!1}"
+  while [[ "$value" == */ && "$value" != / ]]; do value="${value%/}"; done
+  printf -v "$1" '%s' "$value"
 }
 # Runtime code, agent profiles, and records live only under the user's data directory,
 # for both scopes: a project directory is writable by a write-role worker, which must
@@ -671,18 +675,17 @@ rt_trim_slashes() {
 # the instruction text or the records). Returns 2 on any problem; callers exit.
 rt_paths() {
   local data cfgh home="${HOME-}"
-  if [[ "$home" == /* ]]; then home="$(rt_trim_slashes "$home")"; fi
+  rt_trim_slashes home
   data="${XDG_DATA_HOME-}"
   if [[ "$data" != /* ]]; then
     if [[ "$home" != /* ]]; then
       echo 'Cannot locate the user data directory: set HOME or XDG_DATA_HOME to an absolute path.' >&2
       return 2
     fi
-    data="$home/.local/share"
-  else
-    data="$(rt_trim_slashes "$data")"
+    data="${home%/}/.local/share"
   fi
-  rt_qroot="$data/quintet"; rt_qstop="$data"
+  rt_trim_slashes data
+  rt_qroot="${data%/}/quintet"; rt_qstop="$data"
   if [[ "$scope" == global ]]; then
     cfgh="${XDG_CONFIG_HOME-}"
     if [[ "$cfgh" != /* ]]; then
@@ -690,13 +693,12 @@ rt_paths() {
         echo 'Cannot locate the user config directory: set HOME or XDG_CONFIG_HOME to an absolute path.' >&2
         return 2
       fi
-      cfgh="$home/.config"
-    else
-      cfgh="$(rt_trim_slashes "$cfgh")"
+      cfgh="${home%/}/.config"
     fi
-    rt_cfg="$cfgh/quintet/runtime.json"; rt_cfgstop="$cfgh"
+    rt_trim_slashes cfgh
+    rt_cfg="${cfgh%/}/quintet/runtime.json"; rt_cfgstop="$cfgh"
   else
-    rt_cfg="$target/.quintet/runtime.json"; rt_cfgstop="$target"
+    rt_cfg="${target%/}/.quintet/runtime.json"; rt_cfgstop="$target"
   fi
   if [[ "$rt_qroot$rt_cfg" =~ [[:cntrl:]] ]]; then
     echo 'Invalid runtime path: control characters are not allowed in HOME, XDG_DATA_HOME, XDG_CONFIG_HOME, or the project path.' >&2
@@ -729,15 +731,12 @@ rt_coordinator_file() {
     *) return 1 ;;
   esac
 }
-# Refuse a symlink at path or at any parent below stop. Trailing slashes are not part of the path:
-# otherwise stop "/a/b/" never matches dirname's "/a/b", and the walk continues to "/".
+# Refuse a symlink at path or at any parent below the normalized stop directory.
 rt_nolink() {
-  local p stop
-  p="$(rt_trim_slashes "$1")"
-  stop="$(rt_trim_slashes "$2")"
+  local p="$1" stop="$2"
   while [[ -n "$p" && "$p" != "$stop" && "$p" != / && "$p" != . ]]; do
     if [[ -L "$p" ]]; then printf 'Refusing symlinked path: %s\n' "$p" >&2; return 1; fi
-    p="$(rt_trim_slashes "$(dirname -- "$p")")"
+    p="$(dirname -- "$p")"
   done
 }
 # Add owner bits (octal) without following a symlink. chmod(1) follows a link swapped in after the -L check.
@@ -748,43 +747,47 @@ rt_chmod_add() {
     return 1
   fi
   python3 -I -B - "$dst" "$add" <<'PY'
-import errno, os, stat, sys
+import os, stat, sys
 path, add = sys.argv[1], int(sys.argv[2], 8)
-fd = None
-err = None
-flags = os.O_NOFOLLOW
-for extra in (os.O_RDONLY, getattr(os, "O_PATH", 0)):
-    if extra == 0:
-        continue
-    try:
-        fd = os.open(path, flags | extra)
-        break
-    except OSError as e:
-        err = e
-        if e.errno != errno.EACCES:
-            break
-if fd is None:
-    sys.stderr.write("Cannot change the mode of %s without following a symlink: %s\n" % (path, err.strerror if err else "open failed"))
-    sys.exit(1)
-try:
-    st = os.fstat(fd)
+
+def mode_with_added_bits(st):
     if not stat.S_ISREG(st.st_mode):
-        sys.stderr.write("Cannot change the mode of %s without following a symlink: not a regular file\n" % path)
-        sys.exit(1)
-    mode = stat.S_IMODE(st.st_mode) | add
-    try:
-        os.fchmod(fd, mode)
-    except OSError:
+        raise ValueError("not a regular file")
+    return stat.S_IMODE(st.st_mode) | add
+
+def chmod_unreadable():
+    if sys.platform == "linux" and hasattr(os, "O_PATH"):
         import ctypes
-        import ctypes.util
-        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
-        libc.fchmodat.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint, ctypes.c_int]
-        libc.fchmodat.restype = ctypes.c_int
-        if libc.fchmodat(fd, b"", mode, 0x1000) != 0:
-            sys.stderr.write("Cannot change the mode of %s without following a symlink: %s\n" % (path, os.strerror(ctypes.get_errno())))
-            sys.exit(1)
-finally:
-    os.close(fd)
+        fchmodat = getattr(ctypes.CDLL(None, use_errno=True), "fchmodat", None)
+        if fchmodat is None:
+            raise NotImplementedError("fchmodat is unavailable for unreadable files")
+        fchmodat.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint, ctypes.c_int]
+        fchmodat.restype = ctypes.c_int
+        fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+        try:
+            mode = mode_with_added_bits(os.fstat(fd))
+            if fchmodat(fd, b"", mode, 0x1000) != 0:  # AT_EMPTY_PATH
+                raise OSError("fchmodat: " + os.strerror(ctypes.get_errno()))
+        finally:
+            os.close(fd)
+    elif os.chmod in os.supports_follow_symlinks:
+        os.chmod(path, mode_with_added_bits(os.lstat(path)), follow_symlinks=False)
+    else:
+        raise NotImplementedError("no safe chmod method for unreadable files on this platform")
+
+try:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except PermissionError:
+        chmod_unreadable()
+    else:
+        try:
+            os.fchmod(fd, mode_with_added_bits(os.fstat(fd)))
+        finally:
+            os.close(fd)
+except (OSError, ValueError, NotImplementedError) as e:
+    print("Cannot change the mode of %s without following a symlink: %s" % (path, e), file=sys.stderr)
+    sys.exit(1)
 PY
 }
 # Like put, for files the runtime reads: atomic replace, explicit mode, backup of any
@@ -1951,104 +1954,6 @@ install_codex() {
   install_skills "$skills_root"
 }
 
-# Project installs before the runtime moved under XDG data kept a code copy in
-# PROJECT/.quintet/runtime and profiles in PROJECT/.quintet/agents. The manifest
-# at PROJECT/.quintet/.quintet-runtime-manifest is that layout's marker. Remove a
-# directory only when every file in it is listed there and still matches. Never
-# follow a symlink, and never touch runtime.json, AGENTS.md, or any other file.
-rt_retire_obsolete_project_runtime() {
-  local root marker dir decision
-  [[ "$scope" == project && -n "$target" ]] || return 0
-  root="$target/.quintet"
-  [[ -d "$root" && ! -L "$root" ]] || return 0
-  marker="$root/.quintet-runtime-manifest"
-  for dir in runtime agents; do
-    [[ -e "$root/$dir" || -L "$root/$dir" ]] || continue
-    decision=LEAVE
-    if [[ ! -L "$root/$dir" && -d "$root/$dir" ]] && command -v python3 >/dev/null; then
-      decision="$(python3 -I -B - "$root" "$dir" "$marker" "$dry" <<'PY'
-import hashlib, os, sys
-root, dirname, marker, dry = sys.argv[1:]
-base = os.path.join(root, dirname)
-
-def finish(kind):
-    print(kind)
-    sys.exit(0)
-
-if os.path.islink(base) or not os.path.isdir(base):
-    finish("LEAVE")
-if os.path.islink(marker) or not os.path.isfile(marker):
-    finish("LEAVE")
-try:
-    with open(marker, encoding="utf-8") as handle:
-        lines = handle.read().split("\n")
-except OSError:
-    finish("LEAVE")
-if not lines or lines[0] != "quintet-runtime-manifest\t1":
-    finish("LEAVE")
-listed = {}
-for line in lines[1:]:
-    if not line:
-        continue
-    parts = line.split("\t")
-    if parts[0] == "file" and len(parts) == 3:
-        listed[parts[2]] = parts[1]
-
-def digest(path):
-    hashed = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            hashed.update(chunk)
-    return hashed.hexdigest()
-
-found = []
-for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-    if os.path.islink(dirpath):
-        finish("LEAVE")
-    for name in dirnames:
-        if os.path.islink(os.path.join(dirpath, name)):
-            finish("LEAVE")
-    for name in filenames:
-        if name in ("runtime.json", "AGENTS.md"):
-            finish("LEAVE")
-        path = os.path.join(dirpath, name)
-        if os.path.islink(path) or not os.path.isfile(path):
-            finish("LEAVE")
-        try:
-            got = digest(path)
-        except OSError:
-            finish("LEAVE")
-        if listed.get(path) != got:
-            finish("LEAVE")
-        found.append(path)
-if not found or dry == "1":
-    finish("LEAVE")
-for path in found:
-    if os.path.islink(path) or not os.path.isfile(path):
-        finish("LEAVE")
-    try:
-        os.remove(path)
-    except OSError:
-        finish("LEAVE")
-for dirpath, dirnames, filenames in os.walk(base, topdown=False, followlinks=False):
-    if os.path.islink(dirpath):
-        finish("LEAVE")
-    try:
-        os.rmdir(dirpath)
-    except OSError:
-        finish("LEAVE")
-finish("REMOVED")
-PY
-)" || decision=LEAVE
-    fi
-    if [[ "$decision" == REMOVED ]]; then
-      report "NOTICE removed obsolete project runtime directory: $root/$dir"
-    else
-      report "NOTICE leaving obsolete project runtime directory in place: $root/$dir"
-    fi
-  done
-}
-
 if ((rt_uninstall)); then rt_paths || exit 2; rt_uninstall_run; exit $?; fi
 rt_resolve
 trap 'abort_install $?' ERR
@@ -2075,7 +1980,10 @@ if ((rt_enabled)); then
   if ((dry)); then report 'RUNTIME doctor skipped (dry run)'; else rt_run_doctor; fi
 fi
 
-rt_retire_obsolete_project_runtime
+if [[ "$scope" == project && ! -L "$target/.quintet" &&
+      ( -L "$target/.quintet/runtime" || -d "$target/.quintet/runtime" ) ]]; then
+  report "NOTICE leaving obsolete project runtime directory in place: $target/.quintet/runtime"
+fi
 if ((with_web)) && { has_harness pi || has_harness claude || has_harness antigravity || has_harness agy; }; then
   report 'WEB: added worker tool grants for Nora/Felix/Vera. Runtime access depends on the harness and provider configuration.'
 fi

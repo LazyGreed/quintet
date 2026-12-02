@@ -2354,9 +2354,10 @@ exec chmod "$@"
 EOF
 chmod +x "$tmp/rt-no-chmod/chmod"
 : > "$rt_chmod_log"
-chmod 644 "${rt_files[1]}"
+chmod 440 "${rt_files[1]}"
 PATH="$tmp/rt-no-chmod:$PATH" RT_CHMOD_LOG="$rt_chmod_log" rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
 [[ "$rt_rc" -eq 0 && -x "${rt_files[1]}" ]]
+[[ -n "$(find "${rt_files[1]}" -prune -perm 540 -print)" ]]
 assert_absent "${rt_files[1]}" "$rt_chmod_log"
 : > "$rt_chmod_log"
 chmod 000 "${rt_files[0]}"
@@ -2417,78 +2418,37 @@ env -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$rt_zone/via/home/" \
 [[ -x "$rt_zone/real/home/.local/share/quintet/runtime/quintet-rt" ]]
 [[ -f "$rt_zone/real/home/.config/quintet/runtime.json" ]]
 assert_absent 'Refusing symlinked path' "$tmp/rt-err"
-# Old project-local runtime trees: a manifest from that layout may identify the copy.
-# Without it, or with any other file inside, leave the directory. Never touch user files.
+# An old manifest can match the installed files. Preserve the entire legacy tree anyway.
 rt_fresh
 rt_proj="$(cd -- "$rt_proj" && pwd -P)"
-mkdir -p "$rt_proj/.quintet/runtime"
-printf 'old-runtime\n' > "$rt_proj/.quintet/runtime/quintet-rt"
-printf 'user note\n' > "$rt_proj/.quintet/NOTES.txt"
-printf '{"version":1}\n' > "$rt_proj/.quintet/runtime.json"
-printf '# Keep me\n' > "$rt_proj/AGENTS.md"
-rt_inst --harness claude --scope project --target "$rt_proj"
-[[ "$rt_rc" -eq 0 ]]
-grep -Fq "NOTICE leaving obsolete project runtime directory in place: $rt_proj/.quintet/runtime" "$tmp/rt-out"
-grep -Fqx 'old-runtime' "$rt_proj/.quintet/runtime/quintet-rt"
-grep -Fqx 'user note' "$rt_proj/.quintet/NOTES.txt"
-grep -Fqx '{"version":1}' "$rt_proj/.quintet/runtime.json"
-grep -Fqx '# Keep me' "$rt_proj/AGENTS.md"
-rt_fresh
-rt_proj="$(cd -- "$rt_proj" && pwd -P)"
-python3 -I -B - "$rt_proj/.quintet" <<'PY'
-import hashlib, os, sys
-root = sys.argv[1]
-rows = []
-for rel in ("runtime/quintet-rt", "agents/felix.md"):
-    path = os.path.join(root, rel)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write(rel + "\n")
-    rows.append((hashlib.sha256(open(path, "rb").read()).hexdigest(), path))
-with open(os.path.join(root, ".quintet-runtime-manifest"), "w", encoding="utf-8") as handle:
-    handle.write("quintet-runtime-manifest\t1\n")
-    for digest, path in rows:
-        handle.write("file\t%s\t%s\n" % (digest, path))
-open(os.path.join(root, "runtime.json"), "w", encoding="utf-8").write('{"version":1}\n')
-open(os.path.join(root, "NOTES.txt"), "w", encoding="utf-8").write("user note\n")
+rt_legacy="$rt_proj/.quintet"
+mkdir -p "$rt_legacy/runtime" "$rt_legacy/agents"
+printf 'old-runtime\n' > "$rt_legacy/runtime/quintet-rt"
+printf 'old-agent\n' > "$rt_legacy/agents/felix.md"
+printf 'user note\n' > "$rt_legacy/agents/NOTES.txt"
+printf '{"version":1,"main":{"harness":"claude"},"agents":{"nora":{"harness":"claude","permissions":"bypass"}}}\n' \
+  > "$rt_legacy/runtime.json"
+chmod 400 "$rt_legacy/runtime.json"
+python3 -I -B - "$rt_legacy" <<'PY'
+import hashlib, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+with (root / ".quintet-runtime-manifest").open("w", encoding="utf-8") as manifest:
+    manifest.write("quintet-runtime-manifest\t1\n")
+    for rel in ("runtime/quintet-rt", "agents/felix.md"):
+        path = root / rel
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        manifest.write(f"file\t{digest}\t{path}\n")
 PY
 printf '# Keep me\n' > "$rt_proj/AGENTS.md"
-rt_inst --harness claude --scope project --target "$rt_proj" --dry-run
+snapshot_tree "$rt_legacy" "$tmp/rt-legacy-before"
+rt_inst --harness claude --scope project --target "$rt_proj" --with-runtime
 [[ "$rt_rc" -eq 0 ]]
-[[ -f "$rt_proj/.quintet/runtime/quintet-rt" && -f "$rt_proj/.quintet/agents/felix.md" ]]
-grep -Fq "NOTICE leaving obsolete project runtime directory in place: $rt_proj/.quintet/runtime" "$tmp/rt-out"
-rt_inst --harness claude --scope project --target "$rt_proj"
-[[ "$rt_rc" -eq 0 ]]
-grep -Fq "NOTICE removed obsolete project runtime directory: $rt_proj/.quintet/runtime" "$tmp/rt-out"
-grep -Fq "NOTICE removed obsolete project runtime directory: $rt_proj/.quintet/agents" "$tmp/rt-out"
-[[ ! -e "$rt_proj/.quintet/runtime" && ! -e "$rt_proj/.quintet/agents" ]]
-grep -Fqx '{"version":1}' "$rt_proj/.quintet/runtime.json"
-grep -Fqx 'user note' "$rt_proj/.quintet/NOTES.txt"
-grep -Fqx '# Keep me' "$rt_proj/AGENTS.md"
-[[ -f "$rt_proj/.quintet/.quintet-runtime-manifest" ]]
-rt_fresh
-rt_proj="$(cd -- "$rt_proj" && pwd -P)"
-python3 -I -B - "$rt_proj/.quintet" <<'PY'
-import hashlib, os, sys
-root = sys.argv[1]
-path = os.path.join(root, "runtime", "quintet-rt")
-os.makedirs(os.path.dirname(path), exist_ok=True)
-with open(path, "w", encoding="utf-8") as handle:
-    handle.write("runtime/quintet-rt\n")
-digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
-with open(os.path.join(root, "runtime", "NOTES.txt"), "w", encoding="utf-8") as handle:
-    handle.write("mine\n")
-with open(os.path.join(root, ".quintet-runtime-manifest"), "w", encoding="utf-8") as handle:
-    handle.write("quintet-runtime-manifest\t1\nfile\t%s\t%s\n" % (digest, path))
-open(os.path.join(root, "runtime.json"), "w", encoding="utf-8").write('{"version":1}\n')
-PY
-printf '# Keep me\n' > "$rt_proj/AGENTS.md"
-rt_inst --harness claude --scope project --target "$rt_proj"
-[[ "$rt_rc" -eq 0 ]]
-grep -Fq "NOTICE leaving obsolete project runtime directory in place: $rt_proj/.quintet/runtime" "$tmp/rt-out"
-grep -Fqx 'runtime/quintet-rt' "$rt_proj/.quintet/runtime/quintet-rt"
-grep -Fqx 'mine' "$rt_proj/.quintet/runtime/NOTES.txt"
-grep -Fqx '{"version":1}' "$rt_proj/.quintet/runtime.json"
+grep -Fxq "NOTICE leaving obsolete project runtime directory in place: $rt_legacy/runtime" "$tmp/rt-out"
+snapshot_tree "$rt_legacy" "$tmp/rt-legacy-after"
+diff -u "$tmp/rt-legacy-before" "$tmp/rt-legacy-after"
+[[ -n "$(find "$rt_legacy/runtime.json" -prune -perm 400 -print)" ]]
 grep -Fqx '# Keep me' "$rt_proj/AGENTS.md"
 # S3R2-END
 
