@@ -447,8 +447,9 @@ def act_build(a):
             n += 1
             if b["harness"] not in used:
                 used.append(b["harness"])
-            note = ("quintet-rt sandbox: writes confined to the dispatch cwd" if access == "write"
-                    else "quintet-rt sandbox: cwd mounted read-only") + "; see quintet-rt doctor"
+            note = ("quintet-rt: trusted host execution; write roles use a linked worktree and --owned claims"
+                    if access == "write"
+                    else "quintet-rt: trusted host execution; read role") + "; see quintet-rt doctor"
         print("ROUTING %s%s route=%s access=%s note=%s" % (r, fmt(b), route, access, note))
     print("RUNTIME_ROLES %d" % n)
     print("RUNTIME_HARNESSES %s" % ",".join(used))
@@ -617,9 +618,7 @@ def act_doctor(a):
     for w in r.get("warnings", []):
         print("RUNTIME WARN %s" % w)
     blocked = None
-    if not r["sandbox"]["ok"]:
-        blocked = "sandbox unavailable: %s" % r["sandbox"].get("reason")
-    elif r["config"].get("error"):
+    if r.get("config", {}).get("error"):
         blocked = "config error: %s" % r["config"]["error"]
     elif status not in ("0", "3"):
         blocked = "doctor exited %s" % status

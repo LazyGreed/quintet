@@ -1,135 +1,135 @@
 {
- "_synthetic": "SYNTHETIC hand-written scenario for tests/fixtures/codex/fake_server.py; not captured from a real Codex.",
- "_scenario": "usage limit: one retryable error (ignored), then terminal error + failed turn with a reset time",
- "on": {
-  "initialize": [
-   {
-    "reply": {
-     "userAgent": "synthetic/0",
-     "codexHome": "/tmp/qhome",
-     "platformFamily": "unix",
-     "platformOs": "linux"
-    }
-   },
-   {
-    "send": {
-     "method": "remoteControl/status/changed",
-     "params": {
-      "status": "disabled"
-     }
-    }
-   }
-  ],
-  "thread/start": [
-   {
-    "reply": {
-     "thread": {
-      "id": "0194f0aa-0000-7000-8000-000000000001"
-     },
-     "model": "synthetic-model",
-     "approvalPolicy": "never",
-     "sandbox": {
-      "type": "readOnly",
-      "networkAccess": false
-     },
-     "cwd": "/work",
-     "approvalsReviewer": "user"
-    }
-   },
-   {
-    "send": {
-     "method": "thread/started",
-     "params": {
-      "thread": {
-       "id": "0194f0aa-0000-7000-8000-000000000001"
+  "_synthetic": "SYNTHETIC hand-written scenario for tests/fixtures/codex/fake_server.py; not captured from a real Codex.",
+  "_scenario": "usage limit: one retryable error (ignored), then terminal error + failed turn with a reset time",
+  "on": {
+    "initialize": [
+      {
+        "reply": {
+          "userAgent": "synthetic/0",
+          "codexHome": "/tmp/qhome",
+          "platformFamily": "unix",
+          "platformOs": "linux"
+        }
+      },
+      {
+        "send": {
+          "method": "remoteControl/status/changed",
+          "params": {
+            "status": "disabled"
+          }
+        }
       }
-     }
-    }
-   }
-  ],
-  "turn/start": [
-   {
-    "reply": {
-     "turn": {
-      "id": "turn-1",
-      "status": "inProgress",
-      "items": []
-     }
-    }
-   },
-   {
-    "send": {
-     "method": "turn/started",
-     "params": {
-      "threadId": "0194f0aa-0000-7000-8000-000000000001",
-      "turn": {
-       "id": "turn-1",
-       "status": "inProgress",
-       "items": []
+    ],
+    "thread/start": [
+      {
+        "reply": {
+          "thread": {
+            "id": "0194f0aa-0000-7000-8000-000000000001"
+          },
+          "model": "synthetic-model",
+          "approvalPolicy": "never",
+          "sandbox": {
+            "type": "readOnly",
+            "networkAccess": true
+          },
+          "cwd": "/work",
+          "approvalsReviewer": "user"
+        }
+      },
+      {
+        "send": {
+          "method": "thread/started",
+          "params": {
+            "thread": {
+              "id": "0194f0aa-0000-7000-8000-000000000001"
+            }
+          }
+        }
       }
-     }
-    }
-   },
-   {
-    "send": {
-     "method": "account/rateLimits/updated",
-     "params": {
-      "rateLimits": {
-       "primary": {
-        "usedPercent": 100,
-        "resetsAt": 1900000000,
-        "windowDurationMins": 300
-       },
-       "secondary": null
+    ],
+    "turn/start": [
+      {
+        "reply": {
+          "turn": {
+            "id": "turn-1",
+            "status": "inProgress",
+            "items": []
+          }
+        }
+      },
+      {
+        "send": {
+          "method": "turn/started",
+          "params": {
+            "threadId": "0194f0aa-0000-7000-8000-000000000001",
+            "turn": {
+              "id": "turn-1",
+              "status": "inProgress",
+              "items": []
+            }
+          }
+        }
+      },
+      {
+        "send": {
+          "method": "account/rateLimits/updated",
+          "params": {
+            "rateLimits": {
+              "primary": {
+                "usedPercent": 100,
+                "resetsAt": 1900000000,
+                "windowDurationMins": 300
+              },
+              "secondary": null
+            }
+          }
+        }
+      },
+      {
+        "send": {
+          "method": "error",
+          "params": {
+            "threadId": "0194f0aa-0000-7000-8000-000000000001",
+            "turnId": "turn-1",
+            "willRetry": true,
+            "error": {
+              "message": "retrying",
+              "codexErrorInfo": "serverOverloaded"
+            }
+          }
+        }
+      },
+      {
+        "send": {
+          "method": "error",
+          "params": {
+            "threadId": "0194f0aa-0000-7000-8000-000000000001",
+            "turnId": "turn-1",
+            "willRetry": false,
+            "error": {
+              "message": "You've hit your usage limit",
+              "codexErrorInfo": "usageLimitExceeded"
+            }
+          }
+        }
+      },
+      {
+        "send": {
+          "method": "turn/completed",
+          "params": {
+            "threadId": "0194f0aa-0000-7000-8000-000000000001",
+            "turn": {
+              "id": "turn-1",
+              "status": "failed",
+              "items": [],
+              "error": {
+                "message": "You've hit your usage limit",
+                "codexErrorInfo": "usageLimitExceeded"
+              }
+            }
+          }
+        }
       }
-     }
-    }
-   },
-   {
-    "send": {
-     "method": "error",
-     "params": {
-      "threadId": "0194f0aa-0000-7000-8000-000000000001",
-      "turnId": "turn-1",
-      "willRetry": true,
-      "error": {
-       "message": "retrying",
-       "codexErrorInfo": "serverOverloaded"
-      }
-     }
-    }
-   },
-   {
-    "send": {
-     "method": "error",
-     "params": {
-      "threadId": "0194f0aa-0000-7000-8000-000000000001",
-      "turnId": "turn-1",
-      "willRetry": false,
-      "error": {
-       "message": "You've hit your usage limit",
-       "codexErrorInfo": "usageLimitExceeded"
-      }
-     }
-    }
-   },
-   {
-    "send": {
-     "method": "turn/completed",
-     "params": {
-      "threadId": "0194f0aa-0000-7000-8000-000000000001",
-      "turn": {
-       "id": "turn-1",
-       "status": "failed",
-       "items": [],
-       "error": {
-        "message": "You've hit your usage limit",
-        "codexErrorInfo": "usageLimitExceeded"
-       }
-      }
-     }
-    }
-   }
-  ]
- }
+    ]
+  }
 }

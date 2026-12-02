@@ -8,8 +8,9 @@ Flags were checked against `pi --help` 1.7.0 (every flag below exists there). Pr
 installed docs (docs/rpc.md, rpc-commands.md, json.md, rpc-extension-ui.md); NO live model session was run, so
 the fixtures under tests/fixtures/pi are all synthetic.
 
-Cancellation is in-band: the RPC `abort` command. Signals sent to the supervisor's child pid would hit bwrap, not
-pi; the core escalates to SIGTERM/SIGKILL on the process group after its grace period.
+Cancellation is in-band: the RPC `abort` command. The core escalates to SIGTERM/SIGKILL on the harness process
+group after its grace period. Pi has no permission-bypass flag in the checked help text, so a bypass binding is
+not given an invented flag.
 
 Extensions, MCP, skills, prompt templates, context files and project-local config are all disabled, so an
 `extension_ui_request` dialog should never appear; if one does it is answered `cancelled` (fail closed).
@@ -161,11 +162,11 @@ class Adapter(base.Adapter):
 
     # ---- static description -------------------------------------------------------------------------------
     def capabilities(self):
-        # resume: argv support exists (`--session <native id>`), but the core's per-run scratch home does not
-        # carry Pi's session files forward, so it is not advertised. steer: the RPC `steer` command is wired in
-        # steer(); the core has no caller for it yet.
-        return {"resume": False, "steer": True, "interrupt": True, "usage": True,
-                "structured_errors": True, "min_version": MIN_VERSION}
+        # resume opens the host session with --session. It is not task reconcile. bypass_supported is false:
+        # `pi --help` 1.7.0 has no permission-bypass flag, and none is invented.
+        # steer: the RPC `steer` command is wired; the core has no caller for it yet.
+        return {"resume": True, "steer": True, "interrupt": True, "usage": True,
+                "structured_errors": True, "min_version": MIN_VERSION, "bypass_supported": False}
 
     def credential_spec(self):
         # auth.json only. models.json (custom providers) and settings.json are NOT copied: models.json may hold
@@ -224,8 +225,8 @@ class Adapter(base.Adapter):
             argv += ["--session", spec.resume_id]  # opens an existing session (--session-id would silently create)
         else:
             argv += ["--session-id", self.new_session_uuid(spec)]
-        # PI_CODING_AGENT_DIR comes from policy.clean_env (the credential dir var). Both vars are documented
-        # in docs/environment-variables.md.
+        # PI_CODING_AGENT_DIR is the host config dir (or the bound account). Both vars are documented
+        # in docs/environment-variables.md. A bypass binding does not add a flag.
         return argv, {"PI_OFFLINE": "1", "PI_SKIP_VERSION_CHECK": "1"}
 
     @staticmethod

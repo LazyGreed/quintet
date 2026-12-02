@@ -105,8 +105,8 @@ MIN_SECRET = 8  # configured literal secrets shorter than this are ignored (too 
 
 class Redactor:
     """Masks secrets in text before it is journaled: key-shaped tokens, Authorization/Bearer values, key=value
-    pairs for credential-ish names, and the literal credential values supplied by the supervisor (from the scratch
-    home and the passed-through API env), in plain and JSON-escaped form."""
+    pairs for credential-ish names, and the literal credential values supplied by the supervisor (from the host
+    config dir and the API env), in plain and JSON-escaped form."""
 
     def __init__(self, secrets=()):
         lits = set()

@@ -8,7 +8,8 @@ HARNESSES = ("pi", "claude", "codex", "agy")
 ROLES = ("felix", "vera", "iris", "nora")
 ACCESS = {"felix": "write", "vera": "read", "iris": "read", "nora": "read"}  # fixed, not configurable
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-KEYS = ("harness", "model", "effort", "account")
+KEYS = ("harness", "model", "effort", "account", "permissions")
+PERMISSIONS = ("role", "bypass")
 
 
 class ConfigError(ValueError):
@@ -40,7 +41,11 @@ def _binding(obj, where):
         raise ConfigError("%s: effort must be one of %s or null" % (where, "|".join(EFFORTS)))
     if account is not None:
         _account_path(account, where)
-    return {"harness": harness, "model": model, "effort": effort, "account": account}
+    permissions = obj.get("permissions", "role")
+    if permissions not in PERMISSIONS:
+        raise ConfigError("%s: permissions must be one of %s" % (where, "|".join(PERMISSIONS)))
+    return {"harness": harness, "model": model, "effort": effort, "account": account,
+            "permissions": permissions}
 
 
 def validate(obj, where="config", allow_accounts=True):

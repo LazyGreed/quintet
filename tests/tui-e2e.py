@@ -359,20 +359,6 @@ else:
     sys.exit(1)
 ''')
         pi.chmod(0o755)
-        # Deterministic sandbox for the runtime doctor: allows a write only into a --bind'ed target.
-        bwrap = bin_dir / 'bwrap'
-        bwrap.write_text('''#!/bin/sh
-for a; do last=$a; done
-w=0
-while [ $# -gt 0 ]; do
-  if [ "$1" = -- ]; then shift; break; fi
-  if [ "$1" = --bind ] && [ "$(cd "$2" 2>/dev/null && pwd -P)" = "$(cd "$last" 2>/dev/null && pwd -P)" ]; then w=1; fi
-  shift
-done
-[ "$w" = 1 ] && exec "$@"
-exit 1
-''')
-        bwrap.chmod(0o755)
         os.environ['PATH'] = f"{bin_dir}:{os.environ['PATH']}"
         for key in list(os.environ):
             if key.startswith('QUINTET_') and not key.startswith('QUINTET_RT_'):

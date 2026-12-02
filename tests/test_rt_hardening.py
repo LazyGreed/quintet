@@ -120,7 +120,9 @@ class CancelNeverDependsOnProtocolIoTests(core.Base):
         for name in ("claude", "pi"):
             path = os.path.join(self.bin, name)
             with open(path, "w") as f:
-                f.write("#!/bin/sh\necho $$ > \"$QRT_STUB_PIDFILE\" 2>/dev/null\nexec sleep 600\n")
+                f.write("#!/bin/sh\n"
+                        "if [ \"$1\" = --version ]; then echo 2.1.259; exit 0; fi\n"
+                        "echo $$ > \"$QRT_STUB_PIDFILE\" 2>/dev/null\nexec sleep 600\n")
             os.chmod(path, 0o755)
         os.environ["PATH"] = self.bin + os.pathsep + os.environ["PATH"]
 
@@ -153,77 +155,6 @@ class CancelNeverDependsOnProtocolIoTests(core.Base):
     @core.needs_bwrap
     def test_pi_timeout_with_a_harness_that_never_reads_stdin(self):
         self.check("pi", "timeout", "timeout")
-
-
-class WritebackCompareAndSwapTests(core.Base):
-    """Fix 2: credential write-back uses compare-and-swap under a per-account flock and refuses refresh conflicts."""
-
-    def setUp(self):
-        super().setUp()
-        from quintet_rt import adapters
-        self.cred = adapters.base.CredSpec("X_HOME", None, ("auth.json",), ())
-        self.acct = os.path.join(self.tmp, "acct")
-        os.makedirs(self.acct)
-        with open(os.path.join(self.acct, "auth.json"), "w") as f:
-            f.write('{"token": "v1"}')
-
-    def test_second_refresh_from_same_seed_is_refused_and_keeps_newer_destination(self):
-        s1 = os.path.join(self.tmp, "s1")
-        s2 = os.path.join(self.tmp, "s2")
-        h1, src1, seed1 = policy.seed_scratch(s1, self.cred, self.acct)
-        h2, src2, seed2 = policy.seed_scratch(s2, self.cred, self.acct)
-        with open(os.path.join(h1, "auth.json"), "w") as f:
-            f.write('{"token": "v2"}')
-        with open(os.path.join(h2, "auth.json"), "w") as f:
-            f.write('{"token": "v3"}')
-        ref1, ref2 = [], []
-        self.assertEqual(policy.writeback(h1, src1, self.cred, seed1, ref1), ["auth.json"])
-        self.assertEqual(ref1, [])
-        self.assertEqual(policy.writeback(h2, src2, self.cred, seed2, ref2), [])
-        self.assertEqual(len(ref2), 1)
-        self.assertIn("refresh conflict", ref2[0])
-        with open(os.path.join(self.acct, "auth.json")) as f:
-            self.assertEqual(f.read(), '{"token": "v2"}')
-
-    def test_destination_created_or_deleted_after_seeding_is_refresh_conflict(self):
-        empty_acct = os.path.join(self.tmp, "empty-acct")
-        os.makedirs(empty_acct)
-        s1, s2 = os.path.join(self.tmp, "c1"), os.path.join(self.tmp, "c2")
-        h1, src1, seed1 = policy.seed_scratch(s1, self.cred, empty_acct)
-        h2, src2, seed2 = policy.seed_scratch(s2, self.cred, empty_acct)
-        with open(os.path.join(h1, "auth.json"), "w") as f:
-            f.write('{"token": "first"}')
-        with open(os.path.join(h2, "auth.json"), "w") as f:
-            f.write('{"token": "second"}')
-        self.assertEqual(policy.writeback(h1, src1, self.cred, seed1, []), ["auth.json"])
-        ref = []
-        self.assertEqual(policy.writeback(h2, src2, self.cred, seed2, ref), [])
-        self.assertIn("refresh conflict", ref[0])
-        with open(os.path.join(empty_acct, "auth.json")) as f:
-            self.assertEqual(f.read(), '{"token": "first"}')
-
-        # Deleting the seeded file externally also triggers a conflict instead of silently recreating it.
-        s3 = os.path.join(self.tmp, "d1")
-        h3, src3, seed3 = policy.seed_scratch(s3, self.cred, self.acct)
-        os.remove(os.path.join(self.acct, "auth.json"))
-        with open(os.path.join(h3, "auth.json"), "w") as f:
-            f.write('{"token": "v4"}')
-        ref3 = []
-        self.assertEqual(policy.writeback(h3, src3, self.cred, seed3, ref3), [])
-        self.assertIn("refresh conflict", ref3[0])
-        self.assertFalse(os.path.exists(os.path.join(self.acct, "auth.json")))
-
-    @core.needs_bwrap
-    def test_concurrent_sessions_surface_refresh_conflict_event_without_clobbering(self):
-        self.write_config("claude", {"vera": {"harness": "pi", "account": self.acct}}, where="global")
-        cwd = self.cwd()
-        sid1 = self.dispatch("vera", '@fake ignore 0.6\n@fake put /tmp/qhome/auth.json {"token": "from-s1"}', cwd)
-        sid2 = self.dispatch("vera", '@fake ignore 1.6\n@fake put /tmp/qhome/auth.json {"token": "from-s2"}', cwd)
-        self.assertEqual(self.rt("wait", sid1, sid2, "--timeout", 30)[0], 0)
-        with open(os.path.join(self.acct, "auth.json")) as f:
-            self.assertEqual(f.read(), '{"token": "from-s1"}')
-        errs2 = [e for e in self.evs(sid2) if e["type"] == "error"]
-        self.assertTrue(any(e["class"] == "policy_violation" and "refresh conflict" in e["message"] for e in errs2), errs2)
 
 
 class WorktreeLeaseCrossStateDirTests(core.Base):
@@ -270,8 +201,14 @@ class DoctorStrictAndDispatchReadinessTests(core.Base):
     def test_doctor_strict_exits_3_when_not_dispatch_ready_and_default_keeps_0(self):
         self.default_config()
         from quintet_rt import adapters
-        broken = {"binary": "/x/pi", "version": "1", "auth": "missing", "usable": False, "class": "auth",
-                  "reason": "not logged in"}
+        auth = {"binary": "/x/pi", "version": "1", "auth": "missing", "usable": False, "class": "auth",
+                "reason": "not logged in"}
+        with mock.patch.object(adapters.fake.Adapter, "probe", return_value=auth):
+            self.assertEqual(self.rt("doctor")[0], 0)
+            code, data = self.rt("doctor", "--strict", "--json")
+            self.assertEqual((code, data["dispatch_ready"]), (0, True), data)
+        broken = {"binary": "", "version": "", "auth": "unknown", "usable": False, "class": "binary",
+                  "reason": "not found"}
         with mock.patch.object(adapters.fake.Adapter, "probe", return_value=broken):
             self.assertEqual(self.rt("doctor")[0], 0)
             self.assertEqual(self.rt("doctor", "--json")[0], 0)
@@ -280,7 +217,7 @@ class DoctorStrictAndDispatchReadinessTests(core.Base):
             self.assertFalse(data["dispatch_ready"])
             self.assertEqual(self.rt("doctor", "--strict")[0], 3)
 
-        # Config error also sets dispatch_ready=False: default exits 0 when sandbox works, --strict exits 3.
+        # Config error also sets dispatch_ready=False: default exits 0, --strict exits 3.
         with open(os.path.join(self.project, ".quintet", "runtime.json"), "w") as f:
             f.write('{"version": 1, "main": {"harness": "bogus"}}')
         self.assertEqual(self.rt("doctor")[0], 0)
@@ -296,11 +233,10 @@ class DoctorStrictAndDispatchReadinessTests(core.Base):
     @core.needs_bwrap
     def test_dispatch_fails_fast_with_blocked_when_adapter_executable_missing(self):
         os.environ.pop("QUINTET_RT_FAKE_ADAPTER")
-        bwrap_only = os.path.join(self.tmp, "bwrap-only")
-        os.makedirs(bwrap_only)
-        os.symlink(policy.find_bwrap(), os.path.join(bwrap_only, "bwrap"))
+        empty = os.path.join(self.tmp, "empty-bin")
+        os.makedirs(empty)
         cwd = self.cwd()
-        with mock.patch.dict(os.environ, {"PATH": bwrap_only}):
+        with mock.patch.dict(os.environ, {"PATH": empty}):
             for harness in ("claude", "pi", "codex", "agy"):
                 main_h = "pi" if harness != "pi" else "claude"
                 self.write_config(main_h, {"vera": {"harness": harness}})
@@ -312,7 +248,7 @@ class DoctorStrictAndDispatchReadinessTests(core.Base):
 
 
 class AccountIsolationTests(core.Base):
-    """Fix 4: project configs may only pick accounts registered globally, and sandbox_argv masks all account dirs."""
+    """Fix 4: project configs may only pick accounts registered globally. Workers use that host directory."""
 
     def _write_raw(self, path, doc):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -369,64 +305,36 @@ class AccountIsolationTests(core.Base):
             config.validate({"version": 1, "main": {"harness": "claude"},
                              "agents": {"vera": {"harness": "pi", "account": "/tmp/a\nb"}}})
 
-    def test_sandbox_argv_masks_own_and_other_role_account_dirs_outside_home(self):
+    def test_plan_points_at_the_host_account_and_does_not_build_a_sandbox(self):
         from quintet_rt import config
         own = os.path.join(self.tmp, "acct-own")
-        other = os.path.join(self.tmp, "acct-other")
-        extra = os.path.join(self.tmp, "acct-extra")
-        inside_home = os.path.join(self.home, ".codex-alt")
-        for d in (own, other, extra, inside_home):
-            os.makedirs(d)
-        with open(os.path.join(own, "auth.json"), "w") as f:
-            f.write('{"own": "SECRET_OWN"}')
-        with open(os.path.join(other, "auth.json"), "w") as f:
-            f.write('{"other": "SECRET_OTHER"}')
-
+        os.makedirs(own)
         gpath, _ = config.config_paths(self.project)
         self._write_raw(gpath, {
-            "version": 1, "main": {"harness": "claude"}, "accounts": [extra],
-            "agents": {"vera": {"harness": "pi", "account": own},
-                       "iris": {"harness": "codex", "account": other},
-                       "nora": {"harness": "codex", "account": inside_home}},
+            "version": 1, "main": {"harness": "claude"},
+            "agents": {"vera": {"harness": "pi", "account": own}},
         })
         code, plan = self.rt("plan", "vera", "--cwd", self.cwd(), "--json")
         self.assertEqual(code, 0, plan)
-        if plan["sandbox_argv"] is not None:
-            masked = self._tmpfs_targets(plan["sandbox_argv"])
-            self.assertIn(os.path.realpath(own), masked)
-            self.assertIn(os.path.realpath(other), masked)
-            self.assertIn(os.path.realpath(extra), masked)
-            self.assertNotIn(os.path.realpath(inside_home), masked)  # already under masked HOME
+        self.assertNotIn("sandbox_argv", plan)
+        self.assertEqual(plan["binding"]["account"], own)
+        self.assertIn("QUINTET_FAKE_HOME", plan["env_keys"])
 
-        argv = policy.sandbox_argv("read", self.cwd(), "bwrap", home=self.home,
-                                   accounts=[own, other, extra, inside_home])
-        masked = self._tmpfs_targets(argv)
-        for d in (own, other, extra):
-            self.assertIn(os.path.realpath(d), masked)
-        self.assertNotIn(os.path.realpath(inside_home), masked)
-
-    @core.needs_bwrap
-    def test_worker_cannot_read_other_or_own_account_dir_directly_only_scratch_home(self):
+    def test_worker_reads_the_host_account_dir_in_place(self):
         own = os.path.join(self.tmp, "acct-own")
-        other = os.path.join(self.tmp, "acct-other")
         os.makedirs(own)
-        os.makedirs(other)
         with open(os.path.join(own, "auth.json"), "w") as f:
             f.write('{"own": "TOKEN_OWN"}')
         with open(os.path.join(own, "extra.txt"), "w") as f:
             f.write("not-allowlisted")
-        with open(os.path.join(other, "auth.json"), "w") as f:
-            f.write('{"other": "TOKEN_OTHER"}')
-        self.write_config("claude", {
-            "vera": {"harness": "pi", "account": own},
-            "iris": {"harness": "codex", "account": other},
-        }, where="global")
-        sid = self.run_to_end("vera", "@fake ls /tmp/qhome\n@fake ls %s\n@fake ls %s" % (own, other))
-        t = self.texts(sid)
-        self.assertIn("ls auth.json", t)   # seeded into /tmp/qhome
-        self.assertIn("ls ", t)            # both own and other account dirs appear empty (tmpfs-masked)
-        self.assertFalse(any("extra.txt" in x for x in t), t)
-        self.assertEqual(t.count("ls "), 2, t)
+        self.write_config("claude", {"vera": {"harness": "pi", "account": own}}, where="global")
+        sid = self.run_to_end("vera", "@fake env QUINTET_FAKE_HOME\n@fake ls %s\n@fake read %s"
+                              % (own, os.path.join(own, "auth.json")))
+        t = "\n".join(self.texts(sid))
+        self.assertIn("env QUINTET_FAKE_HOME=%s" % os.path.realpath(own), t)
+        self.assertIn("extra.txt", t)  # the host directory is not masked or copied
+        self.assertNotIn("TOKEN_OWN", t)
+        self.assertEqual(open(os.path.join(own, "auth.json")).read(), '{"own": "TOKEN_OWN"}')
 
 
 if __name__ == "__main__":

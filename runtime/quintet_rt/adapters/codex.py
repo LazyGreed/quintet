@@ -6,7 +6,7 @@ initialize + thread/start + thread/resume exchange that made no model call):
     {id, error:{code, message}}, notifications {method, params};
   * handshake: initialize -> `initialized` notification -> thread/start | thread/resume -> turn/start; the
     thread/start result echoes the effective sandbox and approvalPolicy, and this adapter fails closed unless
-    they equal what was requested (a read role must come back `readOnly` with no network);
+    they equal what was requested (a read role must come back `readOnly` with networkAccess true);
   * server-to-client requests (command/file/permission approvals, user input, MCP elicitation, dynamic tool
     calls, token refresh) are always answered with a denial, an empty grant, or a JSON-RPC error;
   * `--strict-config` plus the `--disable` feature list below start cleanly on 0.172.0.
@@ -15,13 +15,11 @@ NOT verified (no authenticated model call was made, by design):
   * the exact notification stream of a real turn (item/started, item/completed, item/agentMessage/delta,
     thread/tokenUsage/updated, turn/completed, error) is taken from the schemas and covered by synthetic
     fixtures only;
-  * whether Codex's own sandbox (bubblewrap/landlock) can start nested inside the runtime's bubblewrap box.
-    bwrap is the authoritative boundary either way; Codex's sandbox is defense in depth and a nested failure
-    would surface as failed commands, not as weaker isolation;
-  * thread/resume across sessions: the runtime hands every session a fresh scratch CODEX_HOME holding only
-    credential files, so a rollout from an earlier session is not there. `capabilities()["resume"]` is False
-    (RESUME_PERSISTED) until the core persists the scratch home. The resume code path itself is implemented
-    and tested against a fake server;
+  * whether Codex's own sandbox (bubblewrap/landlock) starts on this host. It is the harness tool policy,
+    not an OS mount. Role mode asks for read-only or workspace-write with network on; a nested failure would
+    surface as failed commands;
+  * thread/resume uses the host CODEX_HOME (or the bound account). It continues a native thread and is not
+    task reconcile. The resume code path is implemented and tested against a fake server;
   * the one-hour usage/rate-limit windows: retry_at is derived from account/rateLimits/updated resetsAt when
     a window reports 100% used, otherwise None.
 
@@ -30,17 +28,18 @@ Hardening (codex-cli 0.172.0, checked against the installed binary):
     = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2`
     is enabled"), and multi_agent / multi_agent_v2 are also `--disable`d. `--strict-config` rejects an unknown key, and
     `codex app-server --strict-config -c agents.enabled=false --print-startup-config` starts cleanly (tested);
-  * check_thread() verifies the thread/start|resume reply: sandbox type, no network, no writable root beyond the
-    worktree and this session's scratch home (an empty or missing writableRoots is the live shape: the cwd is
-    implicitly writable), approvalPolicy == "never", approvalsReviewer == "user" (`auto_review` hands approvals to a
-    model subagent), and the reported cwd. Any mismatch fails closed with class policy_violation before the prompt
-    is sent. Implicit /tmp and $TMPDIR write access is reported by codex through excludeSlashTmp/excludeTmpdirEnvVar
-    and is not policed here (bwrap's private /tmp is the boundary);
+  * check_thread() verifies the thread/start|resume reply: sandbox type, networkAccess true, no writable root
+    beyond the worktree (an empty or missing writableRoots is the live shape: the cwd is implicitly writable),
+    approvalPolicy == "never", approvalsReviewer == "user" (`auto_review` hands approvals to a model subagent), and
+    the reported cwd. permissions=bypass requests danger-full-access instead and skips the root check. Any mismatch
+    fails closed with class policy_violation before the prompt is sent. Implicit /tmp and $TMPDIR write access is
+    reported by codex through excludeSlashTmp/excludeTmpdirEnvVar and is not policed here;
   * probe() enforces MIN_VERSION: an older or unparseable version reports usable=False, class "unsupported";
   * every error event carries a class from CLASSES: auth, rate_limit, quota, unavailable, unsupported, sandbox,
     policy_violation, unknown.
 
-Never used: bypass flags, --full-auto escalation, danger-full-access, approvalPolicy other than "never".
+Role mode never uses danger-full-access or an approvalPolicy other than "never". permissions=bypass is the
+only path that requests danger-full-access.
 Token accounting: usage events carry the per-call `last` breakdown (input = inputTokens, cache =
 cachedInputTokens, output = outputTokens); repeated identical cumulative totals are skipped.
 """
@@ -409,12 +408,7 @@ class _Session:
 
     def run(self):
         sp = self.spec
-        sandbox = SANDBOX_BY_ACCESS.get(sp.access)
-        if sandbox is None:
-            raise Blocked("unknown access %r" % (sp.access,))
-        policy = {"type": POLICY_TYPE[sandbox], "networkAccess": False}
-        if sandbox == "workspace-write":
-            policy["writableRoots"] = [sp.cwd]
+        sandbox, policy = self.adapter.sandbox_request(sp)
         self.start_reader()
         try:
             try:
@@ -460,7 +454,7 @@ class _Session:
             self.fail("unknown", "thread response carried no usable thread id")
         sb = res.get("sandbox")
         problem = None
-        if not (isinstance(sb, dict) and sb.get("type") == POLICY_TYPE[sandbox] and not sb.get("networkAccess")):
+        if not self.adapter.sandbox_matches(sb, sandbox):
             problem = "sandbox type or network access differs from the request"
         elif res.get("approvalPolicy") != APPROVAL_POLICY:
             problem = "approval policy is not %r" % APPROVAL_POLICY
@@ -473,8 +467,10 @@ class _Session:
         self.thread_id = tid
 
     def roots_problem(self, res, sb, sandbox):
-        """Writable roots must be exactly the worktree (implicit when the list is empty) plus this session's scratch
-        home; a read role has none. Paths are compared after normalisation, so `/work/../etc` is not `/work`."""
+        """Writable roots must be exactly the worktree (implicit when the list is empty). A read role has none.
+        Paths are compared after normalisation, so `/work/../etc` is not `/work`. Bypass does not check roots."""
+        if sandbox == "danger-full-access":
+            return None
         roots = sb.get("writableRoots")
         if roots is None:
             roots = []
@@ -485,10 +481,9 @@ class _Session:
         cwd = res.get("cwd")
         if cwd is not None and not _same(cwd, self.spec.cwd):
             return "reported cwd differs from the worktree"
-        allowed = [self.spec.cwd] + ([self.spec.scratch_home] if self.spec.scratch_home else [])
         for r in roots:
-            if not isinstance(r, str) or not os.path.isabs(r) or not any(_same(r, a) for a in allowed):
-                return "writable root outside the worktree and scratch home: %s" % str(r)[:120]
+            if not isinstance(r, str) or not os.path.isabs(r) or not _same(r, self.spec.cwd):
+                return "writable root outside the worktree: %s" % str(r)[:120]
         return None
 
     def finish(self):
@@ -521,7 +516,7 @@ class _Session:
 
 class Adapter(base.Adapter):
     name = "codex"
-    RESUME_PERSISTED = False  # see module docstring: flip only when the core persists the scratch CODEX_HOME
+    RESUME_PERSISTED = True  # host CODEX_HOME keeps the thread; this is not task reconcile
 
     def __init__(self, name=None):
         base.Adapter.__init__(self, name)
@@ -565,8 +560,8 @@ class Adapter(base.Adapter):
         return {e: e for e in EFFORTS}
 
     def tool_restriction(self, access):
-        # Codex's own sandbox (read-only / workspace-write, no network, approvals denied) is verified through the
-        # thread/start response. bwrap remains the authoritative boundary.
+        # Codex's app-server sandbox (read-only / workspace-write, network on, approvals denied) is verified
+        # through the thread/start response. permissions=bypass asks for danger-full-access instead.
         return "enforced" if access in SANDBOX_BY_ACCESS else "none"
 
     def readonly_paths(self):
@@ -582,13 +577,31 @@ class Adapter(base.Adapter):
         found = shutil.which("codex")
         if not found:
             raise Blocked("codex binary not found on PATH")
-        # Absolute resolved path: a PATH symlink chain can pass through directories the sandbox hides.
         argv = [os.path.realpath(found), "app-server", "--listen", "stdio://", "--strict-config"]
         for f in DISABLED_FEATURES:
             argv += ["--disable", f]
         for c in CONFIG_OVERRIDES:
             argv += ["-c", c]
-        return argv, {"CODEX_HOME": spec.scratch_home}
+        return argv, {}
+
+    def sandbox_request(self, spec):
+        """(sandbox string, turn sandboxPolicy) for role mode or an explicit bypass binding."""
+        if getattr(spec, "permissions", "role") == "bypass":
+            return "danger-full-access", {"type": "dangerFullAccess", "networkAccess": True}
+        sandbox = SANDBOX_BY_ACCESS.get(spec.access)
+        if sandbox is None:
+            raise Blocked("unknown access %r" % (spec.access,))
+        policy = {"type": POLICY_TYPE[sandbox], "networkAccess": True}
+        if sandbox == "workspace-write":
+            policy["writableRoots"] = [spec.cwd]
+        return sandbox, policy
+
+    def sandbox_matches(self, sb, sandbox):
+        if not isinstance(sb, dict) or sb.get("networkAccess") is not True:
+            return False
+        if sandbox == "danger-full-access":
+            return sb.get("type") == "dangerFullAccess"
+        return sb.get("type") == POLICY_TYPE.get(sandbox)
 
     def drive(self, proc, spec, emit, cancel_event):
         self._session = _Session(self, proc, spec, emit, cancel_event)

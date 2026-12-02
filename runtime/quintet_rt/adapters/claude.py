@@ -9,9 +9,9 @@ project dir): the role's built-in tools are an allowlist (`--tools`), `Agent` is
 `--setting-sources user --strict-mcp-config --disable-slash-commands` stop project hooks, project MCP servers
 and project commands from running under `-p`. No bypass or skip-permission flag is ever passed.
 
-Cancellation is in-band: a stream-json `control_request` `interrupt`. Signals sent to the supervisor's child pid
-would hit bwrap, not claude, so they cannot be used for a graceful stop; the core escalates to SIGTERM/SIGKILL
-on the process group after its grace period.
+Cancellation is in-band: a stream-json `control_request` `interrupt`. The core escalates to SIGTERM/SIGKILL
+on the harness process group after its grace period. `--dangerously-skip-permissions` is passed only when the
+binding's permissions is bypass; role mode keeps the tool allowlist.
 
 Synthetic vs recorded: tests/fixtures/claude/auth_failure.real.jsonl was recorded from the real binary (no model
 call: logged-out config dir). Everything else under tests/fixtures/claude is hand-written from the documented
@@ -182,10 +182,9 @@ class Adapter(base.Adapter):
 
     # ---- static description -------------------------------------------------------------------------------
     def capabilities(self):
-        # resume: the argv path exists (--resume <native id>) but the core gives every run a fresh scratch
-        # home that only carries credential files back, so Claude's transcript is gone by the next run.
-        # Advertising it would turn into a runtime "no conversation found". Flip once the core persists it.
-        return {"resume": False, "steer": False, "interrupt": True, "usage": True,
+        # resume continues a native session in the host config dir. It is not task reconcile: task resume
+        # redispatches the stream and does not pass this id.
+        return {"resume": True, "steer": False, "interrupt": True, "usage": True,
                 "structured_errors": True, "min_version": MIN_VERSION}
 
     def credential_spec(self):
@@ -247,6 +246,8 @@ class Adapter(base.Adapter):
             argv += ["--resume", spec.resume_id]
         else:
             argv += ["--session-id", self.new_session_uuid(spec)]
+        if getattr(spec, "permissions", "role") == "bypass":
+            argv.append("--dangerously-skip-permissions")
         return argv, {}
 
     @staticmethod

@@ -141,8 +141,7 @@ class Harness(unittest.TestCase):
 
 
 def spec_for(access="read", **kw):
-    d = dict(role="nora" if access == "read" else "felix", access=access, cwd="/work", prompt=PROMPT,
-             scratch_home="/tmp/qhome")
+    d = dict(role="nora" if access == "read" else "felix", access=access, cwd="/work", prompt=PROMPT)
     d.update(kw)
     return base.RunSpec(**d)
 
@@ -182,7 +181,7 @@ class CodexArgvTests(Harness):
         for needed in ("--disable multi_agent", "--disable multi_agent_v2", "--disable plugins",
                        'web_search="disabled"', "mcp_servers={}", 'approval_policy="never"'):
             self.assertIn(needed, joined)
-        self.assertEqual(env["CODEX_HOME"], "/tmp/qhome")
+        self.assertNotIn("CODEX_HOME", env)
 
     def test_subagent_spawning_is_disabled_by_config(self):
         # `[agents].enabled = false` is the documented switch (codex 0.172.0 binary: "`[agents].enabled = false`
@@ -203,8 +202,9 @@ class CodexArgvTests(Harness):
         # No model call, no network: only validates the configuration the adapter passes (--print-startup-config).
         home = os.path.join(self.tmp, "chome")
         os.makedirs(home)
-        spec = spec_for("write", scratch_home=home)
+        spec = spec_for("write")
         argv, env = codex.Adapter().argv_env(spec)
+        env = dict(env, CODEX_HOME=home)
         i = argv.index("--listen")
         cmd = argv[:i] + argv[i + 2:] + ["--print-startup-config"]
         r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -262,7 +262,7 @@ class CodexArgvTests(Harness):
         self.assertEqual((c.env_var, c.default_dir, c.files, tuple(c.api_env)), ("CODEX_HOME", "~/.codex", ("auth.json",), ()))
         cap = a.capabilities()
         self.assertTrue(cap["interrupt"] and cap["usage"] and cap["structured_errors"])
-        self.assertFalse(cap["resume"], "resume stays off until the core persists the scratch CODEX_HOME")
+        self.assertTrue(cap["resume"], "host CODEX_HOME keeps the thread; this is not task reconcile")
         self.assertEqual(a.tool_restriction("read"), "enforced")
         self.assertEqual(a.tool_restriction("write"), "enforced")
         self.assertEqual(a.tool_restriction("other"), "none")
@@ -348,7 +348,7 @@ class CodexDriveTests(CodexHarness):
         self.assertEqual((start["sandbox"], start["approvalPolicy"], start["cwd"], start["model"]),
                          ("read-only", "never", "/work", "gpt-x"))
         turn = [m for m in sent if m.get("method") == "turn/start"][0]["params"]
-        self.assertEqual(turn["sandboxPolicy"], {"type": "readOnly", "networkAccess": False})
+        self.assertEqual(turn["sandboxPolicy"], {"type": "readOnly", "networkAccess": True})
         self.assertEqual(turn["approvalPolicy"], "never")
         self.assertEqual(turn["threadId"], THREAD)
         self.assertEqual((turn["effort"], turn["model"]), ("high", "gpt-x"))
@@ -373,7 +373,7 @@ class CodexDriveTests(CodexHarness):
         start = [m for m in sent if m.get("method") == "thread/start"][0]["params"]
         self.assertEqual((start["sandbox"], start["approvalPolicy"]), ("workspace-write", "never"))
         turn = [m for m in sent if m.get("method") == "turn/start"][0]["params"]
-        self.assertEqual(turn["sandboxPolicy"], {"type": "workspaceWrite", "networkAccess": False, "writableRoots": ["/work"]})
+        self.assertEqual(turn["sandboxPolicy"], {"type": "workspaceWrite", "networkAccess": True, "writableRoots": ["/work"]})
         self.assertEqual(turn["approvalPolicy"], "never")
         self.assertNotIn("effort", turn)
         self.assertEqual([e["text"] for e in em.of("text")], ["wrote it"], "completed message with no deltas is emitted once")
@@ -483,18 +483,23 @@ class CodexDriveTests(CodexHarness):
         self.assertEqual(em.of("session.started"), [], "no session may be announced under a rejected policy")
         return res, em
 
-    def test_writable_roots_must_be_the_worktree_and_allowed_scratch_only(self):
-        for scenario in ("write_roots_extra", "write_roots_traversal"):
+    def test_writable_roots_must_be_the_worktree_only(self):
+        for scenario in ("write_roots_extra", "write_roots_traversal", "write_roots_scratch"):
             self.assert_refused(scenario, "write", cwd="/work")
         self.assert_refused("write_network", "write", cwd="/work")
         self.assert_refused("write_cwd_other", "write", cwd="/work")
-        # the worktree itself, an allowed scratch home, and the implicit (empty) shape are all fine
-        for scenario in ("write_ok", "write_roots_scratch", "write_roots_implicit", "write_roots_missing"):
+        for scenario in ("write_ok", "write_roots_implicit", "write_roots_missing"):
             res, em, sent, _, _ = self.run_codex(scenario, "write", cwd="/work")
             self.assertEqual(res["status"], "completed", scenario)
             self.assertEqual(em.of("error"), [], scenario)
-        # a scratch root that is NOT this session's scratch home is refused
-        self.assert_refused("write_roots_scratch", "write", cwd="/work", scratch_home="/tmp/other-home")
+
+    def test_bypass_requests_danger_full_access_and_network(self):
+        res, em, sent, _, _ = self.run_codex("bypass_ok", permissions="bypass")
+        self.assertEqual(res["status"], "completed", em.of("error"))
+        start = [m for m in sent if m.get("method") == "thread/start"][0]["params"]
+        turn = [m for m in sent if m.get("method") == "turn/start"][0]["params"]
+        self.assertEqual(start["sandbox"], "danger-full-access")
+        self.assertEqual(turn["sandboxPolicy"], {"type": "dangerFullAccess", "networkAccess": True})
 
     def test_read_role_must_report_no_writable_roots(self):
         self.assert_refused("read_roots")
@@ -526,47 +531,6 @@ class CodexDriveTests(CodexHarness):
         self.assertEqual(self.methods(sent), ["initialize", "initialized", "thread/resume", "turn/start"])
         p = [m for m in sent if m.get("method") == "thread/resume"][0]["params"]
         self.assertEqual((p["threadId"], p["sandbox"], p["approvalPolicy"]), (THREAD, "read-only", "never"))
-
-
-class CodexSandboxIntegration(Harness):
-    """The adapter's argv must start under the real runtime sandbox (resolved binary path, no HOME access)."""
-
-    @unittest.skipUnless(policy.check()["ok"], "bubblewrap unavailable or unusable")
-    def test_handshake_through_bwrap_with_resolved_binary(self):
-        if not os.access("/var/tmp", os.W_OK):
-            self.skipTest("needs a writable /var/tmp (the sandbox replaces /tmp)")
-        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="qrt-adapters-", dir="/var/tmp"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.bin = os.path.join(self.tmp, "bin")
-        os.makedirs(self.bin)
-        cwd = os.path.join(self.tmp, "cwd")
-        home = os.path.join(self.tmp, "home")
-        os.makedirs(cwd)
-        os.makedirs(home)
-        server = os.path.join(self.tmp, "fake_server.py")  # the checkout may sit under a masked HOME
-        scenario = os.path.join(self.tmp, "read_ok.json")
-        shutil.copy(os.path.join(FIX, "codex", "fake_server.py"), server)
-        shutil.copy(os.path.join(FIX, "codex", "read_ok.json"), scenario)
-        target = os.path.join(self.tmp, "codex-real")
-        with open(target, "w") as f:
-            f.write("#!/bin/sh\nexec %s -I -B %s %s\n" % (sys.executable, server, scenario))
-        os.chmod(target, 0o755)
-        os.symlink(target, os.path.join(self.bin, "codex"))
-        a = codex.Adapter()
-        sp = spec_for("read", cwd=cwd, scratch_home=policy.SCRATCH)
-        bw = policy.find_bwrap()
-        with self.env():
-            argv, aenv = a.argv_env(sp)
-            env = policy.clean_env(a.credential_spec(), aenv)
-            expose = policy.exposure(argv, a.readonly_paths(), policy.masked_dirs(), env.get("PATH"))
-            full = policy.sandbox_argv("read", cwd, bw, None, home, None, expose) + argv
-        proc = subprocess.Popen(full, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
-                                cwd=cwd, universal_newlines=True, encoding="utf-8", bufsize=1, start_new_session=True)
-        self.procs.append(proc)
-        emit = Emit()
-        res = self.run_drive(a, proc, spec_for("read", cwd=cwd), emit)
-        self.assertIsNotNone(res, proc.stderr.read() if proc.poll() is not None else "no result")
-        self.assertEqual((res["status"], res["result_text"]), ("completed", "FINAL ANSWER"))
 
 
 # ------------------------------------------------------------------------------------------------- agy
@@ -615,6 +579,11 @@ class AgyArgvTests(Harness):
                 for bad in FORBIDDEN_FLAGS:
                     self.assertNotIn(bad, a.lower())
 
+    def test_bypass_adds_the_permission_flag_and_keeps_the_mode(self):
+        argv, _ = self.argv("write", permissions="bypass")
+        self.assertIn("--dangerously-skip-permissions", argv)
+        self.assertEqual(argv[argv.index("--mode") + 1], "accept-edits")
+
     def test_settings_are_advisory_deny_rules_and_provider_follows_key(self):
         argv, _ = self.argv("read", env={"GEMINI_API_KEY": "k"})
         s = json.loads(argv[argv.index("--settings") + 1])
@@ -659,7 +628,7 @@ class AgyArgvTests(Harness):
         self.assertEqual((c.files, tuple(c.api_env), c.default_dir), ((), ("GEMINI_API_KEY",), None))
         cap = a.capabilities()
         self.assertTrue(cap["interrupt"] and cap["usage"])
-        self.assertFalse(cap["resume"])
+        self.assertTrue(cap["resume"])
         self.assertIn("unverified", agy.__doc__.lower(), "protocol assumptions must stay documented")
 
     def test_probe(self):

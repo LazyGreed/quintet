@@ -46,6 +46,12 @@ for line in req["prompt"].splitlines():
         out(k="tool", name="sh", status="ok" if rc == 0 else "exit=%d" % rc)
     elif cmd == "env": out(k="text", text="env %s=%s" % (arg, os.environ.get(arg)))
     elif cmd == "ls": out(k="text", text="ls " + ",".join(sorted(os.listdir(arg))))
+    elif cmd == "read":
+        try:
+            data = open(arg).read()
+        except OSError as e:
+            data = "ERR %s" % e
+        out(k="text", text=data)
     elif cmd == "append":
         path, _, data = arg.partition(" "); open(path, "a").write(data)
     elif cmd == "put":
@@ -63,7 +69,8 @@ class Adapter(base.Adapter):
 
     def capabilities(self):
         return {"resume": True, "steer": False, "interrupt": True, "usage": True,
-                "structured_errors": True, "min_version": None}
+                "structured_errors": True, "min_version": None,
+                "bypass_supported": self.name != "pi"}
 
     def probe(self):
         return {"binary": sys.executable, "version": "fake-1", "auth": "unknown"}
@@ -78,7 +85,7 @@ class Adapter(base.Adapter):
         return "advisory"
 
     def argv_env(self, spec):
-        return [sys.executable, "-I", "-B", "-c", CHILD], {"FAKE_CONFIG_DIR": spec.scratch_home}
+        return [sys.executable, "-I", "-B", "-c", CHILD], {}
 
     def drive(self, proc, spec, emit, cancel_event):
         proc.stdin.write(json.dumps({"prompt": spec.prompt, "resume_id": spec.resume_id}) + "\n")

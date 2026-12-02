@@ -801,7 +801,7 @@ def _continue_dispatch(store, cfg, doc, tstore, tdir, sid):
                                            _build_handoff(doc, sid, stage))
                 supervisor.start_session(
                     store, stage, cfg["agents"][stage], cwd, prompt, stream=sid, timeout=doc["timeout"],
-                    owned=owned, accounts=config.account_dirs(cfg), session_id=sess_id, operation=operation,
+                    owned=owned, session_id=sess_id, operation=operation,
                 )
     except (policy.Blocked, config.ConfigError, OSError, ValueError, RuntimeError) as exc:
         _fail_dispatch(doc, tstore, s, act, str(exc), failure)
@@ -1346,7 +1346,7 @@ def _dispatch_combined(store, cfg, doc, tstore):
             prompt = supervisor_prompt(doc["quintet_root"], "vera", "read", "integration", (),
                                        _build_handoff(doc, None, "combined"))
             supervisor.start_session(store, "vera", cfg["agents"]["vera"], cwd, prompt,
-                                     stream="integration", timeout=doc["timeout"], accounts=config.account_dirs(cfg),
+                                     stream="integration", timeout=doc["timeout"],
                                      session_id=sess, operation=operation)
     except (policy.Blocked, config.ConfigError, OSError, ValueError, RuntimeError) as exc:
         _integration_failure(doc, tstore, str(exc), "combined_dispatch")

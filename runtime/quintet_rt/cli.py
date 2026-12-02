@@ -181,30 +181,29 @@ def _plan(cfg, role, cwd, root):
     adapter = adapters.get(b["harness"])
     from .adapters.base import RunSpec
     spec = RunSpec(role=role, access=access, cwd=cwd, prompt="", model=b["model"], effort=b["effort"],
-                   scratch_home=policy.SCRATCH)
-    argv, aenv = adapter.argv_env(spec)
+                   permissions=b.get("permissions") or "role", account=b.get("account"))
+    try:
+        argv, aenv = adapter.argv_env(spec)
+    except Blocked as e:
+        out["blocked"] = str(e)
+        return out
     cred = adapter.credential_spec()
-    bw = policy.find_bwrap()
+    keys = ["QUINTET_WORKER", "QUINTET_SESSION_DIR"]
+    if b.get("account") and cred.env_var:
+        keys.append(cred.env_var)
+    keys.extend((aenv or {}).keys())
     out.update(binding=b, argv=list(argv), prompt_delivery="adapter protocol (stdin); never argv",
-               env_keys=sorted(policy.clean_env(cred, aenv)),
-               effort_supported=(b["effort"] is None or b["effort"] in adapter.harness_effort_map()),
-               sandbox_argv=None)
-    if bw:
-        private = {"refs": "<private-refs-copy>", "logs": "<private-logs-copy>"} if access == "write" else None
-        try:
-            out["sandbox_argv"] = policy.sandbox_argv(
-                access, cwd, bw, root, "<scratch-home>", policy.git_dirs(cwd),
-                policy.exposure(argv, adapter.readonly_paths(), policy.masked_dirs(),
-                                policy.clean_env(cred, aenv).get("PATH")), private=private,
-                accounts=config.account_dirs(cfg))
-        except Blocked as e:  # a plan explains the refusal instead of failing
-            out["blocked"] = str(e)
+               env="inherits parent environment", env_keys=sorted(set(keys)),
+               permissions=spec.permissions,
+               effort_supported=(b["effort"] is None or b["effort"] in adapter.harness_effort_map()))
     return out
 
 
 def _doctor(project, cfg, srcs, cfg_error):
-    chk = policy.check()
-    ad, matrix = {}, []
+    ad, matrix, warnings = {}, [], []
+    if adapters.fake_enabled():
+        warnings.append("TEST MODE: QUINTET_RT_TESTING and QUINTET_RT_FAKE_ADAPTER are set; every harness is the "
+                        "scripted fake, NOT a real model. Never use this for real work.")
     for h in config.HARNESSES:
         try:
             a = adapters.get(h)
@@ -218,9 +217,13 @@ def _doctor(project, cfg, srcs, cfg_error):
             h = cfg["agents"][role]["harness"]
             row = {"role": role, "harness": h, "route": config.route(cfg, role)}
             if ad[h].get("installed"):
-                row.update(policy.restrictions(config.ACCESS[role], adapters.get(h), chk["ok"]))
+                row.update(policy.restrictions(config.ACCESS[role], adapters.get(h)))
             matrix.append(row)
-    problems = [] if chk["ok"] else ["sandbox: %s" % chk["reason"]]
+            if cfg["agents"][role].get("permissions") == "bypass":
+                caps = ad[h].get("capabilities") or {}
+                if caps.get("bypass_supported") is False:
+                    warnings.append("%s: bypass requested but adapter %s has no permission bypass" % (role, h))
+    problems = []
     if cfg_error:
         problems.append("config: %s" % cfg_error)
     for role in (config.ROLES if cfg else ()):
@@ -233,22 +236,20 @@ def _doctor(project, cfg, srcs, cfg_error):
             problems.append("%s: adapter %s missing (%s)" % (role, h, a.get("reason")))
         elif a.get("probe_error"):
             problems.append("%s: adapter %s probe failed (%s)" % (role, h, a["probe_error"]))
-        elif probe.get("usable") is False:
+        elif not probe.get("binary"):
+            problems.append("%s: adapter %s binary missing" % (role, h))
+        elif probe.get("usable") is False and probe.get("class") != "auth":
             problems.append("%s: adapter %s not usable (%s%s)" % (
                 role, h, probe.get("class") or "unknown", ": " + str(probe["reason"]) if probe.get("reason") else ""))
-    return {"platform": platform.platform(), "python": platform.python_version(), "sandbox": chk,
+    return {"platform": platform.platform(), "python": platform.python_version(),
             "config": {"sources": srcs, "error": cfg_error, "effective": cfg}, "adapters": ad, "matrix": matrix,
-            "dispatch_ready": not problems, "not_ready": problems,
-            "warnings": ["TEST MODE: QUINTET_RT_TESTING and QUINTET_RT_FAKE_ADAPTER are set; every harness is the "
-                         "scripted fake, NOT a real model. Never use this for real work."]
-            if adapters.fake_enabled() else [],
+            "dispatch_ready": not problems, "not_ready": problems, "warnings": warnings,
             "in_worker": policy.guard_marker() is not None}
 
 
 def _doctor_text(r):
     L = ["WARNING: " + w for w in r["warnings"]]
-    L += ["sandbox: %s%s" % ("ok" if r["sandbox"]["ok"] else "BLOCKED", "" if r["sandbox"]["ok"] else " - " + r["sandbox"]["reason"]),
-         "config: %s" % (r["config"]["error"] or ", ".join(r["config"]["sources"]) or "none (native-only)")]
+    L += ["config: %s" % (r["config"]["error"] or ", ".join(r["config"]["sources"]) or "none (native-only)")]
     for h, a in r["adapters"].items():
         L.append("adapter %s: %s" % (h, "installed, probe=%s" % json.dumps(a.get("probe")) if a["installed"] else a["reason"]))
     for m in r["matrix"]:
@@ -271,8 +272,7 @@ def _launch(a, store, cfg, role, cwd, prompt, **kw):
     if config.route(cfg, role) == "native":
         raise UsageError("role %s routes native (same harness as main, no overrides); use the host's native subagent" % role)
     config.guard_cwd(os.path.realpath(a.project or os.getcwd()), cwd, config.ACCESS[role])
-    meta = supervisor.start_session(store, role, cfg["agents"][role], cwd, prompt, timeout=_timeout(a),
-                                    accounts=config.account_dirs(cfg), **kw)
+    meta = supervisor.start_session(store, role, cfg["agents"][role], cwd, prompt, timeout=_timeout(a), **kw)
     return {"session": meta["id"], "status": meta["status"], "role": role, "harness": meta["harness"],
             "route": "runtime"}
 
@@ -288,8 +288,11 @@ def run(a, out):
         except config.ConfigError as e:
             cfg, srcs, err = None, [], str(e)
         r = _doctor(project, cfg, srcs, err)
-        ok = r["dispatch_ready"] if a.strict else r["sandbox"]["ok"]
-        return (r if a.json else _doctor_text(r)), 0 if ok else 3  # 3 = BLOCKED, like dispatch
+        if r["config"].get("error"):
+            code = 3 if a.strict else 0
+        else:
+            code = 0 if (not a.strict or r["dispatch_ready"]) else 3
+        return (r if a.json else _doctor_text(r)), code
     cfg, _ = config.load(project)
     if a.cmd == "plan":
         return _plan(cfg, a.role, _cwd(a.cwd or os.getcwd()), state.state_dir(project)), 0

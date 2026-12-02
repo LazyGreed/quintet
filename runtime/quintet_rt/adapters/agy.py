@@ -2,12 +2,14 @@
 
 Flags checked against `agy --help` (agy 1.5.20): --input-format, --output-format, --model, --effort
 (low|medium|high|xhigh|max), --conversation, --mode (accept-edits|auto|plan), --settings (inline JSON or a path),
---disable-slash-commands. `--dangerously-skip-permissions` is never used. `--sandbox` is deliberately not used.
+--disable-slash-commands. `--dangerously-skip-permissions` is passed only when the binding's permissions is
+bypass. `--sandbox` is deliberately not used: it is not an OS boundary.
 
 Boundaries, stated honestly:
-  * bwrap (the runtime sandbox) is the only enforced boundary. `--mode plan` and `--settings` permission rules
-    are advisory: agy documents no OS-level enforcement for them, so tool_restriction() reports "advisory" and
-    never "enforced". Permission requests that agy cannot resolve are soft-denied by agy in print mode.
+  * there is no OS sandbox. The process has the host filesystem and network. `--mode plan` and `--settings`
+    permission rules remain advisory: agy documents no OS-level enforcement for them, so tool_restriction()
+    reports "advisory" and never "enforced". Permission requests that agy cannot resolve are soft-denied by
+    agy in print mode.
   * the write role runs `--mode accept-edits` (file edits accepted, other tool permissions soft-denied), not
     `--mode auto`, so a felix run under agy may be unable to execute commands; WRITE_MODE can be changed.
 
@@ -23,14 +25,14 @@ model call was made, so every one of these is UNVERIFIED against the binary):
     policy error rather than hanging; RUNNING and unknown statuses are not final;
   * result.error is a string or {"type","message"}; the error class is inferred from that text, so a
     differently worded provider error becomes class "other";
-  * credentials: the Google-account login lives in the OS keyring, which the sandbox hides, so only
-    GEMINI_API_KEY (passed through, with modelProvider "gemini") is usable inside the sandbox. Without it the
+  * credentials: the Google-account login lives in the OS keyring, which this process can reach.
+    GEMINI_API_KEY is still inherited (with modelProvider "gemini") and remains usable. Without a key the
     probe reports auth "unknown" and a run will most likely end with an auth error or no result;
   * auth failures printed only to stderr leave no result event: the session is then reported as crashed (None);
   * there is no documented flag that disables agy sub-agents, MCP servers or plugins; the runtime sets
     QUINTET_WORKER=1 and the prompt header forbids delegation, both advisory. --disable-slash-commands is set;
-  * SIGINT ends the turn with INTERRUPTED (documented); the process group is signalled so the sandboxed agy,
-    not just bwrap, receives it.
+  * SIGINT ends the turn with INTERRUPTED (documented); the process group is signalled so the agy process
+    receives it.
 Anything that is not a recognised JSON object line goes to emit.raw only.
 
 Hardening: probe() enforces MIN_VERSION (1.5.20, the version the flags above were checked against); an older or
@@ -238,10 +240,8 @@ class _Session:
 
 class Adapter(base.Adapter):
     name = "agy"
-    # The scratch home is fresh per session and agy keeps conversations under $HOME, so a stored conversation id
-    # does not exist in a later session until the core persists the scratch home. The --conversation path is
-    # implemented and tested.
-    RESUME_PERSISTED = False
+    # Conversations live in the host home. --conversation continues that native session. It is not task reconcile.
+    RESUME_PERSISTED = True
 
     def capabilities(self):
         return {"resume": self.RESUME_PERSISTED, "steer": False, "interrupt": True, "usage": True,
@@ -270,8 +270,8 @@ class Adapter(base.Adapter):
         return out
 
     def credential_spec(self):
-        # No agy config-dir variable is documented, so the env var below is a harmless placeholder (the runtime
-        # always sets HOME to the scratch home). No credential files are copied.
+        # No agy config-dir variable is documented. The placeholder is not set unless a binding account asks for it.
+        # GEMINI_API_KEY is inherited with the parent environment and redacted from journals.
         return base.CredSpec("QUINTET_AGY_HOME", None, (), ("GEMINI_API_KEY",))
 
     def harness_effort_map(self):
@@ -309,6 +309,8 @@ class Adapter(base.Adapter):
             argv += ["--effort", self.harness_effort_map()[spec.effort]]
         if spec.resume_id:
             argv += ["--conversation", spec.resume_id]
+        if getattr(spec, "permissions", "role") == "bypass":
+            argv.append("--dangerously-skip-permissions")
         return argv, {}
 
     def drive(self, proc, spec, emit, cancel_event):

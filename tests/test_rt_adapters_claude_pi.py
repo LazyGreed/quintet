@@ -29,8 +29,7 @@ HOST_SECRETS = {"ANTHROPIC_API_KEY": "sk-ant-secret", "OPENAI_API_KEY": "sk-open
 
 
 def spec(role="vera", access="read", **kw):
-    d = dict(role=role, access=access, cwd="/work", prompt=PROMPT, session_id="20260101T000000-abc123",
-             scratch_home="/tmp/qhome")
+    d = dict(role=role, access=access, cwd="/work", prompt=PROMPT, session_id="20260101T000000-abc123")
     d.update(kw)
     return base.RunSpec(**d)
 
@@ -162,17 +161,15 @@ class CommonArgvMixin:
                 with self.assertRaises(ValueError):
                     self.a.argv_env(spec(resume_id=bad))
 
-    def test_env_has_no_host_secrets(self):
+    def test_env_inherits_the_host_and_does_not_invent_a_scratch_home(self):
         with mock.patch.dict(os.environ, HOST_SECRETS):
             argv, aenv = self.a.argv_env(spec("felix", "write"))
             env = policy.clean_env(self.a.credential_spec(), aenv)
-        blob = json.dumps([argv, env])
-        for k, v in HOST_SECRETS.items():
-            self.assertNotIn(k, env)
-            self.assertNotIn(v, blob)
+        self.assertNotIn(PROMPT, " ".join(argv))
+        self.assertEqual(env["QUINTET_WORKER"], "1")
+        self.assertEqual(env["HOME"], os.environ["HOME"])
         cred = self.a.credential_spec()
-        self.assertEqual(env["HOME"], policy.SCRATCH)
-        self.assertEqual(env[cred.env_var], policy.SCRATCH)
+        self.assertNotEqual(env.get(cred.env_var), "/tmp/qhome")
         self.assertEqual(cred.api_env, ())
         self.assertNotIn(".json", "".join(a for a in cred.files if "model" in a or "settings" in a))
 
@@ -216,6 +213,12 @@ class ClaudeArgvTests(CommonArgvMixin, unittest.TestCase):
                 self.assertNotIn(bad, flat)
             self.assertNotIn("Agent", self.tools(argv))
 
+    def test_bypass_adds_the_permission_flag_and_keeps_the_tool_policy(self):
+        argv, _ = self.a.argv_env(spec(permissions="bypass"))
+        self.assertIn("--dangerously-skip-permissions", argv)
+        self.assertEqual(flag_value(argv, "--permission-mode"), "dontAsk")
+        self.assertEqual(self.tools(argv), list(self.read_tools))
+
     def test_new_session_uses_stable_uuid_resume_uses_native_id(self):
         argv, _ = self.a.argv_env(spec())
         import uuid
@@ -237,7 +240,7 @@ class ClaudeArgvTests(CommonArgvMixin, unittest.TestCase):
         c = self.a.credential_spec()
         self.assertEqual((c.env_var, c.files), ("CLAUDE_CONFIG_DIR", (".credentials.json",)))
         caps = self.a.capabilities()
-        self.assertFalse(caps["resume"])  # honest: scratch home does not carry the transcript forward
+        self.assertTrue(caps["resume"])  # host config dir keeps the transcript; this is not task reconcile
         self.assertTrue(caps["usage"] and caps["structured_errors"])
 
 
@@ -277,6 +280,11 @@ class PiArgvTests(CommonArgvMixin, unittest.TestCase):
         self.assertEqual((c.env_var, c.files), ("PI_CODING_AGENT_DIR", ("auth.json",)))
         caps = self.a.capabilities()
         self.assertTrue(caps["steer"])
+        self.assertTrue(caps["resume"])
+        self.assertFalse(caps["bypass_supported"])
+        argv, _ = self.a.argv_env(spec(permissions="bypass"))
+        self.assertFalse(any("bypass" in a or "dangerously" in a or "skip-permissions" in a for a in argv))
+        self.assertIn("--tools", argv)
 
 
 class ClaudeEventTests(unittest.TestCase):

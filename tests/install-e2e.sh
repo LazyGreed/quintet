@@ -1973,14 +1973,17 @@ grep -Fqx 'user note' "$rt_proj/.quintet/NOTES.txt"
 [[ ! -e "$XDG_DATA_HOME/quintet/runtime/quintet-rt" && ! -e "$XDG_DATA_HOME/quintet/agents" ]]
 grep -Fq 'KEEP' "$tmp/rt-out"
 
-# A BLOCKED doctor does not pass silently: exit 3, config kept, a marker, and a rerun clears it.
+# A BLOCKED doctor does not pass silently: a config error exits 3, keeps the config, writes a marker, and a rerun clears it.
 rt_fresh
-PATH="$tmp/rtblockbin:$rt_base_path" rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
+mkdir -p "$XDG_CONFIG_HOME/quintet"
+printf '{not json\n' > "$XDG_CONFIG_HOME/quintet/runtime.json"
+rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
 [[ "$rt_rc" -eq 3 ]]
 grep -Fq 'RUNTIME BLOCKED' "$tmp/rt-out"
 grep -Fq 'PARTIAL' "$tmp/rt-out"
 assert_absent '^DONE$' "$tmp/rt-out"
 [[ -f "$rt_proj/.quintet/runtime.json" && -f "$XDG_DATA_HOME/quintet/.quintet-runtime-blocked" && ! -e "$rt_proj/.quintet/.quintet-runtime-blocked" ]]
+rm -f "$XDG_CONFIG_HOME/quintet/runtime.json"
 rt_inst --harness claude --scope project --target "$rt_proj" --felix codex
 [[ "$rt_rc" -eq 0 && ! -e "$XDG_DATA_HOME/quintet/.quintet-runtime-blocked" ]]
 grep -Fqx 'DONE' "$tmp/rt-out"

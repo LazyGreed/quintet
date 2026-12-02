@@ -388,7 +388,8 @@ class OrchestratorE2ETests(core.Base):
     def test_routed_dependent_vera_receives_observed_ownership_without_access_to_source(self):
         repo, base = self._init_project_repo()
         consumer = worktrees.create_worktree(repo, self.home, "hidden", "consumer", base)["worktree"]
-        check = ("from pathlib import Path; assert not Path(%r).exists(); "
+        # Host execution can see the consumer worktree; there is no mount hiding it.
+        check = ("from pathlib import Path; assert Path(%r).exists(); "
                  "assert [Path(p).read_text() for p in ('api.txt', 'b.txt', 'c.txt')] == ['api', 'b', 'c']"
                  % consumer)
         task = self._submit_native_task(repo, base, [
