@@ -142,12 +142,12 @@ directory holding `agents/<role>.md`).
 | `plan ROLE [--cwd DIR] [--json]` | Prints route and access, plus adapter arguments, permission mode and relevant environment variable names for a routed role. |
 | `dispatch ROLE --cwd DIR --brief FILE [--stream ID] [--owned PATH ...] [--timeout SEC]` | Starts a session and returns at once with its id. `--brief -` reads stdin. `--owned` may repeat and takes path patterns. Felix needs at least one non-empty pattern (`**` claims the whole worktree). The paths go into the prompt and into an ownership claim that blocks an overlapping dispatch (see below). `--timeout` defaults to 3600 and must be positive and finite. |
 | `wait ID... [--any \| --all] [--timeout SEC]` | Blocks on local state until the sessions finish. The default is all. |
-| `status [ID...]` | Session summaries (all sessions in this project's state directory if no id). Reconciles first. |
+| `status [ID...]` | Reconciles and summarizes the requested sessions, or all sessions in this project's state directory if no IDs are supplied. |
 | `events ID [--after SEQ] [--follow]` | Prints normalized events as JSON lines. `--follow` waits until the session finishes. |
 | `result ID` | Final status, `result_text`, native session id, error and usage events of a finished session. |
 | `cancel ID` | Requests cancellation. Prints `requested` or `already_finished`. |
 | `resume ID --brief FILE [--timeout SEC]` | Starts a new runtime record continuing the finished session's stored native ID with the same harness and working directory. See [Direct session continuation](#direct-session-continuation). |
-| `reconcile` | Checks sessions whose supervisor has disappeared, cleans up identifiable orphan harnesses and lists the sessions it updates. |
+| `reconcile` | Checks sessions whose supervisor has disappeared, attempts orphan cleanup and reports updates and recovery blockers by session. |
 
 The brief is read from a file (or stdin), never passed on argv. The worker prompt is
 the role profile plus a header (role, access, stream, owned paths and a no-delegation
@@ -240,11 +240,13 @@ state before retrying a blocked stream.
   serialized by `dispatch.guard` in the same directory. A dispatch whose `--owned`
   patterns overlap (glob-aware) the claim of another active write session on the same
   repository exits 3, even when the sessions use different state directories.
-- A starting session without a recorded supervisor, or a claim without a readable
-  session record, counts as active for 30 s. Dispatch checks orphan cleanup and the
-  prior worktree lease before reclaiming overlapping paths. An orphan with a live
-  child PID but no recorded process identity, or a surviving group without a
-  verifiable leader, may require operator cleanup. See [Crash and reconcile](../docs/runtime-architecture.md#cancel-timeout-crash-and-reconcile).
+- A missing session record or a session without a recorded supervisor can receive
+  a 30 s startup grace period. Unreadable or invalid claim or session records block
+  reclamation even after that period.
+- Dispatch retains stale overlapping claims until orphan cleanup and the prior
+  worktree lease check succeed. If automatic cleanup is blocked while an orphan is
+  still alive, identify and stop the surviving processes before retrying. See
+  [Crash and reconcile](../docs/runtime-architecture.md#cancel-timeout-crash-and-reconcile).
 - `--owned` is checked only at dispatch. Inside a session it is a prompt instruction,
   and the ownership gates check the result.
 

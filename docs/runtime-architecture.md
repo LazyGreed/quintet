@@ -143,11 +143,11 @@ repository, not per state directory.
   sessions on the same repository by a conservative glob-aware overlap test
   (`policy.owned_overlap`). An overlap is `BLOCKED`.
 - A claim counts as active while its session is non-terminal with a live supervisor.
-  A claim whose session record is missing or unreadable, or whose session has no
-  supervisor yet, counts as active for 30 s (`ACTIVE_GRACE`), so the check fails
-  closed.
-- Before pruning a stale overlapping claim, dispatch checks orphan cleanup and
-  the prior worktree lease.
+  A missing session record or a session without a recorded supervisor can receive
+  a 30 s startup grace period (`ACTIVE_GRACE`). Unreadable or invalid claim or
+  session records block reclamation even after that period.
+- Dispatch retains stale overlapping claims until orphan cleanup and the prior
+  worktree lease check succeed.
 
 `--owned` coordinates dispatches. The prompt declares scope and the ownership gates
 check changes afterward.
@@ -250,9 +250,9 @@ From each adapter's `capabilities()` and `tool_restriction()` at the time of wri
 2. **Supervisor.** Build adapter arguments and the host environment, set status
    `running` and start the harness. Run `adapter.drive` in a thread and journal
    normalized events and raw output. Watch for cancellation and timeout.
-3. **Finish.** Sweep the harness process group, record the terminal event and set
-   the final status. A recorded timeout or cancellation takes precedence over a late
-   adapter verdict.
+3. **Finish.** Keep the child process identity pinned through process group shutdown,
+   then record the terminal event and set the final status. A recorded timeout or
+   cancellation takes precedence over a late adapter verdict.
 
 ## Cancel, timeout, crash and reconcile
 
@@ -267,16 +267,17 @@ From each adapter's `capabilities()` and `tool_restriction()` at the time of wri
 - **Timeout.** `--timeout` (default 3600 s, positive and finite, so `0` is rejected)
   starts the same sequence with status `timeout`.
 - **Crash.** `status`, `wait`, `result` and `reconcile` detect supervisor loss using
-  its PID and start-time token (from `/proc` or `ps`). Before updating the session,
-  the runtime stops an orphaned harness group when it can verify its leader. A live
-  child PID without a recorded identity or a surviving group without a verifiable
-  leader can block reconciliation and overlapping dispatches until the operator
-  resolves it. After cleanup, the runtime writes `crashed` with an `error` of class
-  `crash`, or uses the recorded status if the journal already ends with
-  `session.finished`. A session without a recorded supervisor gets a 30 s startup
-  grace period.
-- **Reconcile.** `reconcile` applies that check to every session in the state
-  directory and lists the sessions it changed. The [recursion guard](runtime-security.md#workflow-guards)
+  its PID and start-time token (from `/proc` or `ps`). Automatic termination of an
+  orphaned harness group requires a live leader that matches its recorded process
+  identity and Linux process-group pidfd support exposed through Python. The runtime
+  detects that support at run time and skips numeric process-group signals during
+  orphan recovery. If automatic cleanup cannot stop the orphan, identify and stop
+  the surviving processes before retrying. Once no live orphan remains, the runtime
+  can reconcile the session, for example by restoring the status from an existing
+  `session.finished` event or recording `crashed` with an `error` of class `crash`.
+- **Reconcile.** `status` checks only the requested sessions when given IDs.
+  `reconcile` checks every session in the state directory and reports the sessions
+  it changed and any recovery blockers by session. The [recursion guard](runtime-security.md#workflow-guards)
   covers this command and explicit runtime mutations such as `task step`.
 
 ## Error classes
