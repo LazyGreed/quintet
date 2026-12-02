@@ -35,8 +35,9 @@ claim and link here for the detail. Label meanings are in
 ## Host and revisions
 
 All observations come from one development host: Linux, Python 3.14.10, with
-`bwrap` available. All checks were observed on 2026-11-30; the superseded benchmark
-sample below is dated 2026-11-29. They are dated samples, not guarantees for other
+`bwrap` available. Checks were observed on 2026-11-30 unless another date is given.
+The current Antigravity rules file size sample is dated 2026-12-02, and the
+superseded benchmark sample below is dated 2026-11-29. They are dated samples, not guarantees for other
 hosts or harness versions.
 
 The runtime was built in separate checkouts and then integrated. The ids below
@@ -122,15 +123,33 @@ A native-only Antigravity install wrote no `.quintet*` files and no
 
 ### Antigravity rules file size
 
-Global scope, workflow `v2`, s3 installer, 2026-11-30. The limit is 24,000 bytes.
+Observed on 2026-12-02 by the coordinator on the same host, with the installer at
+commit `5edbf79`: `./install.sh --no-tui --harness antigravity --scope global
+--workflow v2`, with scratch `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and
+`PI_CODING_AGENT_DIR` under `/tmp`. The measured file is
+`~/.gemini/config/plugins/quintet/rules/AGENTS.md`. The limit is 24,000 bytes.
+
+| Install | Bytes | Margin | Exit |
+| --- | --- | --- | --- |
+| Native only (the same with `--no-web`) | 18,316 | 5,684 | 0 |
+| `--coordinator agy --felix pi --vera codex` | 13,361 | 10,639 | 0 |
+
+The routed install is now smaller than the native one because it uses the shorter
+routed contract (routed `v3`, see [ADR 0008](adr/0008-v2-low-ceremony.md)).
+`tests/install-e2e.sh` at `6c85dd9` corroborates both sizes: it printed
+`RULE_BYTES agy native_v2=18316 routed_v3=13361` (project scope, routed case
+`--felix codex --vera pi --iris claude --nora codex`).
+
+These numbers are a dated sample. Another configuration, a longer data path or a
+longer personality can exceed the limit.
+
+**Superseded earlier sample.** Global scope, workflow `v2`, s3 installer,
+2026-11-30. It predates the current sample and no longer describes the margin.
 
 | Install | Bytes | Margin |
 | --- | --- | --- |
 | Native only | 23,848 | 152 |
 | `--coordinator agy --felix pi --vera codex` (adds the routing section) | 23,990 | 10 |
-
-These numbers are a dated sample. Another configuration, a longer data path or a
-longer personality can exceed the limit.
 
 ## Not run or blocked
 

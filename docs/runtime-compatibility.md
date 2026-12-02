@@ -227,10 +227,11 @@ harnesses have hard limits.
 | Antigravity | 24,000 bytes for `rules/AGENTS.md` (`agy_rule_max_bytes`) | The installer refuses a larger file. The coordinator's routing section counts toward it. |
 | Codex | 32,768 bytes for `AGENTS.md` (`codex_agents_max_bytes`) | The installer checks the default budget. |
 
-> [!WARNING]
-> The margin can be small. In one dated sample, a native-only Antigravity install had
-> 152 bytes of margin and a routed install (`--coordinator agy --felix pi --vera codex`)
-> had 10. See [Status and evidence](status.md#antigravity-rules-file-size).
+> [!NOTE]
+> The margin depends on configuration. In a sample dated 2026-12-02, a native-only
+> Antigravity install had 5,684 bytes of margin and a routed install
+> (`--coordinator agy --felix pi --vera codex`) had 10,639. See
+> [Status and evidence](status.md#antigravity-rules-file-size).
 
 The routing section length depends on your choices and on the launcher path (shown
 with `~` only under `HOME`). The base text depends on the workflow. Another

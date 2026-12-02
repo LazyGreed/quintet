@@ -35,9 +35,9 @@ combinations. Every one validates and routes.
 - Adding a model or effort override to a role on the main harness also moves
   it to the runtime, with the sandbox and its limits.
 - The coordinator's instruction file gets a short `## Runtime` section only
-  when routing is active. The Antigravity rules budget (24,000 bytes) has a
-  10-byte margin in the observed case; see
-  [compatibility](../runtime-compatibility.md).
+  when routing is active. It counts toward the Antigravity rules budget (24,000
+  bytes). The routed install had a 10-byte margin in the superseded 2026-11-30
+  sample; see [compatibility](../runtime-compatibility.md) for the current sample.
 
 ## Alternatives considered
 
