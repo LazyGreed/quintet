@@ -156,10 +156,11 @@ installer does these steps:
 A project-scope install writes nothing runtime-related under `PROJECT/` except
 `.quintet/runtime.json`, so a write-role worker cannot change code the coordinator
 later runs. The runtime paths come from `XDG_DATA_HOME` or `HOME` (absolute, else
-exit 2). All-native choices write nothing runtime-related and never read `HOME` or
-the XDG variables for the runtime, so a missing or relative `HOME` does not break
-them. A native-only Antigravity install wrote no `.quintet*` files and no
-`runtime.json` (`observed`, see [Status and evidence](status.md#installer-run)).
+exit 2). All-native choices without `--with-runtime` write nothing runtime-related
+and never read `HOME` or the XDG variables for the runtime, so a missing or relative
+`HOME` does not break them. A native-only Antigravity install wrote no
+`.quintet*` files and no `runtime.json` (`observed`, see
+[Status and evidence](status.md#installer-run)).
 
 An existing `runtime.json` is kept unchanged ("KEEP ... existing runtime.json
 unchanged") when the run gives no routing option at all, for example a plain
