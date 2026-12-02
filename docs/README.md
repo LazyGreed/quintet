@@ -53,7 +53,7 @@ The runtime is optional. Native-only installs do not use it.
 
 | Page | Use it to |
 | --- | --- |
-| [Decision records](adr/README.md) | Read why the runtime is built the way it is. Includes the template and status table. |
+| [Decision records](adr/README.md) | Read why the runtime and Workflow v2 are built the way they are. Includes the template and status table. |
 
 ## Reference
 

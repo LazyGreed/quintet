@@ -1,14 +1,15 @@
 # Decision records
 
 This page explains Quintet's architecture decision records (ADRs), for readers who want
-to know why the heterogeneous runtime is built the way it is.
+to know why the heterogeneous runtime and Workflow v2 are built the way they are.
 
 > [!NOTE]
 > **TL;DR**
 >
-> - Each record is one page: a Status and Date table, then Context, Decision,
->   Consequences and Alternatives considered.
-> - All seven records describe the optional runtime (`quintet-rt`) and are accepted.
+> - Each record is one page: a Status, Date, Area and Index table, then Context,
+>   Decision, Consequences and Alternatives considered.
+> - All eight records are accepted. Records 0001-0007 describe the optional runtime
+>   (`quintet-rt`). Record 0008 covers Workflow v2.
 > - Dates are the day the record was first committed to the repository.
 
 ## Index
@@ -22,6 +23,7 @@ to know why the heterogeneous runtime is built the way it is.
 | [0005](0005-agy-api-key-only.md) | Antigravity CLI inside the sandbox authenticates with an API key only | Accepted, 2026-11-29 |
 | [0006](0006-routing-rule-and-compatibility.md) | A role uses the runtime only when it differs from the coordinator | Accepted, 2026-11-29 |
 | [0007](0007-recursion-guard.md) | Recursion guard: `QUINTET_WORKER` and `QUINTET_SESSION_DIR` | Accepted, 2026-11-29 |
+| [0008](0008-v2-low-ceremony.md) | Low-ceremony adaptive Workflow v2 | Accepted, 2026-12-01 |
 
 ## Statuses
 
