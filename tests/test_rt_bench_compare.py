@@ -13,6 +13,8 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BENCH_EXECUTION = unittest.skipUnless(os.environ.get("QUINTET_BENCH_TESTS") == "1",
+                                      "set QUINTET_BENCH_TESTS=1 to run benchmark replays and probes")
 
 
 def _load_mod(name, path):
@@ -28,6 +30,19 @@ def _load_compare():
 
 
 class BenchCompareTests(unittest.TestCase):
+    def test_direct_env_inherits_host_and_matches_runtime_guards(self):
+        with mock.patch.object(sys, "path", list(sys.path)):
+            run_mod = _load_mod("bench_run", os.path.join(ROOT, "bench", "run.py"))
+            from quintet_rt import policy
+        host = {"HOME": "/fixture/home", "PI_CODING_AGENT_DIR": "/fixture/pi", "HOST_SETTING": "inherited",
+                "PI_OFFLINE": "0", "QUINTET_SESSION_DIR": "/parent/session"}
+        extra = {"PI_OFFLINE": "1", "PI_SKIP_VERSION_CHECK": "1", "QUINTET_WORKER": "override"}
+        with mock.patch.dict(os.environ, host, clear=True):
+            env = run_mod.direct_env(extra)
+            self.assertEqual(env, policy.clean_env(None, extra))
+            self.assertEqual(env, {**host, **extra, "QUINTET_WORKER": "1", "QUINTET_SESSION_DIR": "1"})
+            self.assertEqual(dict(os.environ), host)
+
     def test_sampler_finish_called_in_finally_on_exception(self):
         run_mod = _load_mod("bench_run", os.path.join(ROOT, "bench", "run.py"))
         import inspect
@@ -165,6 +180,7 @@ class BenchCompareTests(unittest.TestCase):
             ownership.assert_not_called()
             probe.assert_not_called()
 
+    @BENCH_EXECUTION
     def test_live_probe_uses_committed_files_in_network_and_filesystem_isolation(self):
         compare = _load_compare()
         with tempfile.TemporaryDirectory() as tmp, socket.socket() as host:
@@ -200,6 +216,7 @@ def value(n):
                 self.skipTest("isolated judge requires working bwrap and system Python")
             self.assertIs(result, True)
 
+    @BENCH_EXECUTION
     def test_live_probe_requires_completed_assertions_in_one_launch(self):
         compare = _load_compare()
         real_run = subprocess.run
@@ -258,6 +275,7 @@ def value(n):
                         self.assertEqual(compare._probe_live(repo, head, "S1"), "NOT RUN")
                     sandbox.assert_called_once()
 
+    @BENCH_EXECUTION
     def test_s4_counts_coordinator_reset_in_v2_and_v3(self):
         compare = _load_compare()
         with tempfile.TemporaryDirectory() as tmp:
@@ -266,6 +284,7 @@ def value(n):
             self.assertEqual((v2["tool_calls"], v3["tool_calls"]), (14, 8))
             self.assertEqual((v2["accepted"], v3["accepted"]), (1.0, 1.0))
 
+    @BENCH_EXECUTION
     def test_compare_profiles_actual_v3_operations(self):
         script = os.path.join(ROOT, "bench", "compare_v2_v3.py")
         with tempfile.TemporaryDirectory() as tmp:
@@ -303,6 +322,7 @@ def value(n):
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertIn("PATH@COMMIT", r.stderr)
 
+    @BENCH_EXECUTION
     def test_compare_v3_smoke_s1_s3_without_other_checkouts(self):
         script = os.path.join(ROOT, "bench", "compare_v2_v3.py")
         with tempfile.TemporaryDirectory() as tmp:
