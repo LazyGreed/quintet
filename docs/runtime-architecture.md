@@ -124,8 +124,8 @@ the working directory (both per state directory and per repository under
 `<git common dir>/quintet-rt/leases/`, keyed by canonical git common dir plus
 worktree realpath, so different `QUINTET_STATE_DIR` values cannot bypass it) and
 on role plus `--stream`. A second dispatch that hits a held lease exits 3. The
-supervisor inherits the lease file descriptors, so a dead supervisor releases
-them.
+supervisor and harness inherit the lease file descriptors, so an orphaned harness
+can keep a lease held after the supervisor exits.
 
 ### Ownership claims
 
@@ -146,7 +146,8 @@ repository, not per state directory.
   A claim whose session record is missing or unreadable, or whose session has no
   supervisor yet, counts as active for 30 s (`ACTIVE_GRACE`), so the check fails
   closed.
-- Claims of finished or dead sessions are pruned at the next dispatch.
+- Before pruning a stale overlapping claim, dispatch checks orphan cleanup and
+  the prior worktree lease.
 
 `--owned` coordinates dispatches. The prompt declares scope and the ownership gates
 check changes afterward.
@@ -199,9 +200,10 @@ core never parses harness output.
 | Antigravity CLI | `agy --input-format stream-json --output-format stream-json` | One `user` event line on stdin | SIGINT to the harness process group |
 
 - **Codex:** the adapter always answers approval and elicitation requests with a
-  denial, uses `approvalPolicy "never"`, and checks the policy echoed by `thread/start`
-  or `thread/resume`. Role mode requests `workspace-write` for Felix and `read-only`
-  for other roles. Bypass requests `danger-full-access`.
+  denial and uses `approvalPolicy "never"`. It checks the policy, sandbox type and
+  required `cwd` in the `thread/start` or `thread/resume` reply. Role mode requests
+  `workspace-write` for Felix and `read-only` for other roles, with network access
+  requested in `turn/start`. Bypass requests `danger-full-access`.
 - **Antigravity:** the `stream-json` message shapes were taken from vendor
   documentation and were not checked against the binary (`unverified`).
 
@@ -264,11 +266,15 @@ From each adapter's `capabilities()` and `tool_restriction()` at the time of wri
   during the grace period.
 - **Timeout.** `--timeout` (default 3600 s, positive and finite, so `0` is rejected)
   starts the same sequence with status `timeout`.
-- **Crash.** If the supervisor dies, nothing writes a terminal state. Its pid and
-  start-time token (from `/proc` or `ps`) no longer match. `status`, `wait`, `result` and `reconcile`
-  check this and write `crashed` with an `error` of class `crash`. If the journal
-  already ends with `session.finished`, the recorded status is used instead. A session
-  whose supervisor has not been recorded within 30 s of creation is not judged yet.
+- **Crash.** `status`, `wait`, `result` and `reconcile` detect supervisor loss using
+  its PID and start-time token (from `/proc` or `ps`). Before updating the session,
+  the runtime stops an orphaned harness group when it can verify its leader. A live
+  child PID without a recorded identity or a surviving group without a verifiable
+  leader can block reconciliation and overlapping dispatches until the operator
+  resolves it. After cleanup, the runtime writes `crashed` with an `error` of class
+  `crash`, or uses the recorded status if the journal already ends with
+  `session.finished`. A session without a recorded supervisor gets a 30 s startup
+  grace period.
 - **Reconcile.** `reconcile` applies that check to every session in the state
   directory and lists the sessions it changed. The [recursion guard](runtime-security.md#workflow-guards)
   covers this command and explicit runtime mutations such as `task step`.
