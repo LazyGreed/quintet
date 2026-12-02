@@ -310,12 +310,13 @@ class ClaudeEventTests(unittest.TestCase):
         self.assertNotIn("session.finished", kinds)
 
     def test_prompt_goes_over_stdin_and_stdin_closed_after_result(self):
-        proc, em, res = run_fixture(self.a, "claude", "success_tools.synthetic.jsonl")
+        proc, _, res = run_fixture(self.a, "claude", "success_tools.synthetic.jsonl")
         (rec,) = proc.stdin.records()
         self.assertEqual(rec["type"], "user")
         self.assertEqual(rec["message"]["content"][0]["text"], PROMPT)
         self.assertTrue(proc.stdin.closed)  # claude would otherwise wait for more input forever
-        self.assertTrue(proc.waited)
+        self.assertEqual((res["status"], res["result_text"]), ("completed", "All done."))
+        self.assertFalse(proc.waited, "the supervisor owns wait()")
 
     def test_real_recorded_auth_failure(self):
         _, em, res = run_fixture(self.a, "claude", "auth_failure.real.jsonl")
@@ -442,12 +443,13 @@ class PiEventTests(unittest.TestCase):
         self.assertEqual(len(em.raws), len(proc.stdout))
 
     def test_prompt_is_rpc_command_not_argv_and_stdin_closed_after_settle(self):
-        proc, em, res = run_fixture(self.a, "pi", "success.synthetic.jsonl")
+        proc, _, res = run_fixture(self.a, "pi", "success.synthetic.jsonl")
         prompt, state = proc.stdin.records()
         self.assertEqual((prompt["type"], prompt["message"]), ("prompt", PROMPT))
         self.assertEqual(state["type"], "get_state")
         self.assertTrue(proc.stdin.closed)  # stdin EOF is pi's orderly shutdown
-        self.assertTrue(proc.waited)
+        self.assertEqual((res["status"], res["result_text"]), ("completed", "All done."))
+        self.assertFalse(proc.waited, "the supervisor owns wait()")
 
     def test_agent_end_is_not_terminal_until_settled(self):
         proc, em, res = run_fixture(self.a, "pi", "retry_then_ok.synthetic.jsonl")
