@@ -31,7 +31,6 @@ benchmark, for contributors and operators who spend their own provider quota.
   - [Samples](#samples)
 - [Matched Pi route benchmark](#matched-pi-route-benchmark)
 - [Personality evaluation](#personality-evaluation)
-- [macOS CI scope](#macos-ci-scope)
 - [Limits](#limits)
 - [Related](#related)
 
@@ -426,12 +425,6 @@ python3 -B tests/personality-eval.py score "$PERSONALITY_BLIND" "$GRADES"
 
 `collect-live` is `NOT RUN` without `QUINTET_LIVE=1`. Offline tests cover plan
 pinning, blinding and scoring. No live personality transcripts are stored here.
-
-## macOS CI scope
-
-The `macos-runtime` job runs portable runtime unit classes and the real
-`quintet-rt doctor --json` launcher. It does not claim process-group, `/proc`,
-lease or live-provider coverage. Those remain Linux or opt-in checks.
 
 ## Limits
 
