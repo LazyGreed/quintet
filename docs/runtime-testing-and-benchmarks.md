@@ -29,6 +29,9 @@ benchmark, for contributors and operators who spend their own provider quota.
   - [Method](#method)
   - [Columns](#columns)
   - [Samples](#samples)
+- [Matched Pi route benchmark](#matched-pi-route-benchmark)
+- [Personality evaluation](#personality-evaluation)
+- [macOS CI scope](#macos-ci-scope)
 - [Limits](#limits)
 - [Related](#related)
 
@@ -376,6 +379,59 @@ per process, so it is an upper bound.
 The only live sample is superseded. Live latency and overhead for trusted-host
 execution remain unmeasured. Detail is in
 [Status and evidence](status.md#superseded-benchmark-sample).
+
+## Matched Pi route benchmark
+
+`bench/pi_route_bench.py` compares three Pi arms from one pinned source: direct,
+native coordinator plus worker, and routed coordinator plus runtime worker. It
+requires `QUINTET_LIVE=1` and records one ledger entry per Pi session. A continued
+turn or a worker turn inside an existing session is a provider call, not another
+session slot. One repeat uses five session slots: direct 1, native coordinator 1,
+native worker inside that session, routed coordinator 1, and routed worker 1.
+The default cap remains 24. Set `QUINTET_LIVE_LEDGER` when this count must stay
+separate from the runtime dispatch ledger.
+
+```sh
+QUINTET_LIVE=1 python3 -B bench/pi_route_bench.py \
+  --source "${SOURCE}@${REVISION}" --model group/free --effort low \
+  --repeats 1 --out "$ROUTE_OUT"
+```
+
+The output records wall time, usage, coordinator turns, tool calls, process
+overhead and RSS when `/proc` sampling is available. Missing values stay `null`.
+No live route measurements are stored in this repository.
+
+## Personality evaluation
+
+`tests/personality-eval.py` prepares a blinded comparison of two pinned
+coordinator profiles. Each condition is one harness, exact model and effort.
+One repeat uses one continued session per arm. Pi and Claude therefore use four
+sessions for two arms. Adding Antigravity makes six. The eleven scenarios cover
+casual, technical findings, progress, dispatch, blocker, completion,
+self-correction, a multi-turn style override and worker leakage. Template checks
+cover dispatch, blocker, completion and the worker relay. Human grades use the
+packet and private mapping produced by `blind`.
+
+```sh
+python3 -B tests/personality-eval.py prepare \
+  --baseline "${BASELINE}@${BASELINE_SHA}" \
+  --candidate "${CANDIDATE}@${CANDIDATE_SHA}" \
+  --condition pi=group/free,low --condition claude=sonnet,low \
+  --out "$PERSONALITY_PLAN"
+QUINTET_LIVE=1 python3 -B tests/personality-eval.py collect-live "$PERSONALITY_PLAN"
+python3 -B tests/personality-eval.py blind "$PERSONALITY_PLAN" \
+  "$PERSONALITY_PLAN/live/capture.json" "$PERSONALITY_BLIND"
+python3 -B tests/personality-eval.py score "$PERSONALITY_BLIND" "$GRADES"
+```
+
+`collect-live` is `NOT RUN` without `QUINTET_LIVE=1`. Offline tests cover plan
+pinning, blinding and scoring. No live personality transcripts are stored here.
+
+## macOS CI scope
+
+The `macos-runtime` job runs portable runtime unit classes and the real
+`quintet-rt doctor --json` launcher. It does not claim process-group, `/proc`,
+lease or live-provider coverage. Those remain Linux or opt-in checks.
 
 ## Limits
 

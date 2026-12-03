@@ -36,3 +36,23 @@ jobs:
         run: python3 tests/tui-e2e.py
       - name: Workstream ownership E2E
         run: bash tests/workstream-e2e.sh
+
+  macos-runtime:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Portable runtime units and launcher smoke
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 -m unittest \
+            tests.test_rt_core.ConfigTests \
+            tests.test_rt_core.SessionTests \
+            tests.test_rt_core.PolicyTests \
+            tests.test_rt_core.StateTests \
+            tests.test_rt_core.StaticTests \
+            tests.test_rt_adapters_claude_pi \
+            tests.test_rt_adapters_codex_agy \
+            tests.test_rt_notify.NotifyUnitTests \
+            tests.test_rt_orchestrator.GatesAndRecoveryUnitTests
+          python3 -B runtime/quintet-rt doctor --json
