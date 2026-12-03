@@ -57,9 +57,9 @@ def sample_fields(samples):
         "process_overhead": None, "rss_mb": None}
 
 
-def row_from_turn(arm, role, identity, model, turn, parent=None):
+def row_from_turn(arm, role, identity, model, turn, parent=None, repeat=None):
     usage = turn.get("usage", {})
-    return {"arm": arm, "role": role, "harness": "pi", "harness_version": identity["version"],
+    return {"arm": arm, "role": role, "repeat": repeat, "harness": "pi", "harness_version": identity["version"],
             "requested_model": model, "observed_models": usage.get("observed_models"),
             "model_identity": usage.get("model_identity", "UNVERIFIED"), "status": turn["status"],
             "session_id": turn.get("session"), "parent_session_id": parent, "wall_seconds": turn["wall_seconds"],
@@ -72,17 +72,24 @@ def row_from_turn(arm, role, identity, model, turn, parent=None):
             **sample_fields(turn.get("samples", {})), "trace": turn["trace"], "stderr": turn["stderr"]}
 
 
-def runtime_row(arm, role, identity, model, events, raw, wall, censored, exit_code, parent=None):
+def runtime_row(arm, role, identity, model, events, raw, wall, censored, exit_code, parent=None, repeat=None):
     usage = [e for e in events if e.get("type") == "usage"]
     tools = [e for e in events if e.get("type") == "tool"]
     error = next((e for e in events if e.get("type") == "error"), None)
     finished = next((e for e in reversed(events) if e.get("type") == "session.finished"), {})
     provider_usage = matched.pi_usage(raw, model) if raw.is_file() else {}
-    complete = finished.get("status") == "completed" and provider_usage.get("model_identity") != "MISMATCH"
-    return {"arm": arm, "role": role, "harness": "pi", "harness_version": identity["version"],
+    identity_status = provider_usage.get("model_identity", "UNVERIFIED")
+    if error and error.get("class") in live.common.ERR_BLOCKED:
+        status = "BLOCKED"
+    elif finished.get("status") == "completed" and identity_status == "MATCHED":
+        status = "PASS"
+    elif finished.get("status") == "completed" and identity_status == "UNVERIFIED":
+        status = "UNVERIFIED"
+    else:
+        status = "FAIL"
+    return {"arm": arm, "role": role, "repeat": repeat, "harness": "pi", "harness_version": identity["version"],
             "requested_model": model, "observed_models": provider_usage.get("observed_models"),
-            "model_identity": provider_usage.get("model_identity", "UNVERIFIED"),
-            "status": "BLOCKED" if error and error.get("class") in live.common.ERR_BLOCKED else "PASS" if complete else "FAIL",
+            "model_identity": identity_status, "status": status,
             "session_id": finished.get("native_session_id"), "parent_session_id": parent,
             "wall_seconds": wall, "wall_censored": censored, "exit_code": exit_code,
             "input_tokens": provider_usage.get("input_tokens"), "output_tokens": provider_usage.get("output_tokens"),
@@ -95,7 +102,27 @@ def runtime_row(arm, role, identity, model, events, raw, wall, censored, exit_co
             "process_overhead": None, "rss_mb": None, "runtime_usage_events": len(usage)}
 
 
-def run_trial(source, identity, model, effort, timeout, out, budget):
+def native_worker_matched(records, model):
+    """A parent session file is not a Vera result. Require the requested model and a recorded READY reply."""
+    workers = [event for event in records if event.get("type") == "message" and
+               event.get("message", {}).get("role") == "assistant" and
+               (event.get("message", {}).get("customType") == "subagent" or event.get("agent") == "vera")]
+    if not workers:
+        return False
+    identity = {"%s/%s" % (event["message"]["provider"], event["message"]["model"])
+                for event in workers if event["message"].get("provider") and event["message"].get("model")}
+    complete = all(event["message"].get("provider") and event["message"].get("model") for event in workers)
+    texts = []
+    for event in workers:
+        content = event["message"].get("content")
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, list):
+            texts.extend(block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text")
+    return complete and identity == {model} and any(text.strip() == "READY" for text in texts)
+
+
+def run_trial(source, identity, model, effort, timeout, out, budget, repeat=None):
     rows = []
     for arm in ARMS:
         case = out / arm
@@ -113,7 +140,7 @@ def run_trial(source, identity, model, effort, timeout, out, budget):
         if arm == "direct":
             budget.take("route benchmark direct")
             turn = live.capture_turn("pi", identity, model, effort, repo, prefix, PROMPT, timeout, measure=True)
-            rows.append(row_from_turn(arm, "direct", identity, model, turn))
+            rows.append(row_from_turn(arm, "direct", identity, model, turn, repeat=repeat))
             continue
 
         budget.take("route benchmark %s coordinator" % arm)
@@ -124,20 +151,24 @@ def run_trial(source, identity, model, effort, timeout, out, budget):
         turn = live.capture_turn("pi", identity, model, effort, repo, prefix, prompt, timeout,
                                  session_dir=case / "sessions", measure=True)
         parent = turn.get("session")
-        rows.append(row_from_turn(arm, "coordinator", identity, model, turn))
+        rows.append(row_from_turn(arm, "coordinator", identity, model, turn, repeat=repeat))
         if arm == "native":
             session_file = case / "sessions" / (parent or "")
-            usage = matched.pi_usage(session_file, model, session_file=True) if session_file.is_file() else {}
-            rows.append({"arm": arm, "role": "worker", "status": turn["status"] if usage else "UNVERIFIED",
-                         "parent_session_id": parent, "input_tokens": usage.get("input_tokens"),
-                         "output_tokens": usage.get("output_tokens"), "cache_read_tokens": usage.get("cache_read_tokens"),
+            records = matched.pi_records(session_file)[0] if session_file.is_file() else []
+            usage = matched.pi_usage(session_file, model, session_file=True) if records else {}
+            matched_worker = native_worker_matched(records, model)
+            rows.append({"arm": arm, "role": "worker", "repeat": repeat,
+                         "status": "PASS" if matched_worker else "UNVERIFIED", "parent_session_id": parent,
+                         "model_identity": model if matched_worker else "UNVERIFIED",
+                         "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
+                         "cache_read_tokens": usage.get("cache_read_tokens"),
                          "cache_creation_tokens": usage.get("cache_creation_tokens"), "tool_calls": usage.get("tool_calls"),
                          "process_overhead": None, "rss_mb": None, "wall_seconds": None, "coordinator_turns": None,
                          "interventions": None,
                          "note": "native worker usage stays inside the parent session when Pi records it"})
             continue
         if turn["status"] != "PASS" or not parent:
-            rows.append({"arm": arm, "role": "worker", "status": "NOT RUN"})
+            rows.append({"arm": arm, "role": "worker", "repeat": repeat, "status": "NOT RUN"})
             continue
         else:
             launcher = Path(env["XDG_DATA_HOME"]) / "quintet" / "runtime" / "quintet-rt"
@@ -154,7 +185,8 @@ def run_trial(source, identity, model, effort, timeout, out, budget):
             raw = session / "raw.jsonl"
             if (session / "events.jsonl").is_file():
                 events = [json.loads(line) for line in (session / "events.jsonl").read_text().splitlines() if line]
-            rows.append(runtime_row(arm, "worker", identity, model, events, raw, wall, False, result.returncode, parent))
+            rows.append(runtime_row(arm, "worker", identity, model, events, raw, wall, False,
+                                     result.returncode, parent, repeat))
     return rows
 
 
@@ -179,14 +211,20 @@ def main(argv=None):
     args.out.mkdir(mode=0o700)
     for repeat in range(1, args.repeats + 1):
         rows.extend(run_trial(Path(source["path"]), identity, args.model, args.effort, args.timeout,
-                              args.out / ("repeat-%d" % repeat), budget))
+                              args.out / ("repeat-%d" % repeat), budget, repeat))
     doc = {"source": source, "harness": identity, "model": args.model, "effort": args.effort,
            "session_budget": LEDGER, "session_slots_used": budget.used, "rows": rows,
-           "summary": matched.matched_summary(rows, ARMS, FIELDS, lambda row: (row.get("role"), row.get("repeat", 1)))}
+           "summary": matched.matched_summary(rows, ARMS, FIELDS, lambda row: (row.get("role"), row.get("repeat")))}
     matched.write_json(args.out / "result.json", doc)
     statuses = {row.get("status") for row in rows}
     print(json.dumps({"status": sorted(statuses), "session_slots_used": budget.used}))
-    return 1 if "FAIL" in statuses else 3 if "BLOCKED" in statuses else 0
+    if not rows:
+        return 0
+    if statuses == {"PASS"}:
+        return 0
+    if "BLOCKED" in statuses:
+        return 3
+    return 1
 
 
 if __name__ == "__main__":

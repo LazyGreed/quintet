@@ -135,6 +135,68 @@ class QualificationOfflineTests(unittest.TestCase):
         self.assertEqual([row["role"] for row in rows], ["direct", "coordinator", "worker", "coordinator", "worker"])
         self.assertIn("one entry per Pi session", Path(bench.__file__).read_text(encoding="utf-8"))
 
+    def test_native_worker_without_matched_result_stays_unverified(self):
+        bench = _load_mod("pi_route_bench_native", os.path.join(ROOT, "bench", "pi_route_bench.py"))
+        session = self.root / "sessions" / "parent"
+        session.parent.mkdir()
+        session.write_text(json.dumps({"type": "message", "message": {
+            "role": "assistant", "provider": "group", "model": "free", "content": "READY"}}) + "\n")
+        self.assertFalse(bench.native_worker_matched(bench.matched.pi_records(session)[0], "group/free"))
+        worker = {"type": "message", "agent": "vera", "message": {
+            "role": "assistant", "provider": "group", "model": "free", "content": [{"type": "text", "text": "READY"}]}}
+        self.assertTrue(bench.native_worker_matched([worker], "group/free"))
+        self.assertFalse(bench.native_worker_matched([{**worker, "message": {**worker["message"], "model": "other"}}],
+                                                     "group/free"))
+
+    def test_runtime_row_requires_matched_model_identity(self):
+        bench = _load_mod("pi_route_bench_runtime", os.path.join(ROOT, "bench", "pi_route_bench.py"))
+        events = [{"type": "session.finished", "status": "completed"}]
+        raw = self.root / "raw.jsonl"
+        raw.write_text("", encoding="utf-8")
+        with mock.patch.object(bench.matched, "pi_usage", return_value={"model_identity": "UNVERIFIED"}):
+            unverified = bench.runtime_row("routed", "worker", {"version": "test"}, "group/free",
+                                           events, raw, 1, False, 0)
+        with mock.patch.object(bench.matched, "pi_usage", return_value={"model_identity": "MATCHED"}):
+            matched = bench.runtime_row("routed", "worker", {"version": "test"}, "group/free",
+                                        events, self.root / "missing.jsonl", 1, False, 0)
+        self.assertEqual(unverified["status"], "UNVERIFIED")
+        self.assertEqual(matched["status"], "UNVERIFIED")
+
+    def test_repeats_are_distinct_and_unverified_rows_exit_nonzero(self):
+        bench = _load_mod("pi_route_bench_exit", os.path.join(ROOT, "bench", "pi_route_bench.py"))
+
+        def trial(source, identity, model, effort, timeout, out, budget, repeat):
+            return [{"arm": arm, "role": "direct", "repeat": repeat, "status": "PASS",
+                     **{field: 1 for field in bench.FIELDS}} for arm in bench.ARMS]
+
+        out = self.root / "repeats"
+        with mock.patch.dict(os.environ, {"QUINTET_LIVE": "1"}), \
+             mock.patch.object(bench.matched, "pin_source", return_value={"path": str(self.root), "commit": "abc"}), \
+             mock.patch.object(bench.live, "harness_identity", return_value={"version": "test"}), \
+             mock.patch.object(bench.live.common, "Budget", return_value=mock.Mock(used=0)), \
+             mock.patch.object(bench, "run_trial", side_effect=trial):
+            code = bench.main(["--source", "source@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                               "--model", "group/free", "--repeats", "2", "--out", str(out)])
+        rows = json.loads((out / "result.json").read_text())["rows"]
+        self.assertEqual(code, 0)
+        self.assertEqual({(row["role"], row["repeat"]) for row in rows}, {("direct", 1), ("direct", 2)})
+
+        def unverified(*args, **kwargs):
+            return [{"arm": "direct", "role": "direct", "repeat": 1, "status": "UNVERIFIED"}]
+
+        with mock.patch.dict(os.environ, {"QUINTET_LIVE": "1"}), \
+             mock.patch.object(bench.matched, "pin_source", return_value={"path": str(self.root), "commit": "abc"}), \
+             mock.patch.object(bench.live, "harness_identity", return_value={"version": "test"}), \
+             mock.patch.object(bench.live.common, "Budget", return_value=mock.Mock(used=0)), \
+             mock.patch.object(bench, "run_trial", side_effect=unverified):
+            unverified_code = bench.main(["--source", "source@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                          "--model", "group/free", "--out", str(self.root / "unverified")])
+        self.assertEqual(unverified_code, 1)
+        with mock.patch.dict(os.environ, {"QUINTET_LIVE": "0"}):
+            self.assertEqual(bench.main(["--source", "source@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                         "--model", "group/free", "--out", str(self.root / "absent")]), 0)
+        self.assertFalse((self.root / "absent").exists())
+
 
 class BenchCompareTests(unittest.TestCase):
     def test_direct_env_inherits_host_and_matches_runtime_guards(self):
