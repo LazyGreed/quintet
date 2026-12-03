@@ -8,6 +8,7 @@ import os
 import select
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -18,7 +19,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import test_rt_core as core  # noqa: E402
-from quintet_rt import events, policy, state, supervisor  # noqa: E402
+from quintet_rt import events, policy, state, supervisor, supervisor_process, supervisor_recovery  # noqa: E402
 
 
 class _Emit:
@@ -351,22 +352,35 @@ class LaunchValidationTests(core.Base):
             self.assertEqual((code, plan["permissions"], plan["tool_restriction"]), (0, "bypass", "none"))
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux procfs")
 class GroupLivenessTests(unittest.TestCase):
     def test_zombie_leader_with_remaining_threads_keeps_group_alive(self):
         for threads, expected in ((2, True), (1, False)):
-            with self.subTest(threads=threads):
-                record = f"200 (worker) Z 1 200 200 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0\n"
-                with mock.patch.object(os, "killpg"), mock.patch.object(os, "listdir", return_value=["200"]), \
-                        mock.patch("builtins.open", mock.mock_open(read_data=record)):
+            with self.subTest(threads=threads), tempfile.TemporaryDirectory() as proc_root:
+                pid = os.getpid()
+                for entry, member, state_char in (("self", pid, "R"), (str(pid), pid, "R"), ("200", 200, "Z")):
+                    os.mkdir(os.path.join(proc_root, entry))
+                    with open(os.path.join(proc_root, entry, "stat"), "wb") as f:
+                        f.write(b"%d (worker \xff)) %s 1 %d %d 0 -1 0 0 0 0 0 0 0 0 0 20 0 %d 0 10\n"
+                                % (member, state_char.encode(), member, member, threads))
+                with mock.patch.object(os, "killpg") as killpg, mock.patch.object(supervisor_process, "_PROC", proc_root):
                     self.assertEqual(supervisor._group_alive(200), expected)
+                killpg.assert_called_once_with(200, 0)
+
+    def test_existing_group_not_visible_in_procfs_is_unconfirmed(self):
+        with mock.patch.object(os, "killpg") as killpg:
+            with self.assertRaisesRegex(policy.Blocked, "cannot see members of process group"):
+                supervisor._group_alive(2 ** 22 + 1)
+        self.assertEqual(killpg.call_args_list, [mock.call(2 ** 22 + 1, 0)] * 2)
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux pidfd signaling")
 class OrphanRecoveryTests(unittest.TestCase):
     def setUp(self):
-        self.meta = {"id": "session", "child_pid": 200, "child_token": "original-token"}
+        self.meta = {"id": "session", "child_pid": 200, "child_token": "1000"}
         self.calls = mock.Mock()
         for module, name, result in (
-            (state, "pid_token", "original-token"),
+            (supervisor_recovery, "proc_token", "1000"),
             (os, "pidfd_open", 42),
             (os, "getpgrp", 100),
             (os, "getpgid", 200),
@@ -383,7 +397,7 @@ class OrphanRecoveryTests(unittest.TestCase):
         self.calls.poll.return_value.poll.return_value = []
 
     def test_orphan_reconciliation_never_signals_reused_pid(self):
-        self.calls.pid_token.return_value = "different-token"
+        self.calls.proc_token.return_value = "2000"
         supervisor._reconcile_child(self.meta)
         self.calls.pidfd_open.assert_not_called()
         self.calls.pidfd_send_signal.assert_not_called()
@@ -392,7 +406,7 @@ class OrphanRecoveryTests(unittest.TestCase):
     def test_signal_only_through_pidfd_after_verifying_leader(self):
         supervisor._reconcile_child(self.meta)
         self.assertEqual(self.calls.mock_calls[:3],
-                         [mock.call.pid_token(200), mock.call.pidfd_open(200), mock.call.pid_token(200)])
+                         [mock.call.proc_token(200), mock.call.pidfd_open(200), mock.call.proc_token(200)])
         self.calls.getpgid.assert_called_once_with(200)
         self.calls.getsid.assert_called_once_with(200)
         self.calls.poll.return_value.register.assert_called_once_with(42, select.POLLIN)
@@ -406,7 +420,7 @@ class OrphanRecoveryTests(unittest.TestCase):
         for failure in ("reused PID", "wrong group", "wrong session", "exited pidfd target"):
             with self.subTest(failure=failure):
                 self.calls.reset_mock()
-                self.calls.pid_token.side_effect = ["original-token", "reused-token"] if failure == "reused PID" else None
+                self.calls.proc_token.side_effect = ["1000", "2000"] if failure == "reused PID" else None
                 self.calls.getpgid.return_value = 100 if failure == "wrong group" else 200
                 self.calls.getsid.return_value = 100 if failure == "wrong session" else 200
                 self.calls.poll.return_value.poll.return_value = [(42, select.POLLIN)] if failure == "exited pidfd target" else []
@@ -422,7 +436,8 @@ class OrphanRecoveryTests(unittest.TestCase):
                 self.calls.reset_mock()
                 self.calls.pidfd_send_signal.side_effect = OSError(error, os.strerror(error))
                 self.calls._group_alive.side_effect = [True, False]
-                with self.assertRaisesRegex(policy.Blocked, "manually.*retry reconciliation"):
+                message = "PIDFD_SIGNAL_PROCESS_GROUP.*6.9.*manually" if error == errno.EINVAL else "manually.*retry reconciliation"
+                with self.assertRaisesRegex(policy.Blocked, message):
                     supervisor._reconcile_child(self.meta)
                 supervisor._reconcile_child(self.meta)
                 self.assertEqual(self.calls.close.call_args_list, [mock.call(42), mock.call(42)])
@@ -436,6 +451,118 @@ class OrphanRecoveryTests(unittest.TestCase):
             supervisor._reconcile_child(self.meta)
         self.calls.pidfd_send_signal.assert_not_called()
         self.calls.killpg.assert_not_called()
+
+    def test_non_linux_orphan_path_does_not_attempt_pidfd(self):
+        self.calls._group_alive.side_effect = [True, False]
+        with mock.patch.object(supervisor_recovery, "_linux", return_value=False):
+            with self.assertRaisesRegex(policy.Blocked, "requires Linux pidfds.*manually"):
+                supervisor._reconcile_child(self.meta)
+            supervisor._reconcile_child(self.meta)
+        self.calls.proc_token.assert_not_called()
+        self.calls.pidfd_open.assert_not_called()
+        self.calls.pidfd_send_signal.assert_not_called()
+        self.calls.killpg.assert_not_called()
+
+    def test_legacy_ps_harness_token_does_not_prove_pid_reuse(self):
+        self.meta["child_token"] = "Thu Dec  3 13:10:05 2026"
+        self.calls._group_alive.return_value = True
+        with self.assertRaisesRegex(policy.Blocked, "no Linux start-time token.*manually"):
+            supervisor._reconcile_child(self.meta)
+        self.calls.pidfd_open.assert_not_called()
+        self.calls.killpg.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux regression host")
+class SupervisorCapabilityTests(core.Base):
+    def procfs_fixture(self, malformed):
+        root = os.path.join(self.tmp, "malformed-proc" if malformed else "missing-proc")
+        if malformed:
+            os.makedirs(os.path.join(root, "self"), exist_ok=True)
+            with open(os.path.join(root, "self", "stat"), "w") as f:
+                f.write("bad procfs stat")
+        return mock.patch.object(supervisor_process, "_PROC", root)
+
+    def test_dispatch_blocks_before_launch_with_unusable_procfs(self):
+        self.default_config()
+        for malformed in (False, True):
+            with self.subTest(malformed=malformed), self.procfs_fixture(malformed):
+                with mock.patch.object(supervisor_process, "launch_supervisor") as launch:
+                    code, data = self.rt("dispatch", "vera", "--cwd", self.cwd(), "--brief", self.brief("hello"))
+                self.assertEqual(code, 3, data)
+                self.assertIn("Linux procfs is unavailable", data["reason"])
+                if malformed:
+                    self.assertIn("malformed", data["reason"])
+                launch.assert_not_called()
+        self.assertEqual(state.Store(self.state).ids(), [])
+
+    @core.needs_git
+    def test_unusable_procfs_keeps_ownership_until_group_is_proven_gone(self):
+        _, wt, _ = self.git_worktrees()
+        common = policy.git_dirs(wt)[1]
+        store = state.Store(self.state)
+        for malformed in (False, True):
+            with self.subTest(malformed=malformed):
+                sid = state.new_id()
+                with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                      start_new_session=True) as child:
+                    try:
+                        token = state.pid_token(child.pid)
+                        self.assertIsNotNone(token)
+                        store.create(sid, {"id": sid, "status": "running", "access": "write", "role": "felix",
+                                           "harness": "pi", "stream": None, "cwd": wt, "git": {"common": common},
+                                           "native_session_id": None, "supervisor": {"pid": 2, "token": None},
+                                           "child_pid": child.pid, "child_token": token}, "")
+                        claim = supervisor.claim_owned(common, sid, self.state, ["src/**"], wt)
+                        killpg = os.killpg
+                        with self.procfs_fixture(malformed), mock.patch.object(os, "killpg", wraps=killpg) as signals:
+                            with self.assertRaisesRegex(policy.Blocked, "Linux procfs is unavailable.*manually"):
+                                supervisor._owned_conflict(store, "replacement", ["src/**"], common)
+                            self.assertTrue(os.path.isfile(claim))
+                            self.assertEqual(store.read(sid)["status"], "running")
+                            self.assertEqual(self.evs(sid), [])
+                            self.assertIsNone(child.poll())
+                            child.terminate()
+                            child.wait(5)
+                            supervisor._owned_conflict(store, "replacement", ["src/**"], common)
+                            self.assertFalse(os.path.isfile(claim))
+                            self.assertEqual(store.read(sid)["status"], "crashed")
+                            self.assertEqual(self.evs(sid)[-1]["type"], "session.finished")
+                        self.assertEqual(signals.call_args_list, [mock.call(child.pid, 0)] * 2)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+
+    def test_real_dispatch_and_cancel_with_pidfds_unavailable(self):
+        self.check_launch_and_cancel(linux=True)
+
+    def test_real_dispatch_and_cancel_on_simulated_non_linux_posix(self):
+        self.check_launch_and_cancel(linux=False)
+
+    def check_launch_and_cancel(self, linux):
+        self.default_config()
+        boot = ("import os, signal, sys; sys.path.insert(0, sys.argv[1]); "
+                "from quintet_rt import supervisor_process; "
+                "supervisor_process._linux = lambda: %r; "
+                "os.pidfd_open = signal.pidfd_send_signal = None; " % linux) + supervisor.BOOT
+        with mock.patch.object(supervisor, "BOOT", boot), \
+                mock.patch.object(supervisor_process, "_linux", return_value=linux), \
+                mock.patch.object(os, "pidfd_open", None, create=True), \
+                mock.patch.object(signal, "pidfd_send_signal", None, create=True):
+            sid = self.dispatch("vera", "@fake text ready\n@fake sleep 60")
+            core.until(lambda: "ready" in self.texts(sid), what="detached harness output")
+            meta = self.meta(sid)
+            self.assertEqual(meta["status"], "running")
+            self.assertEqual(meta["supervisor"]["token"], supervisor_process.pid_token(meta["supervisor"]["pid"]))
+            self.assertEqual(meta["child_token"], supervisor_process.pid_token(meta["child_pid"]))
+            with mock.patch.object(os, "kill", wraps=os.kill) as kill:
+                self.assertEqual(self.rt("cancel", sid), (0, {"id": sid, "cancel": "requested"}))
+                kill.assert_not_called()
+            rc, data = self.rt("wait", sid, "--timeout", 10)
+            self.assertEqual(rc, 1, data)
+            self.assertEqual(self.meta(sid)["status"], "cancelled", self.evs(sid))
+            self.assertEqual(self.evs(sid)[-1]["type"], "session.finished")
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(meta["child_pid"], 0)
 
 
 class AccountIsolationTests(core.Base):

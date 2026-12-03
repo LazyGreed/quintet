@@ -32,10 +32,13 @@ coordination and verification. See [Runtime security](runtime-security.md).
   overlapping dispatches. Prompt instructions and post-run ownership gates cover
   writes. Direct harness launches and native subagents fall outside the recursion
   guard. See [Runtime security](runtime-security.md#workflow-guards).
-- **Orphaned write sessions.** After supervisor loss, a legacy session with a live
-  child PID and no recorded process identity, or a surviving process group without
-  a verifiable leader, may require operator cleanup before an overlapping dispatch
-  can proceed.
+- **Orphaned write sessions.** Reconciliation on Linux uses a pidfd and
+  `PIDFD_SIGNAL_PROCESS_GROUP` to stop a harness leader whose recorded Linux
+  start-time token still matches. A legacy session with a live child PID and no
+  Linux start-time token, a surviving process group without a verifiable leader,
+  or unreadable procfs requires operator cleanup before an overlapping dispatch
+  can proceed. Confirm the group is gone and retry reconciliation. The runtime
+  does not signal by numeric PID or process group as a fallback.
 - **Config and logs.** A write-role working directory cannot contain a global or
   project runtime config. Use a separate linked checkout under the project's `.wt`
   with project scope. Log redaction covers known literals and cannot cover every secret
@@ -52,6 +55,24 @@ coordination and verification. See [Runtime security](runtime-security.md).
   capped at 1 Mi characters. Wall-clock timeouts default to 3600 s. CPU, memory and
   disk use outside these log limits are unbounded by the runtime.
 
+## Process support
+
+Linux launch and cancellation need readable procfs, POSIX process groups and
+Unix sockets. Dispatch reports the missing capability and does not launch the
+supervisor. A live supervisor sees its cancellation marker without a direct PID
+signal. Orphan recovery additionally needs `os.pidfd_open`,
+`signal.pidfd_send_signal`, poll and kernel support for process-group signaling.
+When any of those is absent while the group still exists, reconciliation names
+the missing capability and leaves ownership held until the operator confirms
+that the group has stopped.
+
+Non-Linux POSIX launch and cancellation were checked by forcing the non-Linux
+identity path on Linux. They use POSIX process groups, Unix sockets and `ps`
+with readable `stat` and `lstart` fields. That check does not establish native
+macOS behavior. Non-Linux orphan recovery has no automatic signaling path.
+Reconciliation reports that it requires Linux pidfds and waits for manual
+confirmation that the group is gone.
+
 ## Not run or blocked
 
 [Status and evidence](status.md#not-run-or-blocked) records the full list, including
@@ -60,3 +81,5 @@ native-only Pi byte compatibility and the Python 3.8 interpreter check. The
 remains `NOT RUN`. Model identity, account readiness and billing are unverified.
 The historical profiler covered its instrumented launch points. Shell descendants
 that ran neither traced Git nor instrumented Python fell outside the count.
+Native macOS process-group, Unix-socket, `ps` and launch behavior remains
+`NOT RUN`. The non-Linux path above is a Linux simulation, not a macOS run.
