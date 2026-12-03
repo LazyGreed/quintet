@@ -63,6 +63,8 @@ For scripts, pass flags. Omitting `--workflow` selects `v2`.
 | `--workflow v1` or `--workflow v2` | Select the workflow. Default `v2`. |
 | `--with-web` / `--no-web` | Add (default) or omit web tool grants in worker profiles. |
 | `--dry-run` | Print the planned writes without writing files. |
+| `--refresh-personality` | Update the personality in existing coordinator instructions. |
+| `--migrate-personality` | Refresh project instructions and adopt the shipped personality, backing up the project override. |
 | `--tui` / `--no-tui` | Force or skip the terminal installer. |
 
 Options for running roles on another harness are in
@@ -164,22 +166,30 @@ Antigravity CLI.
 
 ## Coordinator name and style
 
-Denia is the default coordinator. One `PERSONALITY.md` supplies the name and the
-default voice. The project file wins over the file in the Quintet checkout. The
-installer does not combine them.
+Denia is the shipped coordinator. The first line of `PERSONALITY.md` must be
+`Name: Your Name`. Global installs read that file from the Quintet checkout. A
+full project install creates `PROJECT/PERSONALITY.md` when absent. The project
+file takes precedence when present.
 
-- Global: edit `PERSONALITY.md` beside `AGENTS.md` in the Quintet checkout. Rerun
-  `./install.sh` to refresh coordinator instructions, including the global
-  Antigravity display name.
-- Project: a new project install copies the shipped default to
-  `PROJECT/PERSONALITY.md` once. An existing project file is kept. The installer
-  does not overwrite, merge, or replace it with a newer default.
-- The first line must be `Name: Your Name`.
-- Reinstall and workflow changes rewrite coordinator instructions from the
-  selected file. They do not migrate an existing project `PERSONALITY.md`. To
-  adopt the shipped text, replace or merge that file yourself, then rerun the
-  installer.
-- Nora, Felix, Vera, and Iris keep their own profiles.
+After editing a personality, run a refresh using the harness and scope of the
+existing install. For a global Antigravity install, the same refresh updates the
+plugin's display name.
+
+```sh
+./install.sh --harness antigravity --scope global --refresh-personality
+./install.sh --harness pi,claude --scope project --target /path/to/project --refresh-personality
+```
+
+Refresh requires Python 3 and existing Quintet-managed coordinator instructions.
+It keeps the installed workflow, runtime routing, text outside the managed
+block, worker profiles, and settings. Rerun a full install to change the workflow
+or runtime routing. Restart the harness session to load the refreshed instructions.
+
+Use `--migrate-personality` in project scope to copy the shipped personality
+byte for byte to `PROJECT/PERSONALITY.md` and refresh the selected harnesses.
+The installer saves any differing override alongside it as
+`PERSONALITY.md.quintet-backup-<timestamp>-<pid>` and reports that path. Add
+`--dry-run` to see the planned writes and the rendered coordinator sizes.
 
 Optional private profile: copy `PROFILE.example.md` from the Quintet checkout to
 `${XDG_CONFIG_HOME:-$HOME/.config}/quintet/PROFILE.md` and edit it outside the
@@ -191,11 +201,25 @@ push, merge, deploy, or any other gated action. Do not commit a filled-in profil
 
 ## Limits
 
-- The installer refuses Antigravity rules over 24,000 bytes. It applies the
-  32,768-byte default Codex budget to `AGENTS.md`. Both checks include existing
-  user instructions and any Antigravity legacy rules carried over. A long custom
-  personality can exceed these limits. See
-  [Instruction size limits](runtime-compatibility.md#instruction-size-limits).
+Refresh prints the rendered size of each selected harness's coordinator file.
+In a project, Pi and Codex report the same size for their shared `AGENTS.md`.
+The installer measures the entire file, including user text and any Antigravity
+legacy rules carried forward. A file that exceeds an installer limit causes the
+operation to fail without publishing a partial refresh.
+
+- Antigravity limits each rule file to 24,000 bytes after resolving includes and
+  applies a 20,000-token aggregate rules budget. The installer checks the rendered
+  file in isolation. [Antigravity rules](https://antigravity.google/docs/rules/)
+- The installer applies Codex's default 32,768-byte budget to its rendered
+  `AGENTS.md`. Codex applies `project_doc_max_bytes` cumulatively to the files it
+  discovers and lets users configure that budget. [Codex AGENTS.md](https://learn.chatgpt.com/docs/agent-configuration/agents-md.md)
+- Claude Code recommends keeping `CLAUDE.md` under about 200 lines. Its
+  25 KB auto-memory limit applies to `MEMORY.md`. [Claude Code memory](https://code.claude.com/docs/en/memory)
+- Pi loads `AGENTS.md` without a documented per-file cap. The installer reports
+  the size for Pi and Claude Code without enforcing a ceiling for either.
+
+Includes, other files discovered by the harness, and aggregate token use can
+consume additional budget beyond these isolated measurements.
 
 ## Related
 
