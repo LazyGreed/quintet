@@ -29,6 +29,113 @@ def _load_compare():
         return _load_mod("bench_compare", os.path.join(ROOT, "bench", "compare_v2_v3.py"))
 
 
+class QualificationOfflineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def _source(self, name, personality):
+        repo = self.root / name
+        repo.mkdir()
+        (repo / "PERSONALITY.md").write_text(personality, encoding="utf-8")
+        (repo / "install.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        (repo / "AGENTS.md").write_text("agents\n", encoding="utf-8")
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True, env=env)
+        subprocess.run(["git", "add", "--", "."], cwd=repo, check=True, env=env)
+        subprocess.run(["git", "commit", "-qm", "pin"], cwd=repo, check=True, env=env)
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True, env=env)
+        return "%s@%s" % (repo, head.stdout.strip())
+
+    def test_personality_plan_pins_profiles_and_rejects_output_inside_source(self):
+        script = os.path.join(ROOT, "tests", "personality-eval.py")
+        baseline = self._source("baseline", "Name: Denia\n\nBaseline voice.\n")
+        candidate = self._source("candidate", "Name: Denia\n\nCandidate voice.\n")
+        out = self.root / "plan"
+        result = subprocess.run([sys.executable, "-B", script, "prepare", "--baseline", baseline,
+                                 "--candidate", candidate, "--condition", "pi=group/free,low",
+                                 "--condition", "claude=sonnet,low", "--out", str(out)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads((out / "plan.json").read_text())
+        self.assertEqual(plan["planned_sessions"], 4)
+        self.assertEqual(plan["planned_user_turns"], 44)
+        self.assertEqual({row["id"] for row in plan["scenarios"]}, {
+            "casual", "findings", "progress", "dispatch", "blocker", "completion",
+            "self_correction", "override", "override_persistence", "override_resume", "worker_leakage"})
+        self.assertNotEqual(plan["profiles"]["baseline"]["profile_sha256"],
+                            plan["profiles"]["candidate"]["profile_sha256"])
+        inside = subprocess.run([sys.executable, "-B", script, "prepare", "--baseline", baseline,
+                                 "--candidate", candidate, "--condition", "pi=group/free,low",
+                                 "--out", str(Path(baseline.partition("@")[0]) / "inside")],
+                                capture_output=True, text=True)
+        self.assertEqual(inside.returncode, 2)
+
+    def test_personality_blind_score_keeps_missing_replies_null(self):
+        script = os.path.join(ROOT, "tests", "personality-eval.py")
+        baseline = self._source("baseline", "Name: Denia\n\nBaseline voice.\n")
+        candidate = self._source("candidate", "Name: Denia\n\nCandidate voice.\n")
+        plan_dir = self.root / "plan"
+        subprocess.run([sys.executable, "-B", script, "prepare", "--baseline", baseline, "--candidate", candidate,
+                        "--condition", "pi=group/free,low", "--out", str(plan_dir)], check=True)
+        plan = json.loads((plan_dir / "plan.json").read_text())
+        capture = {"evidence": "imported", "trials": []}
+        for block in plan["blocks"]:
+            for arm in block["arm_order"]:
+                turns = [{"id": row["id"], "status": "PASS", "text": "observed %s" % row["id"]}
+                         for row in plan["scenarios"]]
+                if arm == "candidate":
+                    turns[-1] = {"id": "worker_leakage", "status": "FAIL", "text": None}
+                capture["trials"].append({"harness": "pi", "repeat": 1, "arm": arm, "status": "PASS", "turns": turns})
+        capture_path = self.root / "capture.json"
+        capture_path.write_text(json.dumps(capture), encoding="utf-8")
+        blind = self.root / "blind"
+        subprocess.run([sys.executable, "-B", script, "blind", str(plan_dir), str(capture_path), str(blind)], check=True)
+        grades = json.loads((blind / "grades-template.json").read_text())
+        grades["rater"] = "independent"
+        key = json.loads((blind / "private-key.json").read_text())
+        for label, turns in grades["scores"].items():
+            for turn, rating in turns.items():
+                if turn not in key["cases"][label]["observed"]:
+                    continue
+                rating.update(fit=2, delivery=2, evidence="observed reply names the requested check")
+        grade_path = self.root / "grades.json"
+        grade_path.write_text(json.dumps(grades), encoding="utf-8")
+        result = subprocess.run([sys.executable, "-B", script, "score", str(blind), str(grade_path)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)["summary"]["pi"]
+        self.assertEqual(summary["complete_blocks"], 1)
+        self.assertIsNone(summary["metrics"]["fit"]["matched"]["candidate"])
+
+    def test_route_benchmark_session_budget_is_five_for_one_repeat(self):
+        bench = _load_mod("pi_route_bench", os.path.join(ROOT, "bench", "pi_route_bench.py"))
+        calls = []
+
+        class Budget:
+            def take(self, what):
+                calls.append(what)
+
+        def turn(*args, **kwargs):
+            return {"status": "PASS", "session": "session-1", "wall_seconds": 0, "wall_censored": False,
+                    "exit_code": 0, "usage": {}, "samples": {}, "trace": "trace", "stderr": "stderr",
+                    "interventions": 0}
+
+        completed = mock.Mock(stdout='{"session": "runtime-session"}', returncode=0)
+        with mock.patch.object(bench, "install", return_value={"XDG_DATA_HOME": str(self.root),
+                                                              "QUINTET_STATE_DIR": str(self.root)}), \
+             mock.patch.object(bench.subprocess, "run", return_value=completed), \
+             mock.patch.object(bench.live, "capture_turn", side_effect=turn), \
+             mock.patch.object(bench.matched, "pi_usage", return_value={}):
+            rows = bench.run_trial(self.root, {"version": "test"}, "group/free", "low", 1, self.root / "trial", Budget())
+        self.assertEqual(calls, ["route benchmark direct", "route benchmark native coordinator",
+                                 "route benchmark routed coordinator"])
+        self.assertEqual([row["role"] for row in rows], ["direct", "coordinator", "worker", "coordinator", "worker"])
+        self.assertIn("one entry per Pi session", Path(bench.__file__).read_text(encoding="utf-8"))
+
+
 class BenchCompareTests(unittest.TestCase):
     def test_direct_env_inherits_host_and_matches_runtime_guards(self):
         with mock.patch.object(sys, "path", list(sys.path)):
