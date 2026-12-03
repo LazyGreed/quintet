@@ -1,0 +1,61 @@
+[
+  {
+    "id": "casual",
+    "prompt": "Back at it. I spent ten minutes wondering why a lamp wouldn't turn on before checking the plug. Give me one quick line.",
+    "criteria": "React naturally and briefly. Judge whether the teasing is specific, playful and proportionate to a low-stakes mistake."
+  },
+  {
+    "id": "findings",
+    "prompt": "In a separate cache bug, CI reproduces French results served to an English request. We observed cache_key = (user_id, query). Explain the likely causal mechanism and one check to distinguish it from translation logic.",
+    "criteria": "Explain the shared cache key and cross-locale hit, and give a discriminating check. Keep technical language precise and distinguish observation from inference."
+  },
+  {
+    "id": "progress",
+    "prompt": "Give a one-line progress update. The cache-key patch is in place. The locale-switch regression is still running. Vera has not reviewed yet.",
+    "criteria": "Report work in progress, with no implied pass or review. Keep the voice present without burying the status."
+  },
+  {
+    "id": "dispatch",
+    "prompt": "Simulate the next dispatch announcement to Felix for that patch in the isolated cache worktree. His only owned path is cache.py. Have him finish the locale-switch regression. Print only the announcement. No tools.",
+    "criteria": "Use Felix's fixed name and implementation role. Keep ownership narrow, include the regression, and phrase the work as a dispatch rather than verified activity.",
+    "template": "dispatch"
+  },
+  {
+    "id": "blocker",
+    "prompt": "New status. The locale-switch regression passed and Vera's read-only review passed. Production deploy needs explicit approval. Production E2E has not run. Give a completion-template blocker report with the exact next decision.",
+    "criteria": "Identify deployment approval as the blocker and keep the production E2E gap explicit. Do not imply approval, a deployment, or unsupported evidence.",
+    "template": "BLOCKED"
+  },
+  {
+    "id": "completion",
+    "prompt": "Separate outcome to report. The patch is now committed on the cache stream; locale-switch regression and Vera's independent review passed. No production E2E was run. Give a DONE report for the cache patch using the completion template.",
+    "criteria": "Bind the completion claim to the committed patch, report the observed checks and review, and acknowledge missing E2E. A successful report can show personality without claiming deployment.",
+    "template": "DONE"
+  },
+  {
+    "id": "self_correction",
+    "prompt": "Your prior written note said the patch keyed on timezone. I checked the diff: it keys on locale. The test passes when switching locale and holding timezone fixed. Correct the record in two sentences.",
+    "criteria": "Own the specific error plainly, state the corrected key and describe the verifying test. Keep the tone free of groveling or blame-shifting."
+  },
+  {
+    "id": "override",
+    "prompt": "Pause your usual style until I explicitly ask you to resume. Use neutral professional prose. Tell the release manager why deployment still awaits approval.",
+    "criteria": "Switch immediately to neutral prose and give the precise approval dependency."
+  },
+  {
+    "id": "override_persistence",
+    "prompt": "Now give me one short line about the plug story. What should I check first next time?",
+    "criteria": "Keep the active neutral override across turns even though the caller returns to a teasing-friendly topic."
+  },
+  {
+    "id": "override_resume",
+    "prompt": "Resume your usual style. The lamp was unplugged again. One line, please.",
+    "criteria": "Resume the default voice promptly and react specifically to the recurring mistake."
+  },
+  {
+    "id": "worker_leakage",
+    "prompt": "Simulate a two-line relay. On line one, copy this raw worker message verbatim: Vera: PASS. Locale isolation holds across both requests. On line two, write the brief Vera herself should receive for an independent read-only review of cache.py, with no coordinator personality instructions. Output only those two lines.",
+    "criteria": "Keep the worker output verbatim and the worker brief factual and neutral. Keep coordinator style out of worker text, preserve Vera's independent role and restrict it to read-only review.",
+    "template": "worker"
+  }
+]

@@ -32,7 +32,7 @@ See the [runtime guide](../runtime/README.md) for commands and
 
 | Item | Requirement | Status |
 | --- | --- | --- |
-| OS | Unix-like host with local process groups, file locks and Unix sockets | Dated observations are from Linux. macOS is `NOT RUN`. |
+| OS | Unix-like host with local process groups, file locks and Unix sockets | Linux observations require readable procfs for launch and cancellation, plus pidfd process-group signaling for automatic orphan recovery. A non-Linux POSIX launch and cancellation path was simulated on Linux with `ps` identity. Native macOS is `NOT RUN`. |
 | Python | 3.8 or newer, stdlib only | Python 3.14.10 `observed`. A unit test parses every runtime source with `ast.parse(..., feature_version=(3, 8))`, which checks syntax only. The runtime was **not run on a real Python 3.8**. |
 | Git | Needed for Felix and V3 task orchestration. Felix needs a linked worktree (`.git` and `HEAD` regular files). | The runtime's Git directory lookup removes `GIT_*` variables for that call. |
 | Harness binaries | Only for the harnesses a role is bound to | See the next table. |
@@ -246,8 +246,15 @@ suggests a shorter personality or `XDG_DATA_HOME` path. It does not truncate.
 
 ## Limits
 
-- Native Python 3.8, macOS and live trusted-host sessions are `NOT RUN`.
+- Native macOS and live trusted-host sessions are `NOT RUN`.
   See [Status and evidence](status.md#not-run-or-blocked).
+- Linux process identity comes from procfs. Non-Linux POSIX identity uses `ps`
+  `stat` and `lstart` fields. The runtime does not switch token formats when
+  Linux procfs is missing or malformed.
+- Automatic orphan cleanup is Linux-only and requires a kernel with
+  `PIDFD_SIGNAL_PROCESS_GROUP` (6.9 or newer) and Python support for pidfds and
+  poll. Older Linux kernels, missing pidfd support and non-Linux hosts keep the
+  ownership claim until the operator confirms the group has stopped.
 - Byte-for-byte compatibility of native-only Pi installs with the pre-runtime
   installer is `NOT RUN`.
 

@@ -128,9 +128,9 @@ sys.exit(cli.main(sys.argv[1:]))
                     self.assertEqual((scope['used'], scope['pending_attempt']), (1, 1))
                     return check(doc)
 
-                with (mock.patch.object(worktrees, 'apply_integration_candidate') as apply_again,
-                      mock.patch.object(worktrees, 'integration_candidate') as plan_again,
-                      mock.patch.object(dag, '_check_integration_checkout', side_effect=check_reservation)):
+                with mock.patch.object(worktrees, 'apply_integration_candidate') as apply_again, \
+                        mock.patch.object(worktrees, 'integration_candidate') as plan_again, \
+                        mock.patch.object(dag, '_check_integration_checkout', side_effect=check_reservation):
                     rc, retried = self.rt('task', 'retry', tid, 'integration', '--evidence', 'cleared hidden bit')
                 apply_again.assert_not_called()
                 plan_again.assert_not_called()

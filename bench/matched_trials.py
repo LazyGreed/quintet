@@ -1,7 +1,12 @@
 """Prepare and score matched trials locally. Provider commands are printed as data."""
+import hashlib
 import json
 import math
 from pathlib import Path
+import random
+import re
+import statistics
+import subprocess
 
 
 HARNESS = "pi"
@@ -42,6 +47,74 @@ TOKEN_FIELDS = {
     "cache_creation_tokens": "cacheWrite",
     "cache_read_tokens": "cacheRead",
 }
+
+
+def pin_source(binding, required=()):
+    """Bind a clean Git worktree and hash the exact files used by the trial."""
+    path, _, revision = binding.rpartition("@")
+    if not path or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
+        raise ValueError("source requires PATH@FULL_COMMIT_SHA")
+    root = Path(path).resolve(strict=True)
+
+    def git(*args):
+        result = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
+        if result.returncode:
+            raise ValueError("invalid Git source %s: %s" % (root, args[0]))
+        return result.stdout
+
+    if (Path(git("rev-parse", "--show-toplevel").decode().strip()) != root
+            or git("rev-parse", "HEAD").decode().strip() != revision
+            or git("status", "--porcelain", "--untracked-files=all")):
+        raise ValueError("source must be at the pinned root and clean: %s" % root)
+    files = {}
+    for name in required:
+        content = git("show", "%s:%s" % (revision, name))
+        if (root / name).read_bytes() != content:
+            raise ValueError("source file differs from pin: %s" % name)
+        files[name] = digest(content)
+    return {"path": str(root), "head": revision, "files": files}
+
+
+def digest(content):
+    return hashlib.sha256(content).hexdigest()
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def matched_blocks(scenarios, repeats, arms, seed):
+    rng = random.Random(seed)
+    for scenario in scenarios:
+        for repeat in range(1, repeats + 1):
+            order = list(arms)
+            rng.shuffle(order)
+            yield {"scenario": scenario, "repeat": repeat, "arm_order": order}
+
+
+def matched_summary(rows, arms, fields, key):
+    """Retain failed blocks and compare each metric over the same observed blocks."""
+    blocks = {}
+    for row in rows:
+        block = blocks.setdefault(key(row), {})
+        if row["arm"] in block:
+            raise ValueError("duplicate arm in matched block")
+        block[row["arm"]] = row
+
+    def stat(values):
+        return {"n": len(values), "mean": statistics.mean(values), "median": statistics.median(values)} if values else None
+
+    summary = {"blocks": len(blocks), "complete_blocks": sum(set(block) == set(arms) for block in blocks.values()),
+               "metrics": {}}
+    for field in fields:
+        matched = [b for b in blocks.values() if all(b.get(a, {}).get(field) is not None for a in arms)]
+        summary["metrics"][field] = {
+            "n_matched": len(matched),
+            "observed": {a: sum(b.get(a, {}).get(field) is not None for b in blocks.values()) for a in arms},
+            "matched": {a: stat([b[a][field] for b in matched]) for a in arms},
+            "delta_from_" + arms[0]: {a: stat([b[a][field] - b[arms[0]][field] for b in matched]) for a in arms[1:]},
+        }
+    return summary
 
 
 def telemetry_schema():
@@ -137,9 +210,9 @@ def score(trial, git, run, hidden_probe):
             "workflow_evidence_review": "NOT RUN (verify bound review and required scenario checkpoints independently)"}
 
 
-def pi_usage(path):
-    messages = []
-    terminal_seen = False
+def pi_records(path):
+    """Read Pi JSONL and distinguish a truncated tail from an invalid record."""
+    records = []
     truncated = False
     with path.open("rb") as stream:
         for number, line in enumerate(stream, 1):
@@ -154,14 +227,26 @@ def pi_usage(path):
                 raise ValueError("invalid Pi JSONL record on line %d: %s" % (number, exc)) from exc
             if not isinstance(event, dict):
                 raise ValueError("Pi JSONL record on line %d must be an object" % number)
-            if event.get("type") == "agent_start":
-                terminal_seen = False
-            elif event.get("type") == "agent_settled" or (event.get("type") == "agent_end" and not event.get("willRetry")):
-                terminal_seen = True
             if event.get("qrt") == "raw.jsonl truncated: size cap reached":
                 truncated = True
-            if event.get("type") == "message_end" and event.get("message", {}).get("role") == "assistant":
-                messages.append(event["message"])
+            records.append(event)
+    return records, truncated
+
+
+def pi_usage(path, requested_model=MODEL, *, session_file=False, terminal=None):
+    messages = []
+    terminal_seen = False
+    records, truncated = pi_records(path)
+    for event in records:
+        if event.get("type") == "agent_start":
+            terminal_seen = False
+        elif event.get("type") == "agent_settled" or (event.get("type") == "agent_end" and not event.get("willRetry")):
+            terminal_seen = True
+        event_type = "message" if session_file else "message_end"
+        if event.get("type") == event_type and event.get("message", {}).get("role") == "assistant":
+            messages.append(event["message"])
+    if terminal is not None:
+        terminal_seen = terminal
 
     def sum_reported(values, valid):
         return sum(values) if values and all(valid(v) for v in values) else None
@@ -172,11 +257,15 @@ def pi_usage(path):
     costs = [(u.get("cost") or {}).get("total") for u in usage]
     identity = {"%s/%s" % (m["provider"], m["model"]) for m in messages if m.get("provider") and m.get("model")}
     complete_identity = bool(messages) and all(m.get("provider") and m.get("model") for m in messages)
-    return {**extended, "harness": HARNESS, "requested_model": MODEL, "observed_models": sorted(identity),
-            "model_identity": "MISMATCH" if identity - {MODEL} else "MATCHED" if complete_identity else "UNVERIFIED",
+    calls = [m.get("content") for m in messages]
+    tool_calls = (sum(block.get("type") == "toolCall" for content in calls for block in content if isinstance(block, dict))
+                  if calls and all(isinstance(content, list) for content in calls) else None)
+    return {**extended, "harness": HARNESS, "requested_model": requested_model, "observed_models": sorted(identity),
+            "model_identity": "MISMATCH" if identity - {requested_model} else "MATCHED" if complete_identity else "UNVERIFIED",
             "cli_reported_cost_usd": sum_reported(costs, lambda v: type(v) in (float, int) and v >= 0 and math.isfinite(v)),
             "billed_cost_usd": None, "billing_source": None, "evidence_path": str(path),
             "usage_source": "pi message_end assistant usage" if messages else None,
             "usage_coverage": ("complete" if terminal_seen and not truncated and all(v is not None for v in extended.values())
                                else "partial" if messages else "missing"),
-            "assistant_messages": len(messages), "terminal_result_seen": terminal_seen}
+            "assistant_messages": len(messages), "terminal_result_seen": terminal_seen,
+            "tool_calls": tool_calls, "trace_truncated": truncated}

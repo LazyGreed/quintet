@@ -110,6 +110,13 @@ and unnecessary launches against the reference variant. Keep the optional overla
 helper and experiment branches deferred until `S4` or `S5b` shows a collision or rework
 the existing workflow misses.
 
+## Coordinator personality
+
+The reusable personality evaluation is documented in
+[Runtime testing and benchmarks](runtime-testing-and-benchmarks.md#personality-evaluation).
+It pins both profile sources, collects one continued session per matched arm and
+grades blinded transcripts independently. Live collection remains opt-in.
+
 ## Limits
 
 - No live comparison has run. See [Status and evidence](status.md#not-run-or-blocked).
