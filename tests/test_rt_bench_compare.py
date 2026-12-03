@@ -135,18 +135,27 @@ class QualificationOfflineTests(unittest.TestCase):
         self.assertEqual([row["role"] for row in rows], ["direct", "coordinator", "worker", "coordinator", "worker"])
         self.assertIn("one entry per Pi session", Path(bench.__file__).read_text(encoding="utf-8"))
 
-    def test_native_worker_without_matched_result_stays_unverified(self):
+    def test_native_worker_matches_subagents_record_and_session_model(self):
         bench = _load_mod("pi_route_bench_native", os.path.join(ROOT, "bench", "pi_route_bench.py"))
-        session = self.root / "sessions" / "parent"
-        session.parent.mkdir()
-        session.write_text(json.dumps({"type": "message", "message": {
-            "role": "assistant", "provider": "group", "model": "free", "content": "READY"}}) + "\n")
-        self.assertFalse(bench.native_worker_matched(bench.matched.pi_records(session)[0], "group/free"))
-        worker = {"type": "message", "agent": "vera", "message": {
-            "role": "assistant", "provider": "group", "model": "free", "content": [{"type": "text", "text": "READY"}]}}
-        self.assertTrue(bench.native_worker_matched([worker], "group/free"))
-        self.assertFalse(bench.native_worker_matched([{**worker, "message": {**worker["message"], "model": "other"}}],
-                                                     "group/free"))
+        worker = self.root / "worker.jsonl"
+        worker.write_text(json.dumps({"type": "message", "message": {
+            "role": "assistant", "provider": "group", "model": "free"}}) + "\n")
+        parent = {"type": "message", "message": {"role": "assistant", "provider": "group", "model": "free",
+                                                     "content": "READY"}}
+        record = {"type": "custom", "customType": "subagents:record", "data": {
+            "type": "vera", "status": "completed", "result": "READY", "sessionFile": str(worker)}}
+        self.assertEqual(bench.native_worker_matched([parent], "group/free"), (False, "UNVERIFIED"))
+        self.assertEqual(bench.native_worker_matched([record], "group/free"), (True, "MATCHED"))
+        wrong_model = self.root / "wrong.jsonl"
+        wrong_model.write_text(json.dumps({"type": "message", "message": {
+            "role": "assistant", "provider": "group", "model": "other"}}) + "\n")
+        mismatched = {**record, "data": {**record["data"], "sessionFile": str(wrong_model)}}
+        not_ready = {**record, "data": {**record["data"], "result": "DONE"}}
+        missing = {**record, "data": {**record["data"], "sessionFile": str(self.root / "missing.jsonl")}}
+        self.assertEqual(bench.native_worker_matched([mismatched], "group/free")[0], False)
+        self.assertEqual(bench.native_worker_matched([not_ready], "group/free"), (False, "UNVERIFIED"))
+        self.assertEqual(bench.native_worker_matched([missing], "group/free"), (False, "UNVERIFIED"))
+        self.assertEqual(bench.native_worker_matched([], "group/free"), (False, "UNVERIFIED"))
 
     def test_runtime_row_requires_matched_model_identity(self):
         bench = _load_mod("pi_route_bench_runtime", os.path.join(ROOT, "bench", "pi_route_bench.py"))

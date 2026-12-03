@@ -102,24 +102,36 @@ def runtime_row(arm, role, identity, model, events, raw, wall, censored, exit_co
             "process_overhead": None, "rss_mb": None, "runtime_usage_events": len(usage)}
 
 
+def session_model_identity(path, model):
+    """Model identity from assistant messages in a worker session file. Missing or unreadable evidence is unverified."""
+    try:
+        records = matched.pi_records(path)[0]
+    except (OSError, ValueError):
+        return "UNVERIFIED"
+    messages = [event.get("message") or {} for event in records
+                if event.get("type") == "message" and (event.get("message") or {}).get("role") == "assistant"]
+    if not messages or not all(message.get("provider") and message.get("model") for message in messages):
+        return "UNVERIFIED"
+    identity = {"%s/%s" % (message["provider"], message["model"]) for message in messages}
+    if identity - {model}:
+        return "MISMATCH"
+    return "MATCHED" if identity == {model} else "UNVERIFIED"
+
+
 def native_worker_matched(records, model):
-    """A parent session file is not a Vera result. Require the requested model and a recorded READY reply."""
-    workers = [event for event in records if event.get("type") == "message" and
-               event.get("message", {}).get("role") == "assistant" and
-               (event.get("message", {}).get("customType") == "subagent" or event.get("agent") == "vera")]
-    if not workers:
-        return False
-    identity = {"%s/%s" % (event["message"]["provider"], event["message"]["model"])
-                for event in workers if event["message"].get("provider") and event["message"].get("model")}
-    complete = all(event["message"].get("provider") and event["message"].get("model") for event in workers)
-    texts = []
-    for event in workers:
-        content = event["message"].get("content")
-        if isinstance(content, str):
-            texts.append(content)
-        elif isinstance(content, list):
-            texts.extend(block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text")
-    return complete and identity == {model} and any(text.strip() == "READY" for text in texts)
+    """Match Pi's subagents:record. The parent assistant message is not the worker."""
+    entries = [event for event in records if event.get("type") == "custom" and
+               event.get("customType") == "subagents:record" and
+               isinstance(event.get("data"), dict) and event["data"].get("type") == "vera"]
+    if len(entries) != 1:
+        return False, "UNVERIFIED"
+    data = entries[0]["data"]
+    result = data.get("result")
+    session_file = data.get("sessionFile")
+    if not isinstance(result, str) or result.strip() != "READY" or not session_file:
+        return False, "UNVERIFIED"
+    identity = session_model_identity(Path(session_file), model)
+    return identity == "MATCHED", identity
 
 
 def run_trial(source, identity, model, effort, timeout, out, budget, repeat=None):
@@ -156,10 +168,10 @@ def run_trial(source, identity, model, effort, timeout, out, budget, repeat=None
             session_file = case / "sessions" / (parent or "")
             records = matched.pi_records(session_file)[0] if session_file.is_file() else []
             usage = matched.pi_usage(session_file, model, session_file=True) if records else {}
-            matched_worker = native_worker_matched(records, model)
+            matched_worker, worker_identity = native_worker_matched(records, model)
             rows.append({"arm": arm, "role": "worker", "repeat": repeat,
                          "status": "PASS" if matched_worker else "UNVERIFIED", "parent_session_id": parent,
-                         "model_identity": model if matched_worker else "UNVERIFIED",
+                         "model_identity": worker_identity,
                          "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
                          "cache_read_tokens": usage.get("cache_read_tokens"),
                          "cache_creation_tokens": usage.get("cache_creation_tokens"), "tool_calls": usage.get("tool_calls"),
