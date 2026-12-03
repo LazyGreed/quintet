@@ -145,8 +145,9 @@ class GatesAndRecoveryUnitTests(unittest.TestCase):
                 return db
 
             doc = {"tid": "task-fixture"}
-            with (mock.patch.object(ts, "_connect", side_effect=traced_connect),
-                  mock.patch.object(ts, "_run_recovery", wraps=ts._run_recovery) as recovery_cli):
+            with mock.patch.object(ts, "_connect", side_effect=traced_connect), mock.patch.object(
+                ts, "_run_recovery", wraps=ts._run_recovery,
+            ) as recovery_cli:
                 with ts.publish(doc) as outcome:
                     outcome.bind_native_session("a", 1, "native-session")
                     outcome.update_attempt("a", 1, "failed")
