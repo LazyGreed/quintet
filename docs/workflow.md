@@ -1,76 +1,6 @@
-# Workflow
+# Workflow V2
 
-Quintet installs two native coordinator workflows, V1 and V2.
-
-> [!NOTE]
-> **TL;DR**
->
-> - V1 sequences named handoffs in the native coordinator.
-> - V2 (the default) adapts from a single-stream fast path to whole-plan or dependency
->   gates, with revision-bound verification and per-scope recovery.
-> - Live workflow comparisons and validation of V2 retry defaults are `NOT RUN`.
->   See the [README status section](../README.md#status).
-
-Terms used here:
-
-- A **stream** is one unit of work with one writer.
-- A **worktree** is a separate git checkout of the same repository.
-- A **ledger** is the SQLite file that records recovery attempts.
-- A **harness** is the agent CLI that hosts a session (Pi, Claude Code, Antigravity CLI
-  or Codex).
-- Evidence labels are `observed`, `code-read`, `unverified`, `NOT RUN` and `BLOCKED`.
-
-**Contents**
-
-- [Select a workflow](workflow.md#select-a-workflow)
-- [Task flow](workflow.md#task-flow)
-- [v1 coordinator sequencing](workflow.md#v1-coordinator-sequencing)
-- [Dependency graph](workflow.md#dependency-graph)
-  - [Ready, invalidate and join](workflow.md#ready-invalidate-and-join)
-- [Blockers and recovery](workflow.md#blockers-and-recovery)
-  - [v2 recovery](workflow.md#v2-recovery)
-- [Specialized skills](workflow.md#specialized-skills)
-- [v2 evaluation](workflow.md#v2-evaluation)
-- [Harness notes](workflow.md#harness-notes)
-- [Limits](workflow.md#limits)
-- [Related](workflow.md#related)
-
-## Select a workflow
-
-Use the installer's **Workflow** selector or pass `--workflow v1` or `--workflow v2`.
-The installer defaults to `v2`. Rerun it at the same scope and restart the harness to
-switch. Each managed block contains the shared contract, one workflow and the
-coordinator personality.
-
-| | `v1` | `v2` |
-| --- | --- | --- |
-| Coordination | The coordinator schedules dependent work by hand once a handoff is available. | A fast path for one isolated writer, whole-plan gates for independent streams and a full directed acyclic graph (DAG) for dependent streams. |
-| Recovery | A retry cap. | A SQLite ledger with per-scope limits, created on the first failure that needs recovery. |
-| Definition | [v1 instructions](../workflows/v1.md) | [v2 instructions](../workflows/v2.md) |
-
-For each harness, the project workflow takes precedence over the global workflow when
-both are loaded.
-
-| Harness | Project instructions | Global instructions |
-| --- | --- | --- |
-| Pi | `PROJECT/AGENTS.md` | `~/.pi/agent/AGENTS.md` |
-| Claude Code | `PROJECT/CLAUDE.md` | `~/.claude/CLAUDE.md` |
-| Antigravity CLI | `PROJECT/.agents/rules/AGENTS.md` | `rules/AGENTS.md` |
-| Codex | `PROJECT/AGENTS.md` | `${CODEX_HOME:-~/.codex}/AGENTS.md` |
-
-- Pi honors `$PI_CODING_AGENT_DIR/AGENTS.md` when configured.
-- Antigravity's global `rules/AGENTS.md` is inside `~/.gemini/config/plugins/quintet`.
-- Codex project agents live in `PROJECT/.codex/agents`, with skills in
-  `PROJECT/.agents/skills`. Global Codex installs put `agents/` and `skills/` under
-  `${CODEX_HOME:-~/.codex}`.
-- Project Codex and Pi share `PROJECT/AGENTS.md`.
-- Codex requires project trust to load project-local agents. The installer preserves the
-  existing trust settings.
-
-When working directly in Quintet with no project installation, the root
-[AGENTS.md](../AGENTS.md) points to the default [v2 workflow](../workflows/v2.md). The
-coordinator puts `WORKFLOW: v1` or `WORKFLOW: v2` in workstream briefs so Felix and Vera
-use the task's evidence rules even if both scopes are loaded.
+Pi-native coordination. The canonical procedure is [V2](../workflows/v2.md).
 
 ## Task flow
 
@@ -140,30 +70,6 @@ the landed or authorized integration contains that tip. Run
 untracked files, including ignored files. If the output is empty, run
 `git worktree remove -- "$checkout"` from the primary checkout. Keep legacy,
 external, or unlanded checkouts unless the operator explicitly authorizes removal.
-
-## v1 coordinator sequencing
-
-Name the required handoff in `DEPENDENCIES`. Denia schedules the dependent work once the
-handoff is available and updates affected briefs if it changes. Felix identifies the
-actual diff or worktree. Vera independently reviews that evidence, which can include an
-uncommitted diff. Denia verifies each parallel stream before integration and runs the
-separate combined check after landing. See the [v1 instructions](../workflows/v1.md).
-
-An example provider brief follows.
-
-```text
-WORKFLOW: v1
-STREAM: api
-INSTANCE/ROLE: felix-api / felix
-GOAL: Return stable validation errors
-WRITE OWNERSHIP: server/validation/**, tests/validation/**
-DO NOT EDIT: server/routes/**, shared/config/**
-CHECKOUT: /src/parser/.wt/parser-fix/api (wt/parser-fix/api)
-ACCEPT: valid input succeeds, invalid input returns documented fields
-CHECKS: focused API tests and an error-path regression
-DEPENDENCIES: none; hand off the verified error fields to the UI stream
-VERIFIER: vera-api / vera
-```
 
 ## Dependency graph
 
@@ -243,10 +149,6 @@ abandoned worktrees. Use an existing issue or PR for durable status when needed.
 | Missing tool, access or permission | Inspect and report the blocker |
 | User-only decision or authority boundary | Ask the user |
 
-Follow the [v1 recovery cap](../workflows/v1.md) when using `v1`. Report failed checks
-and the next action when recovery stops. Use evidence to choose each retry and retain
-the acceptance checks.
-
 ### v2 recovery
 
 The coordinator owns one SQLite ledger per task. On the first failed check or
@@ -261,7 +163,7 @@ checkouts. Record the path and original scope IDs in the task's handoff. Eight r
 and two consecutive unproductive attempts are policy defaults without live validation.
 
 Use `check-recovery.py` from the verification skill's `scripts` directory. The installer
-copies it for Pi, Claude Code, Antigravity and Codex.
+copies it into the Pi verification skill.
 
 > [!IMPORTANT]
 > Running `v2` recovery requires Python 3.7 or newer with the standard-library `sqlite3`
@@ -383,38 +285,3 @@ activation modes.
 Test behavior against the protocol. Independently check candidate deviations, collateral
 regressions and deployment precision. Preserve original artifacts, report sampling
 limits, and get separate authorization for deployment.
-
-## v2 evaluation
-
-The benchmark has offline fixtures and a trial plan. The live comparison is pending.
-The configuration, scenario gates and recorded metrics are in `docs/evaluation.md` in
-the Quintet source repository. The benchmark script is `tests/live-graph.py`.
-
-## Harness notes
-
-- See the [README installation instructions](../README.md#install) for installer usage.
-  Tested Pi prerequisites and package requirements are in `docs/install.md` in the
-  Quintet source repository.
-- See [Read-only verification](read-only-verification.md) for tested native restrictions
-  and snapshot checks.
-- Use native peer messaging only when the host exposes it. Otherwise relay through the
-  coordinator. See [Peer messaging by harness](peer-messaging.md).
-- Background work may stop when the parent session exits. Check native state on resume.
-  Push, final target merges, production deployment, irreversible cleanup, and credential
-  or permission changes need explicit approval. See the
-  [shared coordinator contract](../AGENTS.md).
-
-## Limits
-
-- The `v2` retry limit of eight and the two-attempt stagnation rule are policy defaults
-  without live validation.
-- The recovery checker validates ledger transitions only. Evidence, scope identity and
-  pass claims need the coordinator's and verifier's judgment.
-- The live comparison of `v1` and `v2` is pending.
-
-## Related
-
-- [Peer messaging by harness](peer-messaging.md)
-- [Read-only verification](read-only-verification.md)
-- [Installation (README)](../README.md#install)
-- [v1 instructions](../workflows/v1.md) and [v2 instructions](../workflows/v2.md)

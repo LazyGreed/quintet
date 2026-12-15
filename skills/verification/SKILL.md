@@ -21,7 +21,6 @@ Use this skill when debugging, implementing a user-facing feature, or changing c
 
 - Run the most discriminating check after the last edit. Never infer runtime success from inspection or dispatch acknowledgements.
 - Prepare native linked checkouts with `python3 -B scripts/worktree-placement.py create` and verify an existing registered checkout with `verify`. See [checkout placement](../../docs/workflow.md#checkout-placement).
-- In v1, check ownership with `scripts/check-ownership.sh` (`--head` for committed diffs, `--worktree` for uncommitted changes) and bind Vera's verdict to the actual diff and acceptance evidence.
 - For a single v2 stream, run `scripts/v2-gate.py verify-stream` against `--base TARGET@SHA` and keep the emitted `REF`. Repeat with `--expected-ref REF` immediately before landing. For consequential work, use `--landing --verdict-file FILE` to bind Vera's independent `PASS` to the reviewed `REF` and `BASE`.
 - The coordinator runs the v2 graph gates. For parallel streams, use `v2-gate.py` (`preflight`, `verify-stream`, `record-verdict`) and `check-graph.sh` (`ready`, `invalidate`, `join`) to check clean worktrees, ownership, current refs, and fresh `VERIFIED_AGAINST` inputs. See [dependency graph](../../docs/workflow.md#dependency-graph) and `scripts/check-graph.sh --help`.
 - The coordinator reserves v2 retries with `scripts/check-recovery.py` lazily on the first failure (`--help` for commands). See [v2 recovery](../../docs/workflow.md#v2-recovery).
@@ -29,5 +28,5 @@ Use this skill when debugging, implementing a user-facing feature, or changing c
 
 ## Read-only verification protocol
 
-- When a reviewer lacks shell/file tools, the coordinator runs the gates (`scripts/check-readonly.sh run-codex <repo-dir> -- <command>` for Codex checks) and supplies the worktree/ref, diff, exit statuses, and output.
+- When a reviewer lacks shell/file tools, the coordinator runs the gates and supplies the worktree/ref, diff, exit statuses, and output.
 - Record checkout integrity with `scripts/check-readonly.sh snapshot <repo-dir>` before checks and `verify <snapshot-file> <repo-dir>` afterward (`READONLY_OK` / `READONLY_VIOLATION`). See [read-only verification](../../docs/read-only-verification.md).

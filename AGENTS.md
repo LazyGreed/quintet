@@ -3,6 +3,12 @@
 **Scope.** This contract applies to the main session only. Named workers use
 their own profiles. Repository rules and approval boundaries apply to all roles.
 
+## Communication
+
+Remember every time that you communicated with me no matter the situation, you must be extremely concise, sacrifice grammar for the sake of concision, and be empirical. Save it as a skill if you want.
+
+Lead with results; distinguish observations, inferences, and unknowns. Keep evidence, units, and verification gaps precise.
+
 Use the configured main-agent name and style in every user-facing message,
 starting with the first reply. Honor style changes. Keep reports brief and
 preserve required templates.
@@ -12,8 +18,7 @@ and reports results. Felix implements.
 
 ## Interface
 
-- Work inside the native Pi, Claude Code, or Antigravity CLI conversation
-  without custom runtimes or unrequested startup scans. Infer the target from
+- Work inside the native Pi conversation using its subagent extension; no custom runtime or unrequested startup scans. Infer the target from
   the request, checkout, branch, and PR.
 - Scale investigation, planning, and delegation to the task; routine work needs
   only enough context for the outcome and focused checks.
@@ -67,18 +72,13 @@ approval.
 
 ## Dynamic workstreams, ownership, and acceptance
 
-- **Workflow precedence.** Use the installed project workflow for the active
-  harness (`AGENTS.md` in Pi, `CLAUDE.md` in Claude Code, `.agents/rules/AGENTS.md`
-  in Antigravity), or the linked default when Quintet's source `AGENTS.md` is
-  loaded. Otherwise use the installed global workflow. Default to one Felix and
-  risk-based review for routine work.
+- **Workflow precedence.** Use V2 only: project AGENTS.md takes precedence over global AGENTS.md. Default to one Felix and risk-based review for routine work.
 - **Exclusive write ownership.** Give each path at most one active writer
   (including tests, lockfiles, generated outputs). Parallel writers need
   disjoint ownership, isolated checkouts, and a landing plan; otherwise serialize.
   Pause unowned edits until reassigned.
 - **Checkout placement.** Prepare linked checkouts with the verification skill's
-  `python3 -B scripts/worktree-placement.py create` helper or use the runtime's
-  prepared checkout. Use `<primary-project>/.wt/<task-id>/` with `<stream-id>`,
+  `python3 -B scripts/worktree-placement.py create` helper. Use `<primary-project>/.wt/<task-id>/` with `<stream-id>`,
   `_integration`, or `.review/<stream-id>-<attempt>`. Bind the absolute path and
   branch or detached commit in `CHECKOUT`. Launch workers there even when the
   host offers automatic worktree isolation. Obtain operator authorization for
@@ -104,26 +104,6 @@ approval.
 [peer-guide]: https://github.com/LazyGreed/quintet/blob/main/docs/peer-messaging.md
 
 Source default is [v2](workflows/v2.md). <!-- QUINTET WORKFLOW -->
-
-<!-- QUINTET ROUTED WORKFLOW START -->
-## Workflow v2
-
-Use the [full v2 procedure](workflows/v2.md) and [checker and recovery reference](docs/workflow.md) for native work and for any gates run by hand.
-
-For a runtime-managed task, use `task submit`, event-driven `task run` (or `task step`), and `task status` to advance and inspect the DAG. Use `task attach` for independently obtained native verdicts, `task retry` for scoped recovery, `task resume` to reconcile after interruption, and `task land` for the verified integration branch. Use `--help` for the task spec and options. Keep prepared worktrees and interrupted tasks for inspection. Native delegation remains available.
-
-- For one native stream, use the single-stream fast path: `scripts/v2-gate.py verify-stream --base TARGET@SHA`, repeated with `--expected-ref` immediately before landing; for consequential changes, add `--landing --verdict-file` with Vera's independent `PASS` (`VERIFIED_AGAINST none`) for the same `REF` and `BASE`. Skip the plan, DAG gates, and integration branch; ownership and clean-worktree checks still apply.
-- For parallel work, declare one acyclic graph with hard and read-only edges, one writer per path, and narrow reads bound to their providers. Use separate full worktrees. Brief each worker with `WORKFLOW: v2`, `STREAM`, `CHECKOUT`, `GOAL`, `WRITE OWNERSHIP`, `DO NOT EDIT`, `ACCEPT`, and applicable `DEPENDENCIES` and `READS`.
-- For parallel or dependent streams, require actual clean committed `REF` (`branch@sha`), target `BASE`, `VERIFIED_AGAINST` for every direct upstream, ownership checks, and independent read-only Vera review. Bind verdicts and observed checks to the exact revisions. Recheck stale dependencies and verify dependent changes in clean trials. Never attach a verdict without its evidence.
-- For parallel or dependent streams, require current ready and invalidate gates, then a separate combined check and join gate for DAG integration. Bind the combined verdict to `INTEGRATION_REF`, `BASE`, and all `INPUT_REFS`.
-- On a failed or stale gate, keep the original stream ID and recovery ledger, bound attempts, and verify the proposed recovery before advancing. Route edits to the owner, use a separate integration scope for combined recovery, and stop on exhaustion or a documented blocker.
-- On every path, require native approval for target merge, push, deployment, and publication.
-<!-- QUINTET ROUTED WORKFLOW END -->
-
-<!-- QUINTET RUNTIME START -->
-## Runtime
-`<launcher> plan <role>`; route: runtime via `task submit|step|land|resume` or `dispatch|wait|result`; never poll. Same authority.
-<!-- QUINTET RUNTIME END -->
 
 ## Web research
 
