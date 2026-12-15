@@ -10,7 +10,7 @@ Quintet adds four specialized subagents to Pi's coordinator. It uses native exte
 curl -fsSL https://raw.githubusercontent.com/LazyGreed/quintet/main/install.sh | sh
 ```
 
-Unattended Linux/macOS installation. Installs missing Pi, Node.js, both extensions, agents, skills and V2 instructions. Rerun to update. Restart Pi afterward.
+Unattended Linux/macOS installation. Installs missing Pi, Node.js, all five extensions, agents, skills and V2 instructions. Rerun to update. Restart Pi afterward.
 
 Project installation:
 
@@ -25,14 +25,27 @@ From a checkout, run `./install.sh`.
 | `--scope global\|project` | Global by default; project scope writes to the project root and `.pi/`. |
 | `--target PATH` | Project location; defaults to the current directory. |
 | `--dry-run` | Preview without configuration or dependency installation. |
-| `--no-web` | Disable worker web grants, retaining both extensions. |
+| `--no-web` | Disable worker web grants, retaining all five extensions. |
 
-Global installation honors `PI_CODING_AGENT_DIR` (default `~/.pi/agent`). Existing user instructions and Pi settings are preserved. Conflicting package registrations or unsafe configuration fail closed.
+Global installation honors `PI_CODING_AGENT_DIR` (default `~/.pi/agent`). Existing user instructions, unrelated settings, packages, and MCP servers are preserved. Quintet applies the managed defaults; conflicting package registrations or unsafe configuration fail closed.
 
-| Required extension | Pin |
+## Defaults
+
+The installer registers these unpinned npm packages and uses the three configuration templates below.
+
+| Extension | Purpose |
 | --- | --- |
-| [pi-subagents](https://www.npmjs.com/package/@tintinweb/pi-subagents) | 0.26.3 |
-| [pi-web-access](https://www.npmjs.com/package/pi-web-access) | 0.48.0 |
+| `@tintinweb/pi-subagents` | Native delegation |
+| `pi-web-access` | Web research |
+| `pi-blackhole` | Project memory |
+| `@narumitw/pi-lsp` | Language server tools |
+| `@monotykamary/pi-tps` | Token throughput metrics |
+
+- [settings.json](config/settings.json): codemode enabled, thinking blocks hidden, quiet startup.
+- [subagents.json](config/subagents.json): grouped joins, depth 1, no fallback agent.
+- [mcp.json](config/mcp.json): Chrome DevTools MCP enabled with codemode exposure and a 120-second timeout. Pi starts it via `npx -y chrome-devtools-mcp`; Chrome/Chromium is required for browser actions.
+
+Previously managed Quintet package pins migrate to unpinned registrations. Arbitrary third-party pins and project-local overrides are not silently replaced.
 
 ## Team
 
@@ -54,7 +67,7 @@ Routine tasks: delegate → implement → verify → report. Parallel work: assi
 
 ## Requirements and limits
 
-Pi >= 1.1.0; automatic Node provisioning uses Node.js 24.24.0 on Linux/glibc and macOS x64/arm64. Installing missing system packages requires sufficient permissions. Provider authentication is separate.
+Pi >= 1.1.0 with native MCP support; tested with Pi 1.10.0. Automatic Node provisioning uses Node.js 24.24.0 on Linux/glibc and macOS x64/arm64. Installing missing system packages requires sufficient permissions. Provider authentication is separate.
 
 Updates replace Quintet's managed instruction block, preserve surrounding rules and existing user-owned files, and back up modified configuration. Previously installed optional files are not automatically deleted.
 

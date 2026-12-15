@@ -22,7 +22,7 @@ def manifest(spec):
 def register(spec):
     pkg, name, version = manifest(spec)
     pkg.parent.mkdir(parents=True, exist_ok=True)
-    pkg.write_text(json.dumps({'name': name, 'version': version}))
+    pkg.write_text(json.dumps({'name': name, 'version': version or '1.0.0'}))
     if spec not in packages:
         packages.append(spec)
     settings.write_text(json.dumps(data) + '\n')
@@ -30,6 +30,8 @@ def register(spec):
 
 if args[0] == '--version':
     print('pi', os.environ['MOCK_PI_VERSION'])
+elif args == ['mcp', '--help']:
+    print('pi mcp list [--json]')
 elif args == ['list', '--no-approve']:
     if os.getenv('MOCK_PI_LIST_STATUS'):
         sys.exit(int(os.environ['MOCK_PI_LIST_STATUS']))

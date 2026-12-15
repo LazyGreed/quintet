@@ -13,7 +13,13 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bootstrap import ensure_pi
-PINS = ("npm:@tintinweb/pi-subagents@0.26.3", "npm:pi-web-access@0.48.0")
+DEFAULT_SETTINGS = json.loads((ROOT / "config/settings.json").read_text())
+DEFAULT_SUBAGENTS = json.loads((ROOT / "config/subagents.json").read_text())
+DEFAULT_MCP = json.loads((ROOT / "config/mcp.json").read_text())
+PACKAGES = tuple(DEFAULT_SETTINGS["packages"])
+# These exact pins were previously managed by Quintet. Other user pins are
+# left alone and conflicts are rejected instead of silently replacing them.
+LEGACY_PINS = {"npm:@tintinweb/pi-subagents@0.26.3", "npm:pi-web-access@0.48.0"}
 BEGIN, END = "<!-- QUINTET MANAGED START -->", "<!-- QUINTET MANAGED END -->"
 LEGACY = ("<!-- ALBERT MANAGED START -->", "<!-- ALBERT MANAGED END -->")
 MARKER = "Source default is [v2](skills/verification/references/v2.md). <!-- QUINTET WORKFLOW -->"
@@ -26,9 +32,6 @@ ROLES = {
 WEB = ", ".join("ext:pi-web-access/" + name for name in (
     "web_enable", "web_search", "fetch_content", "get_search_content", "source_check"))
 SKILLS = ("architecture", "domain-modeling", "documentation", "research", "verification")
-SUBAGENTS = {"maxSubagentDepth": 1, "defaultJoinMode": "group", "disableDefaultAgents": True,
-             "packageAgents": False, "fallbackSubagent": "none", "fleetView": False,
-             "widgetMode": "all"}
 
 
 def checked_text(path):
@@ -151,11 +154,71 @@ class Transaction:
             print("Restored files changed by this install; Pi package cache may remain.", file=sys.stderr)
 
 
+def json_object(path):
+    text = checked_text(path)
+    value = json.loads(text) if path.exists() else {}
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected a JSON object: {path}")
+    return value
+
+
+def json_bytes(value):
+    return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def package_source(entry):
+    return entry.get("source") if isinstance(entry, dict) else entry
+
+
+def configured_settings(path, final=False):
+    existing = json_object(path)
+    packages = existing.get("packages", [])
+    tools = existing.get("defaultTools", [])
+    if not isinstance(packages, list) or any(not isinstance(package_source(p), str) for p in packages):
+        raise ValueError(f"Expected package sources in {path}")
+    if not isinstance(tools, list) or not all(isinstance(t, str) for t in tools):
+        raise ValueError(f"Expected defaultTools string array in {path}")
+    # Drop only previous Quintet registrations, then let Pi install their
+    # unpinned replacements. Never discard a user's filtered registrations.
+    packages = [p for p in packages if not (
+        package_source(p) in LEGACY_PINS and (isinstance(p, str) or set(p) == {"source"}))]
+    if final:
+        packages = list(PACKAGES) + [p for p in packages if package_source(p) not in PACKAGES]
+    # Keep the user's other tool selections but always enable codemode.
+    tools = [t for t in tools if t not in ("codemode", "+codemode", "-codemode")] + ["+codemode"]
+    # Preserve plain codemode selections' replacement semantics. A lone plain
+    # codemode is a different tool selection from the inherited defaults.
+    if "codemode" in existing.get("defaultTools", []):
+        tools.insert(0, "codemode")
+        tools.remove("+codemode")
+    return {**DEFAULT_SETTINGS, **existing, "defaultTools": tools, "packages": packages,
+            "hideThinkingBlock": True, "quietStartup": True}
+
+
+def configured_mcp(path):
+    existing = json_object(path)
+    servers = existing.get("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise ValueError(f"Expected mcpServers object in {path}")
+    # Explicitly replace this managed server (including any disabled flag).
+    return {**existing, "mcpServers": {**servers, **DEFAULT_MCP["mcpServers"]}}
+
+
 def install_packages(tx, pi_dir, target, project):
+    settings = pi_dir / "settings.json"
+    subagents = pi_dir / "subagents.json"
+    mcp = pi_dir / "mcp.json"
+    # Validate all three config objects before bootstrap or package changes.
+    initial = configured_settings(settings)
+    workers = {**json_object(subagents), **DEFAULT_SUBAGENTS}
+    servers = configured_mcp(mcp)
     if tx.dry:
-        print("CHECK Pi >=1.1.0; install Pi and Node.js if missing")
-        for pin in PINS:
-            print(f"INSTALL IF ABSENT: pi install {pin} --no-approve")
+        print("CHECK Pi >=1.1.0 with native MCP; install Pi and Node.js if missing")
+        for package in PACKAGES:
+            print(f"INSTALL IF ABSENT: pi install {package} --no-approve")
+        tx.put(settings, json_bytes(configured_settings(settings, final=True)))
+        tx.put(subagents, json_bytes(workers))
+        tx.put(mcp, json_bytes(servers))
         return
     ensure_pi(pi_dir)
     env = dict(os.environ, PI_CODING_AGENT_DIR=str(pi_dir), NO_COLOR="1", FORCE_COLOR="0")
@@ -170,28 +233,37 @@ def install_packages(tx, pi_dir, target, project):
     match = re.search(r"(\d+)\.(\d+)\.(\d+)", version)
     if not match or tuple(map(int, match.groups())) < (1, 1, 0):
         raise ValueError(f"Pi >=1.1.0 required; found {version.strip()!r}")
-    settings = pi_dir / "settings.json"
+    if "pi mcp list" not in pi("mcp", "--help"):
+        raise ValueError("Pi build lacks native MCP support. Update Pi and rerun.")
+    # Bootstrap may create settings. Read them again before merging.
+    initial = configured_settings(settings)
+    workers = {**json_object(subagents), **DEFAULT_SUBAGENTS}
+    servers = configured_mcp(mcp)
+    tx.put(settings, json_bytes(initial))
+    tx.put(subagents, json_bytes(workers))
     project_settings = str(target / ".pi/settings.json") if project else ""
 
     def missing():
         listing = pi("list", "--no-approve")
         return subprocess.run(
             [sys.executable, "-I", "-B", str(ROOT / "lib/quintet_install/pi.py"),
-             str(settings), project_settings, listing, *PINS],
+             str(settings), project_settings, listing, *PACKAGES],
             check=True, text=True, stdout=subprocess.PIPE,
         ).stdout.strip().splitlines()
 
     absent = missing()
-    for pin in PINS:
-        if pin not in absent:
-            print(f"SKIP PI PACKAGE: {pin} is already registered; unchanged.")
+    for package in PACKAGES:
+        if package not in absent:
+            print(f"SKIP PI PACKAGE: {package} is already registered; unchanged.")
     if absent:
         tx.protect(settings)
-        for pin in absent:
-            print(f"INSTALL: pi install {pin} --no-approve", flush=True)
-            pi("install", pin, "--no-approve")
+        for package in absent:
+            print(f"INSTALL: pi install {package} --no-approve", flush=True)
+            pi("install", package, "--no-approve")
         if missing():
-            raise ValueError("Pi did not register both pinned extensions")
+            raise ValueError("Pi did not register all five required extensions")
+    tx.put(settings, json_bytes(configured_settings(settings, final=True)))
+    tx.put(mcp, json_bytes(servers))
 
 
 def main():
@@ -234,11 +306,6 @@ def main():
                 files[destination] = data
                 if source.stat().st_mode & 0o111:
                     modes[destination] = source.stat().st_mode & 0o777
-    subagents = pi_dir / "subagents.json"
-    if not subagents.exists():
-        files[subagents] = (json.dumps(SUBAGENTS, indent=2) + "\n").encode()
-    else:
-        checked_text(subagents)
     # Refuse invalid file destinations before package or instruction writes.
     for path in files:
         if path.is_symlink() or (path.exists() and not path.is_file()):

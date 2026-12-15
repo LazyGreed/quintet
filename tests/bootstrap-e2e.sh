@@ -72,7 +72,7 @@ chmod +x "$tmp/bin/curl"
 
 # Stream the installer from an unrelated directory: fetch source and install Pi
 # + Node + both extensions without a prompt. The fixture contains current files.
-for entry in install.sh AGENTS.md lib agents skills; do
+for entry in install.sh AGENTS.md lib agents skills config; do
     cp -R "$root/$entry" "$tmp/archive/quintet-main/"
 done
 tar -czf "$tmp/source.tar.gz" -C "$tmp/archive" quintet-main
@@ -85,10 +85,10 @@ from pathlib import Path
 import json, sys
 base = Path(sys.argv[1])
 assert "DONE" in (base / "stream.log").read_text()
-assert set(json.loads((base / "home/.pi/agent/settings.json").read_text())["packages"]) == {
-    "npm:@tintinweb/pi-subagents@0.26.3", "npm:pi-web-access@0.48.0"}
+for name in ("settings.json", "subagents.json", "mcp.json"):
+    assert json.loads((base / "home/.pi/agent" / name).read_text()) == json.loads((base / "archive/quintet-main/config" / name).read_text())
 assert len((base / "downloads").read_text().splitlines()) == 4
-assert len((base / "pi-actions").read_text().splitlines()) == 2
+assert len((base / "pi-actions").read_text().splitlines()) == 5
 PY
 
 # Second local run discovers the existing Pi and skips all downloads and writes.
@@ -98,7 +98,7 @@ from pathlib import Path
 import sys
 base = Path(sys.argv[1])
 assert len((base / "downloads").read_text().splitlines()) == 4
-assert len((base / "pi-actions").read_text().splitlines()) == 2
+assert len((base / "pi-actions").read_text().splitlines()) == 5
 assert "SKIP Pi: already installed" in (base / "repeat.log").read_text()
 assert "WRITE " not in (base / "repeat.log").read_text()
 PY
@@ -120,4 +120,4 @@ from pathlib import Path
 import sys
 assert "checksum verification failed" in Path(sys.argv[1]).read_text()
 PY
-printf 'bootstrap E2E PASS: streamed install, missing Pi/Node, both pins, no TTY, rerun, dry-run, checksum rejection\n'
+printf 'bootstrap E2E PASS: streamed install, missing Pi/Node, all five packages and exact JSON defaults, no TTY, rerun, dry-run, checksum rejection\n'

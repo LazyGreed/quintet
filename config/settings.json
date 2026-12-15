@@ -1,0 +1,14 @@
+{
+  "defaultTools": [
+    "+codemode"
+  ],
+  "packages": [
+    "npm:@tintinweb/pi-subagents",
+    "npm:pi-web-access",
+    "npm:pi-blackhole",
+    "npm:@narumitw/pi-lsp",
+    "npm:@monotykamary/pi-tps"
+  ],
+  "hideThinkingBlock": true,
+  "quietStartup": true
+}

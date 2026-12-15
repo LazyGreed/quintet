@@ -1,4 +1,4 @@
-"""Check pinned Pi registrations and the effective subagent fallback."""
+"""Check required Pi registrations and the effective subagent fallback."""
 
 import json
 import os
@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import sys
 
-user_settings, project_settings, listing, *pins = sys.argv[1:]
+user_settings, project_settings, listing, *required = sys.argv[1:]
 # Match JavaScript String.trim() in Pi and pi-subagents.
 js_whitespace = '\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
 resolved = {}
@@ -100,8 +100,8 @@ def registrations(filename, user):
 try:
     entries = [*registrations(user_settings, True), *registrations(project_settings, False)]
     missing = []
-    for pin in pins:
-        name, version = pin[4:].rsplit('@', 1)
+    for package in required:
+        name, version = parse_npm_spec(package[4:])
         short_name = name.rsplit('/', 1)[-1]
         matches = []
         for path, source, entry, npm_name, alias, manifest in entries:
@@ -110,17 +110,19 @@ try:
             if name in (npm_name, alias, (manifest or {}).get('name')) or alternate:
                 matches.append((path, source, entry, manifest))
         if not matches:
-            missing.append(pin)
+            missing.append(package)
         elif len(matches) > 1:
             locations = ', '.join(f'{source} in {path}' for path, source, _, _ in matches)
-            raise ValueError(f'ambiguous registrations for {pin}: {locations}')
+            raise ValueError(f'ambiguous registrations for {package}: {locations}')
         else:
             path, source, entry, manifest = matches[0]
-            if source != pin or isinstance(entry, dict) and set(entry) != {'source'}:
-                raise ValueError(f'{source} in {path} needs an unfiltered exact {pin} registration')
-            if not manifest or (manifest.get('name'), manifest.get('version')) != (name, version):
+            if path != Path(user_settings):
+                raise ValueError(f'{package} is registered locally in {path}; remove the conflicting project registration before installing globally')
+            if source != package or isinstance(entry, dict) and set(entry) != {'source'}:
+                raise ValueError(f'{source} in {path} needs an unfiltered {package} registration')
+            if not manifest or manifest.get('name') != name or not manifest.get('version') or (version is not None and manifest.get('version') != version):
                 actual = f"{manifest.get('name')}@{manifest.get('version')}" if manifest else 'missing package manifest'
-                raise ValueError(f'{pin} in {path} resolves to {actual}. Repair that installation before retrying.')
+                raise ValueError(f'{package} in {path} resolves to {actual}. Repair that installation before retrying.')
 except (OSError, ValueError) as error:
     sys.exit(f'Cannot inspect Pi packages: {error}')
 

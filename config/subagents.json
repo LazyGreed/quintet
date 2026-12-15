@@ -1,0 +1,9 @@
+{
+  "maxSubagentDepth": 1,
+  "defaultJoinMode": "group",
+  "disableDefaultAgents": true,
+  "packageAgents": false,
+  "fallbackSubagent": "none",
+  "fleetView": false,
+  "widgetMode": "all"
+}
