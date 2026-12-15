@@ -54,16 +54,24 @@ install --harness pi --workflow v2 --scope global --no-tui > "$tmp/repeat"
 ! grep -q '^WRITE\|^INSTALL:' "$tmp/repeat"
 cmp "$tmp/global-before" "$agent/AGENTS.md"
 [[ "$(wc -l < "$tmp/pi-actions")" -eq 2 ]]
-# Project scope keeps user rules, preserves custom personality, and removes web grants on request.
+# Project scope preserves user rules, removes old managed identity, and disables web grants on request.
 install --scope project --target "$project" --no-web > "$tmp/project-log"
 grep -Fx 'Keep these.' "$project/AGENTS.md"
 grep -Fx "$rule" "$project/AGENTS.md"
 ! grep -Fq 'ext:pi-web-access' "$project/.pi/agents/nora.md"
 grep -Fx 'extensions: false' "$project/.pi/agents/nora.md"
+[[ ! -e "$project/PERSONALITY.md" ]]
+! grep -Fq 'Main-agent personality' "$project/AGENTS.md"
+# Upgrade a legacy managed block without deleting any user-owned file.
 printf 'Name: Custom\nKeep replies concise.\n' > "$project/PERSONALITY.md"
+printf '# Project rules\nKeep these.\n<!-- QUINTET MANAGED START -->\n## Main-agent personality (user configuration)\nName: Custom\n<!-- QUINTET MANAGED END -->\n' > "$project/AGENTS.md"
 install --scope project --target "$project" > "$tmp/project-update"
-grep -Fx 'Name: Custom' "$project/AGENTS.md"
+! grep -Fq 'Name: Custom' "$project/AGENTS.md"
 grep -Fx 'Name: Custom' "$project/PERSONALITY.md"
+grep -Fx 'Keep these.' "$project/AGENTS.md"
+[[ -f "$project/.pi/skills/verification/references/v2.md" ]]
+[[ -f "$project/.pi/skills/verification/references/workflow.md" ]]
+[[ ! -d "$project/.pi/skills/alien-science-ideation" && ! -d "$project/.pi/skills/weight-space-network-audit" ]]
 [[ "$(grep -Fxc '<!-- QUINTET MANAGED START -->' "$project/AGENTS.md")" -eq 1 ]]
 # Reject other harnesses, workflows, malformed markers, and conflicting fallback.
 reject install --scope global --harness claude
@@ -92,4 +100,4 @@ git -C "$tmp/primary" -c user.name=Test -c user.email=test@example.invalid commi
 git -C "$tmp/primary" worktree add -qb feature "$tmp/linked"
 install --scope project --target "$tmp/linked" > "$tmp/linked-log"
 [[ -f "$tmp/primary/AGENTS.md" && ! -e "$tmp/linked/AGENTS.md" ]]
-echo 'install E2E PASS: Pi/V2, pins, rules, scope, linked checkout, idempotence, no-web, personality, rejection, rollback'
+echo 'install E2E PASS: Pi/V2, pins, rules, scope, linked checkout, idempotence, no-web, legacy upgrade, rejection, rollback'

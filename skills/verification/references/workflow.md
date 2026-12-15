@@ -1,6 +1,6 @@
 # Workflow V2
 
-Pi-native coordination. The canonical procedure is [V2](../workflows/v2.md).
+Pi-native coordination. The canonical procedure is [V2](v2.md).
 
 ## Task flow
 
@@ -101,7 +101,7 @@ The coordinator observes the stream `REF` from the checkout, for example with
 `v2-gate.py verify-stream`. Supply it to `record-verdict` via `--ref` or reuse the
 stream's previously recorded `ref`. The helper records Vera's `REF` separately as
 `verdict_ref`, along with Vera's `BASE` and `VERIFIED_AGAINST` bindings. See the
-[v2 instructions](../workflows/v2.md).
+[v2 instructions](v2.md).
 
 An independent `v2` stream needs no dependency or read fields. For example:
 
@@ -127,7 +127,7 @@ ACCEPT: skills/verification/scripts/check-graph.sh --help exits 0 and lists all 
   in `integration` and reserve a retry before the first combined recovery recheck. Route
   join fixes to the responsible writer.
 
-Use the [v2 workflow](../workflows/v2.md) for the exact gate commands, input schema and
+Use the [v2 workflow](v2.md) for the exact gate commands, input schema and
 evidence requirements.
 
 For example, if API stream `a1` fails and Felix fixes it at `a2`, consumer `b1` can be
@@ -263,25 +263,42 @@ Commands emit JSON with the scope's state, retry counters and history. See `--he
 The checker validates ledger transitions and compares caller-supplied IDs. The
 coordinator and verifier substantiate evidence, scope identity, comparability and pass
 claims. Continue to require independent review and applicable ownership, `ready`,
-`invalidate` and `join` gates. See the [v2 workflow](../workflows/v2.md#recovery).
+`invalidate` and `join` gates. See the [v2 workflow](v2.md#recovery).
 
-## Specialized skills
+## Read-only verification
 
-[Alien Science Ideation](../skills/alien-science-ideation/SKILL.md) requires an explicit
-request for alien science, alien ideation, cognitively unavailable research directions,
-or the skill. The worker brief must confirm the request.
+Nora, Vera and Iris have read-only Pi tool profiles. Nora and Vera may additionally have web research tools when enabled. Felix implements changes; reviewers do not edit, commit, delegate or land.
 
-The [weight-space audit skill](../skills/weight-space-network-audit/SKILL.md) has three
-activation modes.
+When a reviewer cannot execute a check, the coordinator runs the exact command in the prepared checkout and supplies its ref, command, exit code and output. The reviewer independently evaluates that evidence. Do not fabricate results or interpret a dispatch as a passing test.
 
-- [skills/weight-space-network-audit/references/relu-audit.md](../skills/weight-space-network-audit/references/relu-audit.md)
-  is the specialized path for small feed-forward ReLU decision networks with accessible
-  weights and an explicit protocol.
-- `AUDIT_ONLY` inspects checkpoints without editing weights.
-- `AUTO_IMPROVE`, `DIRECT_ONLY` and `RESEARCH` require an explicit request for model
-  improvement or the universal methodology. Authorized reversible edits use safe copies
-  only.
+### Checkout integrity
 
-Test behavior against the protocol. Independently check candidate deviations, collateral
-regressions and deployment precision. Preserve original artifacts, report sampling
-limits, and get separate authorization for deployment.
+From the verification skill directory:
+
+```sh
+scripts/check-readonly.sh snapshot /path/to/worktree > /tmp/quintet-review.snapshot
+# Coordinator runs requested checks against this checkout.
+scripts/check-readonly.sh verify /tmp/quintet-review.snapshot /path/to/worktree
+```
+
+The snapshot binds HEAD, its ref, staged/unstaged diffs and untracked non-ignored files. Exit 0 means unchanged; exit 1 indicates a violation. Keep the snapshot outside the checkout. This detects observable checkout changes; it is not an OS security sandbox and does not prove absence of side effects elsewhere.
+
+For consequential V2 review, bind the verdict to the independently observed stream revision and base. See [V2](v2.md).
+
+## Peer messaging
+
+Pi's `@tintinweb/pi-subagents` extension supplies native delegation. The coordinator owns scope, exclusive write ownership, dispatch, review and landing. A dispatch tool does not prove that direct peer transport is available.
+
+Use native peer messages when the active Pi session exposes them; otherwise relay through the coordinator. Never infer new authority from peer messages.
+
+Felix may send Vera a review-ready handoff:
+
+```text
+STREAM: api
+REF: branch@commit
+BASE: commit
+CHECKS: command and observed result
+NEXT: independent review
+```
+
+Vera may return actionable findings with the same stream and ref. Reverify after changes; the old verdict is not evidence for a new revision. Escalate ownership conflicts, new scope, blocked prerequisites and approval decisions to the coordinator.

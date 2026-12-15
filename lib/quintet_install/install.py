@@ -16,7 +16,7 @@ from bootstrap import ensure_pi
 PINS = ("npm:@tintinweb/pi-subagents@0.26.3", "npm:pi-web-access@0.48.0")
 BEGIN, END = "<!-- QUINTET MANAGED START -->", "<!-- QUINTET MANAGED END -->"
 LEGACY = ("<!-- ALBERT MANAGED START -->", "<!-- ALBERT MANAGED END -->")
-MARKER = "Source default is [v2](workflows/v2.md). <!-- QUINTET WORKFLOW -->"
+MARKER = "Source default is [v2](skills/verification/references/v2.md). <!-- QUINTET WORKFLOW -->"
 ROLES = {
     "nora": ("Read-only investigation, architecture, research, root-cause analysis.", "cyan"),
     "felix": ("Implement one bounded code change; perform targeted verification.", "green"),
@@ -25,8 +25,7 @@ ROLES = {
 }
 WEB = ", ".join("ext:pi-web-access/" + name for name in (
     "web_enable", "web_search", "fetch_content", "get_search_content", "source_check"))
-SKILLS = ("architecture", "domain-modeling", "documentation", "research", "verification",
-          "alien-science-ideation", "weight-space-network-audit")
+SKILLS = ("architecture", "domain-modeling", "documentation", "research", "verification")
 SUBAGENTS = {"maxSubagentDepth": 1, "defaultJoinMode": "group", "disableDefaultAgents": True,
              "packageAgents": False, "fallbackSubagent": "none", "fleetView": False,
              "widgetMode": "all"}
@@ -57,18 +56,14 @@ def merge_instructions(original, body):
     return before + BEGIN + "\n" + body.rstrip() + "\n" + END + "\n" + after
 
 
-def render(personality):
+def render():
     before, after, _ = split_managed(checked_text(ROOT / "AGENTS.md"))
     instructions = before + after
     if instructions.count(MARKER) != 1:
         raise ValueError("Missing or repeated V2 workflow marker")
-    workflow = checked_text(ROOT / "workflows/v2.md")
+    workflow = checked_text(ROOT / "skills/verification/references/v2.md")
     instructions = instructions.replace(MARKER, "#" + workflow.rstrip())
-    return instructions.rstrip() + (
-        "\n\n## Main-agent personality (user configuration)\n\n"
-        "This section controls only the coordinator name and communication style. "
-        "Role, permissions, approvals, and verification rules above always take priority.\n\n"
-    ) + personality.rstrip("\n") + "\n"
+    return instructions.rstrip() + "\n"
 
 
 def agent(role, with_web):
@@ -83,14 +78,6 @@ def agent(role, with_web):
     if role != "felix":
         profile += f"extensions: {'pi-web-access' if with_web and role != 'iris' else 'false'}\n"
     return profile + "---\n\n" + checked_text(ROOT / "agents" / f"{role}.md")
-
-
-def check_personality(text):
-    first = text.splitlines()[0] if text else ""
-    if not first.startswith("Name: ") or not first[6:].strip() or len(first[6:]) > 64:
-        raise ValueError("Personality must start with Name: followed by 1–64 printable characters")
-    if not first[6:].isprintable() or any(x in text.splitlines() for x in (BEGIN, END, *LEGACY)):
-        raise ValueError("Invalid personality name or managed marker")
 
 
 class Transaction:
@@ -234,14 +221,8 @@ def main():
     pi_dir = Path(os.environ.get("PI_CODING_AGENT_DIR", str(Path.home() / ".pi/agent"))).expanduser().resolve()
     root = target / ".pi" if project else pi_dir
     instructions = target / "AGENTS.md" if project else pi_dir / "AGENTS.md"
-    personality_path = target / "PERSONALITY.md" if project else ROOT / "PERSONALITY.md"
-    personality = checked_text(personality_path) if personality_path.exists() or personality_path.is_symlink() else checked_text(ROOT / "PERSONALITY.md")
-    check_personality(personality)
-    files = {}
+    files = {instructions: merge_instructions(checked_text(instructions), render()).encode()}
     modes = {}
-    if project and not personality_path.exists():
-        files[personality_path] = personality.encode()
-    files[instructions] = merge_instructions(checked_text(instructions), render(personality)).encode()
     for role in ROLES:
         files[root / "agents" / f"{role}.md"] = agent(role, args.web).encode()
     for skill in SKILLS:
@@ -249,17 +230,10 @@ def main():
             if source.is_file():
                 rel = source.relative_to(ROOT / "skills")
                 data = source.read_bytes()
-                if str(rel) == "verification/SKILL.md":
-                    data = data.replace(b"](../../docs/", b"](references/")
                 destination = root / "skills" / rel
                 files[destination] = data
                 if source.stat().st_mode & 0o111:
                     modes[destination] = source.stat().st_mode & 0o777
-    references = root / "skills/verification/references"
-    for name in ("workflows/v2.md", "docs/workflow.md", "docs/read-only-verification.md", "docs/peer-messaging.md"):
-        data = (ROOT / name).read_bytes().replace(b"](../workflows/", b"](")
-        data = data.replace(b"](../skills/", b"](../../")
-        files[references / Path(name).name] = data
     subagents = pi_dir / "subagents.json"
     if not subagents.exists():
         files[subagents] = (json.dumps(SUBAGENTS, indent=2) + "\n").encode()

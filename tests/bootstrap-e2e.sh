@@ -72,7 +72,7 @@ chmod +x "$tmp/bin/curl"
 
 # Stream the installer from an unrelated directory: fetch source and install Pi
 # + Node + both extensions without a prompt. The fixture contains current files.
-for entry in install.sh AGENTS.md PERSONALITY.md lib agents skills workflows docs; do
+for entry in install.sh AGENTS.md lib agents skills; do
     cp -R "$root/$entry" "$tmp/archive/quintet-main/"
 done
 tar -czf "$tmp/source.tar.gz" -C "$tmp/archive" quintet-main

@@ -1,71 +1,63 @@
 # Quintet
 
-**A five-role coding team for Pi. One workflow: V2.**
+**Pi-native coding team. V2 only.**
 
-Quintet adds a coordinator and four specialized subagents to your existing Pi session. It uses native extensions, Git worktrees, and revision-bound verification; no daemon, external runtime, or replacement harness.
+Quintet adds four specialized subagents to Pi's coordinator. It uses native extensions, Git worktrees, dependency-aware scheduling and revision-bound verification.
 
 ## Install
-
-Linux/macOS, unattended:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/LazyGreed/quintet/main/install.sh | sh
 ```
 
-Installs Pi if missing, Node.js if needed, both required extensions, agents, skills and the V2 workflow. No prompts. Rerun to update Quintet; an existing compatible Pi is preserved.
+Unattended Linux/macOS installation. Installs missing Pi, Node.js, both extensions, agents, skills and V2 instructions. Rerun to update. Restart Pi afterward.
 
-For a project:
+Project installation:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/LazyGreed/quintet/main/install.sh | sh -s -- --scope project
 ```
 
-Use `--dry-run` to preview installation, or run `./install.sh` from a checkout. Restart Pi after installation. Existing user rules and model settings are preserved. Model-provider authentication is separate.
+From a checkout, run `./install.sh`.
 
-The installer registers exactly these required extensions when missing:
+| Option | Purpose |
+| --- | --- |
+| `--scope global\|project` | Global by default; project scope writes to the project root and `.pi/`. |
+| `--target PATH` | Project location; defaults to the current directory. |
+| `--dry-run` | Preview without configuration or dependency installation. |
+| `--no-web` | Disable worker web grants, retaining both extensions. |
 
-| Extension | Pin | Purpose |
-| --- | --- | --- |
-| [pi-subagents](https://www.npmjs.com/package/@tintinweb/pi-subagents) | 0.26.3 | Native delegation |
-| [pi-web-access](https://www.npmjs.com/package/pi-web-access) | 0.48.0 | Web research |
+Global installation honors `PI_CODING_AGENT_DIR` (default `~/.pi/agent`). Existing user instructions and Pi settings are preserved. Conflicting package registrations or unsafe configuration fail closed.
+
+| Required extension | Pin |
+| --- | --- |
+| [pi-subagents](https://www.npmjs.com/package/@tintinweb/pi-subagents) | 0.26.3 |
+| [pi-web-access](https://www.npmjs.com/package/pi-web-access) | 0.48.0 |
 
 ## Team
 
-| Agent | Responsibility |
+| Role | Responsibility |
 | --- | --- |
-| Denia (coordinator) | Scope, delegation, evidence, decisions |
+| Coordinator | Scope, delegation, evidence, decisions |
 | Nora | Research and root-cause analysis |
 | Felix | Implementation and focused checks |
 | Vera | Independent diff and evidence review |
 | Iris | Acceptance and smoke verification |
 
-## V2
+## Workflow
 
-```mermaid
-flowchart TD
-    A[Define acceptance] --> B{Independent streams?}
-    B -->|One| C[Felix implements]
-    B -->|Several| D[Assign exclusive ownership and DAG]
-    D --> E[Run ready streams in linked worktrees]
-    C --> F[Verify current revision]
-    E --> F
-    F --> G[Independent review when required]
-    G --> H{Evidence stale?}
-    H -->|Yes| F
-    H -->|No| I[Verified integration and combined checks]
-    I --> J[Report observed results and gaps]
-```
+Routine tasks: delegate → implement → verify → report. Parallel work: assign exclusive ownership → execute dependency-ready streams in worktrees → independently review → integrate and verify the combined result.
 
-Routine changes use the single-stream fast path. Parallel work uses dependency-aware readiness, stale-evidence invalidation, revision-bound review and a separate integration check. Recovery is scoped; never infer success from a dispatch.
+- [Coordinator instructions](AGENTS.md)
+- [V2 workflow](skills/verification/references/v2.md)
+- [Gate and recovery reference](skills/verification/references/workflow.md)
 
-## Documentation
+## Requirements and limits
 
-[Quickstart](docs/quickstart.md) · [Installer](docs/install.md) · [V2 workflow](workflows/v2.md) · [Gate reference](docs/workflow.md) · [Read-only verification](docs/read-only-verification.md) · [Peer messaging](docs/peer-messaging.md)
+Pi >= 1.1.0; automatic Node provisioning uses Node.js 24.24.0 on Linux/glibc and macOS x64/arm64. Installing missing system packages requires sufficient permissions. Provider authentication is separate.
 
-## Status and scope
+Updates replace Quintet's managed instruction block, preserve surrounding rules and existing user-owned files, and back up modified configuration. Previously installed optional files are not automatically deleted.
 
-Main supports Pi/V2 only. The previous multi-harness/V1/V3 implementation is preserved on the `personal` branch. Existing non-Pi installations are not automatically removed.
-
-Offline tests exercise installer behavior and Git verification. Live model behavior, provider costs, and performance comparisons are not established by these tests.
+The multi-harness implementation remains on [personal](https://github.com/LazyGreed/quintet/tree/personal). Tests cover installer and Git gates; live model behavior is not guaranteed.
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
