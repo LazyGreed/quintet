@@ -6,16 +6,21 @@ Quintet adds a coordinator and four specialized subagents to your existing Pi se
 
 ## Install
 
-Requires Pi >= 1.1.0, Python 3, Bash, and Git for worktree-based tasks.
+Linux/macOS, unattended:
 
 ```sh
-git clone https://github.com/LazyGreed/quintet.git
-cd quintet
-./install.sh --scope global --dry-run
-./install.sh --scope global
+curl -fsSL https://raw.githubusercontent.com/LazyGreed/quintet/main/install.sh | sh
 ```
 
-For one project: `./install.sh --scope project --target /path/to/project`. Restart Pi after installation. Existing user rules and model settings are preserved.
+Installs Pi if missing, Node.js if needed, both required extensions, agents, skills and the V2 workflow. No prompts. Rerun to update Quintet; an existing compatible Pi is preserved.
+
+For a project:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/LazyGreed/quintet/main/install.sh | sh -s -- --scope project
+```
+
+Use `--dry-run` to preview installation, or run `./install.sh` from a checkout. Restart Pi after installation. Existing user rules and model settings are preserved. Model-provider authentication is separate.
 
 The installer registers exactly these required extensions when missing:
 

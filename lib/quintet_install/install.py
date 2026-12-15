@@ -11,6 +11,8 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bootstrap import ensure_pi
 PINS = ("npm:@tintinweb/pi-subagents@0.26.3", "npm:pi-web-access@0.48.0")
 BEGIN, END = "<!-- QUINTET MANAGED START -->", "<!-- QUINTET MANAGED END -->"
 LEGACY = ("<!-- ALBERT MANAGED START -->", "<!-- ALBERT MANAGED END -->")
@@ -164,16 +166,18 @@ class Transaction:
 
 def install_packages(tx, pi_dir, target, project):
     if tx.dry:
-        print("CHECK Pi >=1.1.0 before install")
+        print("CHECK Pi >=1.1.0; install Pi and Node.js if missing")
         for pin in PINS:
             print(f"INSTALL IF ABSENT: pi install {pin} --no-approve")
         return
+    ensure_pi(pi_dir)
     env = dict(os.environ, PI_CODING_AGENT_DIR=str(pi_dir), NO_COLOR="1", FORCE_COLOR="0")
     cwd = target if project else Path.home()
 
     def pi(*args):
         return subprocess.run(["pi", *args], cwd=cwd, env=env, check=True,
-                              stdout=subprocess.PIPE, text=True).stdout
+                              stdout=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
+                              start_new_session=True).stdout
 
     version = pi("--version")
     match = re.search(r"(\d+)\.(\d+)\.(\d+)", version)
@@ -204,7 +208,7 @@ def install_packages(tx, pi_dir, target, project):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Install Quintet for Pi (V2 only).")
+    parser = argparse.ArgumentParser(description="Install Quintet for Pi (V2 only), unattended.")
     parser.add_argument("--scope", choices=("global", "project"))
     parser.add_argument("--target", type=Path)
     parser.add_argument("--harness", choices=("pi",), default="pi", help=argparse.SUPPRESS)
@@ -213,17 +217,8 @@ def main():
     parser.add_argument("--no-web", dest="web", action="store_false")
     parser.add_argument("--with-web", dest="web", action="store_true")
     parser.add_argument("--no-tui", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--tui", action="store_true", help="Choose scope interactively.")
     parser.set_defaults(web=True)
     args = parser.parse_args()
-    interactive = args.tui or (len(sys.argv) == 1 and not args.no_tui)
-    if interactive and not (sys.stdin.isatty() and sys.stdout.isatty()):
-        parser.error("Interactive install requires a TTY; pass --scope for scripts.")
-    if interactive:
-        answer = input("Pi / V2 install scope: [g]lobal or [p]roject? [g] ").strip().lower()
-        if answer not in ("", "g", "global", "p", "project"):
-            parser.error("Invalid scope")
-        args.scope = "project" if answer in ("p", "project") else "global"
     scope = args.scope or "global"
     project = scope == "project"
     if args.target and not project:
@@ -274,11 +269,6 @@ def main():
     for path in files:
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise ValueError(f"Not a regular destination: {path}")
-    if interactive and not args.dry_run:
-        print(f"Install into {root} and register the two pinned Pi extensions.")
-        if input("Proceed? [y/N] ").strip().lower() not in ("y", "yes"):
-            print("CANCELLED")
-            return
     tx = Transaction(args.dry_run)
     print("WORKFLOW v2")
     try:

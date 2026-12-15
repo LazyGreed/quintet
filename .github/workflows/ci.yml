@@ -18,6 +18,8 @@ jobs:
           while IFS= read -r -d '' file; do
             bash -n "$file"
           done < <(git ls-files -z -- '*.sh')
+      - name: Unattended bootstrap E2E
+        run: bash tests/bootstrap-e2e.sh
       - name: Pi installer E2E
         run: bash tests/install-e2e.sh
       - name: Ownership checker E2E
