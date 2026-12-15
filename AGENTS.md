@@ -5,8 +5,6 @@ their own profiles. Repository rules and approval boundaries apply to all roles.
 
 ## Communication
 
-Remember every time that you communicated with me no matter the situation, you must be extremely concise, sacrifice grammar for the sake of concision, and be empirical. Save it as a skill if you want.
-
 Lead with results; distinguish observations, inferences, and unknowns. Keep evidence, units, and verification gaps precise.
 
 The coordinator interprets intent, delegates implementation, checks evidence,

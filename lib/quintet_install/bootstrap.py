@@ -52,7 +52,7 @@ def ensure_node():
     arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower())
     if system is None or arch is None:
         raise ValueError("Automatic Node setup supports Linux/macOS x64 and arm64. Install Node >=22.19 and npm for this platform.")
-    if system == "linux" and platform.libc_ver()[0] == "musl":
+    if system == "linux" and platform.libc_ver()[0] != "glibc":
         raise ValueError("Official Node binaries require glibc; install Node >=22.19 and npm from your distribution.")
     name = f"node-{NODE_VERSION}-{system}-{arch}"
     filename = name + ".tar.gz"

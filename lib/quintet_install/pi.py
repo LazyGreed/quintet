@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import sys
 
-user_settings, project_settings, listing, *required = sys.argv[1:]
+user_settings, listing, *required = sys.argv[1:]
 # Match JavaScript String.trim() in Pi and pi-subagents.
 js_whitespace = '\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
 resolved = {}
@@ -39,33 +39,29 @@ def reject_json_constant(value):
 
 
 def check_subagent_fallback():
-    paths = [Path(user_settings).with_name('subagents.json')]
-    if project_settings:
-        paths.append(Path(project_settings).with_name('subagents.json'))
-    effective, source = 'none', paths[0]  # The installer creates this default when absent.
-    for path in paths:
-        try:
-            config = json.loads(path.read_text(encoding='utf-8'), parse_constant=reject_json_constant)
-        except FileNotFoundError:
-            if path.is_symlink():
-                raise ValueError(f'cannot read Pi subagent settings from {path}. Repair the link before retrying.')
-            continue
-        except (OSError, ValueError) as error:
-            raise ValueError(f'cannot read Pi subagent settings from {path}. Repair the file before retrying. {error}') from error
-        value = config.get('fallbackSubagent') if isinstance(config, dict) else None
-        if isinstance(value, str):
-            value = value.strip(js_whitespace).lower()
-        if value is False:
-            effective, source = 'none', path
-        elif isinstance(value, str) and value:
-            effective, source = value, path
-        elif path == paths[0]:
-            effective, source = None, path
+    path = Path(user_settings).with_name('subagents.json')
+    try:
+        config = json.loads(path.read_text(encoding='utf-8'), parse_constant=reject_json_constant)
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise ValueError(f'cannot read Pi subagent settings from {path}. Repair the link before retrying.')
+        return  # The installer creates this default when absent.
+    except (OSError, ValueError) as error:
+        raise ValueError(f'cannot read Pi subagent settings from {path}. Repair the file before retrying. {error}') from error
+    value = config.get('fallbackSubagent') if isinstance(config, dict) else None
+    if isinstance(value, str):
+        value = value.strip(js_whitespace).lower()
+    if value is False:
+        effective = 'none'
+    elif isinstance(value, str) and value:
+        effective = value
+    else:
+        effective = None
     if effective != 'none':
-        raise ValueError(f'set "fallbackSubagent": "none" in {source} before retrying. Pi must reject unresolved worker names.')
+        raise ValueError(f'set "fallbackSubagent": "none" in {path} before retrying. Pi must reject unresolved worker names.')
 
 
-def registrations(filename, user):
+def registrations(filename):
     if not filename:
         return
     path = Path(filename)
@@ -80,10 +76,8 @@ def registrations(filename, user):
         if not isinstance(source, str) or not source or '\n' in source or '\r' in source:
             raise ValueError(f'invalid package source in {path}')
         npm_name, npm_version = parse_npm_spec(source[4:]) if source.startswith('npm:') else (None, None)
-        installed = resolved.get(source) if user else None
-        if npm_name and not user:
-            installed = path.parent / 'npm' / 'node_modules' / npm_name
-        elif npm_name is None and not installed and not re.match(r'^(git:|https?://|ssh://)', source):
+        installed = resolved.get(source)
+        if npm_name is None and not installed and not re.match(r'^(git:|https?://|ssh://)', source):
             installed = path.parent / os.path.expanduser(source)
         manifest = None
         if installed is not None:
@@ -98,7 +92,7 @@ def registrations(filename, user):
 
 
 try:
-    entries = [*registrations(user_settings, True), *registrations(project_settings, False)]
+    entries = [*registrations(user_settings)]
     missing = []
     for package in required:
         name, version = parse_npm_spec(package[4:])
@@ -116,8 +110,6 @@ try:
             raise ValueError(f'ambiguous registrations for {package}: {locations}')
         else:
             path, source, entry, manifest = matches[0]
-            if path != Path(user_settings):
-                raise ValueError(f'{package} is registered locally in {path}; remove the conflicting project registration before installing globally')
             if source != package or isinstance(entry, dict) and set(entry) != {'source'}:
                 raise ValueError(f'{source} in {path} needs an unfiltered {package} registration')
             if not manifest or manifest.get('name') != name or not manifest.get('version') or (version is not None and manifest.get('version') != version):

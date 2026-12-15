@@ -13,7 +13,7 @@ Pi-native coordination. The canonical procedure is [V2](v2.md).
 5. Report `DONE`, `PARTIAL` or `BLOCKED` with observed results. Mark unrun checks
    `NOT RUN`.
 
-Both workflows use risk-based review for routine single-stream work. For parallel work:
+Use risk-based review for routine single-stream work. For parallel work:
 
 - Give each writer exclusive ownership and an isolated native checkout.
 - Assign shared and planned files, including lockfiles and generated outputs, to one
@@ -29,8 +29,8 @@ Both workflows use risk-based review for routine single-stream work. For paralle
 
 ## Checkout placement
 
-The coordinator prepares native V1 and V2 checkouts. V3 uses the same layout
-under the target repository's primary checkout:
+The coordinator prepares native V2 checkouts under the target repository's
+primary checkout:
 
 | Checkout | Path relative to the primary checkout |
 | --- | --- |
@@ -63,7 +63,7 @@ creation. An operator may authorize an external `create --root DIR` outside
 existing checkouts. Git scratch indexes, plans and evidence can use temporary
 storage outside worker checkouts.
 
-For native V1 and V2, remove a completed checkout only after its workers and
+Remove a completed checkout only after its workers and
 verification have finished, the clean checkout still matches its pinned ref, and
 the landed or authorized integration contains that tip. Run
 `git -C "$checkout" ls-files --others` without exclusion flags to check for
@@ -167,8 +167,7 @@ copies it into the Pi verification skill.
 
 > [!IMPORTANT]
 > Running `v2` recovery requires Python 3.7 or newer with the standard-library `sqlite3`
-> module on the coordinator's machine, including on hosts whose installer can run
-> without Python.
+> module on the coordinator's machine.
 
 <details>
 <summary><strong>Ledger rules: scopes, attempts, failure IDs, strategy, blockers and resume</strong></summary>

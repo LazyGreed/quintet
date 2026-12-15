@@ -204,7 +204,7 @@ def configured_mcp(path):
     return {**existing, "mcpServers": {**servers, **DEFAULT_MCP["mcpServers"]}}
 
 
-def install_packages(tx, pi_dir, target, project):
+def install_packages(tx, pi_dir):
     settings = pi_dir / "settings.json"
     subagents = pi_dir / "subagents.json"
     mcp = pi_dir / "mcp.json"
@@ -222,7 +222,7 @@ def install_packages(tx, pi_dir, target, project):
         return
     ensure_pi(pi_dir)
     env = dict(os.environ, PI_CODING_AGENT_DIR=str(pi_dir), NO_COLOR="1", FORCE_COLOR="0")
-    cwd = target if project else Path.home()
+    cwd = Path.home()
 
     def pi(*args):
         return subprocess.run(["pi", *args], cwd=cwd, env=env, check=True,
@@ -241,13 +241,12 @@ def install_packages(tx, pi_dir, target, project):
     servers = configured_mcp(mcp)
     tx.put(settings, json_bytes(initial))
     tx.put(subagents, json_bytes(workers))
-    project_settings = str(target / ".pi/settings.json") if project else ""
 
     def missing():
         listing = pi("list", "--no-approve")
         return subprocess.run(
             [sys.executable, "-I", "-B", str(ROOT / "lib/quintet_install/pi.py"),
-             str(settings), project_settings, listing, *PACKAGES],
+             str(settings), listing, *PACKAGES],
             check=True, text=True, stdout=subprocess.PIPE,
         ).stdout.strip().splitlines()
 
@@ -268,8 +267,6 @@ def install_packages(tx, pi_dir, target, project):
 
 def main():
     parser = argparse.ArgumentParser(description="Install Quintet for Pi (V2 only), unattended.")
-    parser.add_argument("--scope", choices=("global", "project"))
-    parser.add_argument("--target", type=Path)
     parser.add_argument("--harness", choices=("pi",), default="pi", help=argparse.SUPPRESS)
     parser.add_argument("--workflow", choices=("v2",), default="v2", help=argparse.SUPPRESS)
     parser.add_argument("--dry-run", action="store_true")
@@ -278,21 +275,9 @@ def main():
     parser.add_argument("--no-tui", action="store_true", help=argparse.SUPPRESS)
     parser.set_defaults(web=True)
     args = parser.parse_args()
-    scope = args.scope or "global"
-    project = scope == "project"
-    if args.target and not project:
-        parser.error("--target requires --scope project")
-    target = (args.target or Path.cwd()).resolve()
-    if project and not target.is_dir():
-        parser.error(f"Not a directory: {target}")
-    if project and shutil.which("git"):
-        target = Path(subprocess.run(
-            [sys.executable, "-B", str(ROOT / "skills/verification/scripts/worktree-placement.py"),
-             "--repo", str(target), "project"], text=True, stdout=subprocess.PIPE, check=True
-        ).stdout.strip())
     pi_dir = Path(os.environ.get("PI_CODING_AGENT_DIR", str(Path.home() / ".pi/agent"))).expanduser().resolve()
-    root = target / ".pi" if project else pi_dir
-    instructions = target / "AGENTS.md" if project else pi_dir / "AGENTS.md"
+    root = pi_dir
+    instructions = pi_dir / "AGENTS.md"
     files = {instructions: merge_instructions(checked_text(instructions), render()).encode()}
     modes = {}
     for role in ROLES:
@@ -313,16 +298,16 @@ def main():
     tx = Transaction(args.dry_run)
     print("WORKFLOW v2")
     try:
-        install_packages(tx, pi_dir, target, project)
+        install_packages(tx, pi_dir)
         for path, data in files.items():
             tx.put(path, data, modes.get(path))
     except (OSError, ValueError, subprocess.CalledProcessError, KeyboardInterrupt):
         if not tx.dry:
             tx.rollback()
         raise
-    settings_backup = tx.saved.get(pi_dir / "settings.json")
-    if settings_backup is not None:
-        settings_backup.unlink(missing_ok=True)
+    for backup in tx.saved.values():
+        if backup is not None:
+            backup.unlink(missing_ok=True)
     print("DONE")
 
 
