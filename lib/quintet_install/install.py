@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -204,6 +206,55 @@ def configured_mcp(path):
     return {**existing, "mcpServers": {**servers, **DEFAULT_MCP["mcpServers"]}}
 
 
+def load_models_payload(models_url=None, models_json=None):
+    if models_url and models_json:
+        raise ValueError("Specify at most one of --models-url or --models-json")
+    if models_url:
+        req = urllib.request.Request(
+            models_url,
+            headers={"Accept": "application/json", "User-Agent": "quintet-installer/1.0"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw = resp.read().decode("utf-8")
+        except (urllib.error.URLError, OSError) as exc:
+            raise ValueError(f"Failed to fetch models bundle from {models_url}: {exc}") from exc
+    elif models_json == "-":
+        raw = sys.stdin.read()
+    else:
+        raw = checked_text(Path(models_json).expanduser().resolve())
+        if not raw:
+            raise ValueError(f"Models JSON file is empty or missing: {models_json}")
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid models JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("Expected models JSON root to be an object")
+    return payload
+
+
+def configured_models(path, payload):
+    existing = json_object(path)
+    providers = existing.get("providers", {})
+    if not isinstance(providers, dict):
+        raise ValueError(f"Expected providers object in {path}")
+    if "providers" in payload:
+        incoming = payload["providers"]
+        if not isinstance(incoming, dict):
+            raise ValueError("Expected providers object in models payload")
+    elif "baseUrl" in payload and "models" in payload:
+        incoming = {"zako": payload}
+    else:
+        incoming = payload
+    merged = {
+        "$schema": existing.get("$schema") or payload.get("$schema") or "https://pi.dev/schemas/models.schema.json",
+        **existing,
+        "providers": {**providers, **incoming},
+    }
+    return merged
+
+
 def install_packages(tx, pi_dir):
     settings = pi_dir / "settings.json"
     subagents = pi_dir / "subagents.json"
@@ -273,6 +324,8 @@ def main():
     parser.add_argument("--no-web", dest="web", action="store_false")
     parser.add_argument("--with-web", dest="web", action="store_true")
     parser.add_argument("--no-tui", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--models-url", help="URL to fetch Pi models.json provider config to merge into ~/.pi/agent/models.json.")
+    parser.add_argument("--models-json", help="Path to Pi models.json provider config (or '-' for stdin) to merge into ~/.pi/agent/models.json.")
     parser.set_defaults(web=True)
     args = parser.parse_args()
     pi_dir = Path(os.environ.get("PI_CODING_AGENT_DIR", str(Path.home() / ".pi/agent"))).expanduser().resolve()
@@ -282,6 +335,11 @@ def main():
     modes = {}
     for role in ROLES:
         files[root / "agents" / f"{role}.md"] = agent(role, args.web).encode()
+    if args.models_url or args.models_json:
+        models_payload = load_models_payload(args.models_url, args.models_json)
+        models_path = pi_dir / "models.json"
+        files[models_path] = json_bytes(configured_models(models_path, models_payload))
+        modes[models_path] = 0o600
     for skill in SKILLS:
         for source in sorted((ROOT / "skills" / skill).rglob("*")):
             if source.is_file():
