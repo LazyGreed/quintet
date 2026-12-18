@@ -375,5 +375,59 @@ class TestV4Net(unittest.TestCase):
         self.assertLess(cli_report["elapsed_ms"], 200.0)
 
 
+    def test_custom_finite_permit_pool_seeded(self) -> None:
+        plan = {
+            "streams": [
+                {
+                    "id": "s1",
+                    "project": "core",
+                    "write": ["src/a.py"],
+                    "permit_demand": {"gpu": 1},
+                }
+            ],
+            "limits": {"gpu": 2},
+        }
+        plan_path = self._write_file("gpu_plan.json", json.dumps(plan))
+        parsed = v4_net.parse_plan(plan_path)
+        net = v4_net.compile_net(parsed)
+        self.assertEqual(net["initial_marking"]["P_permit"]["gpu"], 2)
+        self.assertEqual(net["places"]["P_permit"]["capacities"]["gpu"], 2)
+        report = v4_net.verify_net(net)
+        self.assertTrue(report["ok"], report)
+
+    def test_extend_add_stream_json_and_plan(self) -> None:
+        base_plan = {
+            "streams": [
+                {"id": "s1", "project": "core", "write": ["src/a.py"]},
+            ]
+        }
+        plan_path = self._write_file("base_ext.json", json.dumps(base_plan))
+        net_path = self.tmp / "base_ext_net.json"
+        self.assertEqual(self._run_cli("compile", "--plan", str(plan_path), "--out", str(net_path)).returncode, 0)
+
+        extra_stream = json.dumps(
+            {"id": "s2", "project": "core", "write": ["src/b.py"], "depends": ["s1"]}
+        )
+        p_ok = self._run_cli("extend", "--net", str(net_path), "--add-stream-json", extra_stream)
+        self.assertEqual(p_ok.returncode, 0, p_ok.stdout)
+        updated = json.loads(net_path.read_text(encoding="utf-8"))
+        self.assertIn("s2", updated["streams"])
+        self.assertIn("s2", updated["initial_marking"]["P_pending"])
+
+        # Duplicate stream rejected fail-closed
+        p_dup = self._run_cli("extend", "--net", str(net_path), "--add-stream-json", extra_stream)
+        self.assertEqual(p_dup.returncode, 2, p_dup.stdout)
+
+        # Extend via --add-plan
+        add_plan_path = self._write_file(
+            "add_wave.json",
+            json.dumps({"streams": [{"id": "s3", "project": "core", "write": ["src/c.py"], "depends": ["s2"]}]}),
+        )
+        p_plan = self._run_cli("extend", "--net", str(net_path), "--add-plan", str(add_plan_path))
+        self.assertEqual(p_plan.returncode, 0, p_plan.stdout)
+        updated2 = json.loads(net_path.read_text(encoding="utf-8"))
+        self.assertIn("s3", updated2["streams"])
+
+
 if __name__ == "__main__":
     unittest.main()

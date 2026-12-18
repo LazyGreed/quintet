@@ -65,6 +65,7 @@ def parser():
     fed_rec.add_argument("--ref", required=True, type=nonempty, help="landed/failed ref (branch@sha)")
     fed_rec.add_argument("--status", required=True, choices=("landed", "failed", "reverted"))
     fed_rec.add_argument("--detail", default="", help="optional event detail")
+    fed_rec.add_argument("--base-sha", default=None, help="optional base commit SHA for revert compensation")
 
     fed_plan = commands.add_parser(
         "federation-plan", help="print V2 federated landing status and compensation plan", allow_abbrev=False
@@ -281,8 +282,12 @@ def _ensure_federation_table(db):
         ref TEXT NOT NULL,
         status TEXT NOT NULL,
         detail TEXT NOT NULL DEFAULT '',
+        base_sha TEXT,
         recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )""")
+    cols = {row[1] for row in db.execute("PRAGMA table_info(federation_events)")}
+    if "base_sha" not in cols:
+        db.execute("ALTER TABLE federation_events ADD COLUMN base_sha TEXT")
 
 
 def _init_schema(db, limit, stagnation_limit=STAGNATION_LIMIT):
@@ -305,9 +310,10 @@ def _read_settings(db):
 
 def _federation_record(db, args):
     _ensure_federation_table(db)
+    base_sha = getattr(args, "base_sha", None)
     cursor = db.execute(
-        "INSERT INTO federation_events (project, ref, status, detail) VALUES (?, ?, ?, ?)",
-        (args.project, args.ref, args.status, args.detail or ""),
+        "INSERT INTO federation_events (project, ref, status, detail, base_sha) VALUES (?, ?, ?, ?, ?)",
+        (args.project, args.ref, args.status, args.detail or "", base_sha),
     )
     sequence = cursor.lastrowid
     (recorded_at,) = db.execute(
@@ -319,6 +325,7 @@ def _federation_record(db, args):
         "ref": args.ref,
         "status": args.status,
         "detail": args.detail or "",
+        "base_sha": base_sha,
         "recorded_at": recorded_at,
     }
 
@@ -329,13 +336,23 @@ def _federation_plan(db):
     ).fetchone()
     if not exists:
         return {"landed": [], "failed": [], "reverted": [], "compensation": []}
-    rows = db.execute(
-        "SELECT sequence, project, ref, status, detail, recorded_at "
-        "FROM federation_events ORDER BY sequence ASC"
-    ).fetchall()
+    cols = {row[1] for row in db.execute("PRAGMA table_info(federation_events)")}
+    if "base_sha" in cols:
+        rows = db.execute(
+            "SELECT sequence, project, ref, status, detail, base_sha, recorded_at "
+            "FROM federation_events ORDER BY sequence ASC"
+        ).fetchall()
+    else:
+        rows = [
+            (seq, proj, ref, status, detail, None, recorded_at)
+            for seq, proj, ref, status, detail, recorded_at in db.execute(
+                "SELECT sequence, project, ref, status, detail, recorded_at "
+                "FROM federation_events ORDER BY sequence ASC"
+            ).fetchall()
+        ]
     latest = {}
     order = []
-    for sequence, project, ref, status, detail, recorded_at in rows:
+    for sequence, project, ref, status, detail, base_sha, recorded_at in rows:
         if project not in latest:
             order.append(project)
         latest[project] = {
@@ -344,6 +361,7 @@ def _federation_plan(db):
             "ref": ref,
             "status": status,
             "detail": detail,
+            "base_sha": base_sha,
             "recorded_at": recorded_at,
         }
     landed = [latest[p] for p in order if latest[p]["status"] == "landed"]
@@ -358,6 +376,7 @@ def _federation_plan(db):
                 "action": "revert",
                 "project": item["project"],
                 "ref": item["ref"],
+                "base": item["base_sha"],
                 "reason": f"compensate partial federation failure ({failed_projects})",
             })
     return {

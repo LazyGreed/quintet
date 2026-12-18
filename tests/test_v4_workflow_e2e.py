@@ -468,5 +468,169 @@ class TestV4WorkflowE2E(unittest.TestCase):
         self.assertFalse((self.state_dir / "net-events.jsonl").exists())
 
 
+    def test_8_early_cutoff_invalidates_inflight_active_consumer(self) -> None:
+        plan_path = self._write_json(
+            "inflight.json",
+            {
+                "streams": [
+                    {
+                        "id": "proto",
+                        "project": "core",
+                        "write": ["proto/api.proto"],
+                        "contract_exports": ["api_v1"],
+                    },
+                    {
+                        "id": "api",
+                        "project": "core",
+                        "write": ["src/api.py"],
+                        "depends": ["proto"],
+                        "contract_depends": ["api_v1"],
+                    },
+                ],
+                "limits": {"max_workers": 2},
+            },
+        )
+        sd = self.root / "state_inflight"
+        self.assertEqual(_run_driver("init", "--plan", str(plan_path), "--state-dir", str(sd)).returncode, 0)
+        self.assertEqual(_run_driver("spawn", "--state-dir", str(sd), "--stream", "proto").returncode, 0)
+        self.assertEqual(
+            _run_driver("verify", "--state-dir", str(sd), "--stream", "proto", "--verdict", "PASS", "--digest", "aaa").returncode,
+            0,
+        )
+        self.assertEqual(_run_driver("spawn", "--state-dir", str(sd), "--stream", "api").returncode, 0)
+
+        # Upstream proto changes contract digest while api is still P_active
+        p_rev = _run_driver(
+            "verify", "--state-dir", str(sd), "--stream", "proto", "--verdict", "PASS", "--digest", "bbb"
+        )
+        self.assertEqual(p_rev.returncode, 0, p_rev.stderr)
+        status = json.loads(_run_driver("status", "--state-dir", str(sd)).stdout)
+        self.assertIn("P_pending:api", status["tokens"])
+        self.assertNotIn("P_active:api", status["tokens"])
+        self.assertIn("P_lock:core:src/api.py", status["tokens"])
+        self.assertEqual(status["tokens"].count("P_permit:global"), 2)
+
+    def test_9_saga_compensate_token_consumed(self) -> None:
+        plan_path = self._write_json(
+            "comp_leak.json",
+            {
+                "streams": [
+                    {"id": "proto", "project": "core", "write": ["proto/api.proto"], "contract_exports": ["api_v1"]},
+                    {"id": "api", "project": "core", "write": ["src/api.py"], "depends": ["proto"], "contract_depends": ["api_v1"]},
+                    {"id": "web", "project": "core", "write": ["src/web.py"], "depends": ["api"]},
+                ],
+                "limits": {"max_workers": 2},
+            },
+        )
+        sd = self.root / "state_comp_leak"
+        self.assertEqual(_run_driver("init", "--plan", str(plan_path), "--state-dir", str(sd)).returncode, 0)
+        for sid in ("proto", "api", "web"):
+            self.assertEqual(_run_driver("spawn", "--state-dir", str(sd), "--stream", sid).returncode, 0)
+            self.assertEqual(
+                _run_driver("verify", "--state-dir", str(sd), "--stream", sid, "--verdict", "PASS", "--digest", f"d_{sid}").returncode,
+                0,
+            )
+        self.assertEqual(_run_driver("preflight-all", "--state-dir", str(sd)).returncode, 0)
+        p_land = _run_driver("land", "--state-dir", str(sd), "--fail-stream", "web")
+        self.assertEqual(p_land.returncode, 1)
+        status = json.loads(_run_driver("status", "--state-dir", str(sd)).stdout)
+        self.assertNotIn("P_saga_compensate", status["tokens"])
+        self.assertNotIn("P_saga_commit", status["tokens"])
+
+    def test_10_extend_lock_and_dynamic_stream_mid_run_stress(self) -> None:
+        base_plan = self._write_json(
+            "wave1.json",
+            {
+                "streams": [
+                    {
+                        "id": "proto",
+                        "project": "core",
+                        "write": ["proto/api.proto"],
+                        "contract_exports": ["api_v1"],
+                    },
+                    {
+                        "id": "api",
+                        "project": "core",
+                        "write": ["src/api.py"],
+                        "depends": ["proto"],
+                        "contract_depends": ["api_v1"],
+                    },
+                ],
+                "limits": {"max_workers": 2},
+            },
+        )
+        sd = self.root / "state_extend_stress"
+        self.assertEqual(_run_driver("init", "--plan", str(base_plan), "--state-dir", str(sd)).returncode, 0)
+
+        # Bring proto and api to P_ready_to_land
+        for sid in ("proto", "api"):
+            self.assertEqual(_run_driver("spawn", "--state-dir", str(sd), "--stream", sid).returncode, 0)
+            self.assertEqual(
+                _run_driver("verify", "--state-dir", str(sd), "--stream", sid, "--verdict", "PASS", "--digest", f"v1_{sid}").returncode,
+                0,
+            )
+
+        # Dynamically extend with a new lock on api (not yet landed) + new wave stream 'restore' depending on api
+        new_stream_json = json.dumps(
+            {
+                "id": "restore",
+                "project": "core",
+                "write": ["scripts/restore.py"],
+                "depends": ["api"],
+            }
+        )
+        p_ext = _run_driver(
+            "extend",
+            "--state-dir",
+            str(sd),
+            "--add-lock",
+            "restore:core:scripts/extra_fixture.py",
+            "--add-stream-json",
+            new_stream_json,
+        )
+        self.assertEqual(p_ext.returncode, 0, p_ext.stdout + p_ext.stderr)
+        ext_res = json.loads(p_ext.stdout)
+        self.assertEqual(ext_res["transition"], "T_extend")
+        self.assertIn("P_pending:restore", ext_res["minted"])
+        self.assertIn("P_lock:core:scripts/extra_fixture.py", ext_res["minted"])
+
+        # Spawn and verify the dynamically added stream 'restore' using the minted lock token
+        p_spawn = _run_driver("spawn", "--state-dir", str(sd), "--stream", "restore", "--pid", "999998")
+        self.assertEqual(p_spawn.returncode, 0, p_spawn.stdout + p_spawn.stderr)
+
+        # Crash replay while 'restore' is active with dead PID -> reclaimed cleanly back to P_recovering
+        p_rep = _run_driver("replay", "--state-dir", str(sd), "--reclaim-dead-pids")
+        self.assertEqual(p_rep.returncode, 0, p_rep.stderr)
+        rep_status = json.loads(p_rep.stdout)
+        self.assertIn("P_recovering:restore", rep_status["tokens"])
+        self.assertIn("P_lock:core:scripts/extra_fixture.py", rep_status["tokens"])
+
+        # Upstream proto digest changes -> invalidates api (P_ready_to_land) AND restore (P_recovering) transitively
+        p_inv = _run_driver(
+            "verify", "--state-dir", str(sd), "--stream", "proto", "--verdict", "PASS", "--digest", "v2_proto"
+        )
+        self.assertEqual(p_inv.returncode, 0, p_inv.stderr)
+        after_inv = json.loads(_run_driver("status", "--state-dir", str(sd)).stdout)
+        self.assertIn("P_pending:api", after_inv["tokens"])
+        self.assertIn("P_pending:restore", after_inv["tokens"])
+
+        # Re-drive api + restore -> preflight -> land with mid-landing failure -> compensation consumes P_saga_compensate
+        for sid in ("api", "restore"):
+            self.assertEqual(_run_driver("spawn", "--state-dir", str(sd), "--stream", sid).returncode, 0)
+            self.assertEqual(
+                _run_driver("verify", "--state-dir", str(sd), "--stream", sid, "--verdict", "PASS", "--digest", f"v2_{sid}").returncode,
+                0,
+            )
+        self.assertEqual(_run_driver("preflight-all", "--state-dir", str(sd)).returncode, 0)
+        p_fail_land = _run_driver("land", "--state-dir", str(sd), "--fail-stream", "restore")
+        self.assertEqual(p_fail_land.returncode, 1)
+        final_status = json.loads(_run_driver("status", "--state-dir", str(sd)).stdout)
+        self.assertIn("P_compensated:proto", final_status["tokens"])
+        self.assertIn("P_compensated:api", final_status["tokens"])
+        self.assertIn("P_failed:restore", final_status["tokens"])
+        self.assertNotIn("P_saga_compensate", final_status["tokens"])
+        self.assertEqual(final_status["tokens"].count("P_permit:global"), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

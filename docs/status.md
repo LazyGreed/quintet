@@ -64,6 +64,11 @@ five commits. Earlier project installs from the intermediate installer commit
   unreadable configuration, and uses safer file-mode changes (`code-read`).
 - `67ef600` batches per-commit Git ownership proofs and task recovery publications
   (`code-read`). The change has no measured latency, throughput, token or cost result.
+- ADR 0009 (`9591d4d`) adds multi-project V2 federation and unlimited-by-zero limits;
+  ADR 0010 (`5f17fe1`, `7bed483`) adds the experimental V4 Colored Workflow Net kernel
+  (`v4-net.py`, `v4-ledger.py`, `v4-driver.py`). Both have offline unit/E2E coverage in
+  CI (`tests/test_v2_*.py`, `tests/test_v4_*.py`, `tests/install-e2e/v4-workflow.sh`);
+  live V4/V2 comparisons are `NOT RUN`.
 
 ## Remote CI
 
@@ -192,6 +197,7 @@ This is the only full list. Other pages summarize it in one line.
 | Historical sandbox-enabled CI | `NOT RUN` | No runner observation was recorded for the earlier revision. CI does not run the live scripts, self-test or benchmark. |
 | Byte-for-byte compatibility of native-only Pi installs with the pre-runtime installer | `NOT RUN` | No comparison was made on the s3 installer. |
 | Live comparison of workflow `v1` and `v2` | `NOT RUN` | The benchmark has offline fixtures and a trial plan only. See [Workflow evaluation](evaluation.md). |
+| Live comparison of workflow `v4` and `v2` | `NOT RUN` | Experimental V4 (`5f17fe1`, `7bed483`) has offline unit/E2E coverage only; `v4-driver.py` is currently a ledger/state-machine kernel. |
 | Historical Codex live write-denial | `NOT RUN` | The historical judge missed the Codex result shape. Earlier denial evidence was specific to the harness and test setup. |
 | Pi result shapes against the real stream | `unverified` | The Pi adapter and fixtures are synthetic. |
 | Codex policy in a live trusted-host turn | `NOT RUN` | Offline fixtures check the policy request and echo. |

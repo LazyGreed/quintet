@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import copy
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -113,15 +114,21 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
                 pass
 
 
-def _append_jsonl_line(path: Path, record: dict[str, Any]) -> None:
-    line = (_canonical_json(record) + "\n").encode("utf-8")
+def _append_jsonl_lines(path: Path, records: list[dict[str, Any]]) -> None:
+    if not records:
+        return
+    payload = "".join(_canonical_json(rec) + "\n" for rec in records).encode("utf-8")
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
         os.fchmod(fd, 0o600)
-        os.write(fd, line)
+        os.write(fd, payload)
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _append_jsonl_line(path: Path, record: dict[str, Any]) -> None:
+    _append_jsonl_lines(path, [record])
 
 
 def _write_jsonl_fresh(path: Path, record: dict[str, Any]) -> None:
@@ -201,11 +208,12 @@ def _parse_net_spec(net_spec: dict[str, Any]) -> tuple[list[str], list[str], dic
             if not isinstance(place, str) or not place.strip():
                 raise LedgerError(f"invalid place key in initial marking: {place!r}")
             p = place.strip()
-            n = _validate_non_negative_int(count, f"initial_marking[{p}]")
-            if n == 0:
+            if isinstance(count, str) and count.strip() == "unlimited":
                 unlimited.add(p)
-            elif p not in unlimited:
-                tokens.extend([p] * n)
+            else:
+                n = _validate_non_negative_int(count, f"initial_marking[{p}]")
+                if n > 0 and p not in unlimited:
+                    tokens.extend([p] * n)
     elif raw_tokens is not None:
         raise LedgerError("initial tokens must be a list or object")
 
@@ -413,6 +421,101 @@ class NetLedger:
             _atomic_write_json(self.marking_path, marking)
             return event
 
+    def _read_tail_event_unlocked(self) -> dict[str, Any] | None:
+        if not self.events_path.is_file():
+            return None
+        try:
+            with self.events_path.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                if size == 0:
+                    return None
+                chunk_size = min(size, 65536)
+                while True:
+                    fh.seek(max(0, size - chunk_size))
+                    data = fh.read(chunk_size)
+                    lines = [ln.strip() for ln in data.splitlines() if ln.strip()]
+                    if len(lines) >= 2 or chunk_size >= size:
+                        break
+                    chunk_size = min(size, chunk_size * 2)
+                if not lines:
+                    return None
+                return json.loads(lines[-1].decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+
+    def _sync_marking_unlocked(self) -> dict[str, Any]:
+        marking: dict[str, Any] | None = None
+        if self.marking_path.is_file():
+            try:
+                marking = self._read_marking_unlocked()
+            except LedgerIntegrityError:
+                marking = None
+        if marking is not None:
+            tail = self._read_tail_event_unlocked()
+            if (
+                isinstance(tail, dict)
+                and tail.get("seq") == int(marking["seq"])
+                and tail.get("hash") == marking["last_hash"]
+            ):
+                return marking
+        if not self.events_path.is_file():
+            raise LedgerNotInitializedError(f"ledger not initialized in {self.state_dir}")
+        return self._replay_journal_unlocked()
+
+    def append_batch(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Validate and append multiple transition events atomically under one flock."""
+        if not isinstance(events, list) or not events:
+            raise LedgerError("events must be a non-empty list")
+
+        normalized: list[dict[str, Any]] = []
+        for idx, spec in enumerate(events):
+            if not isinstance(spec, dict):
+                raise LedgerError(f"event[{idx}] must be a dict")
+            tx = spec.get("tx")
+            stream = spec.get("stream")
+            meta = spec.get("meta")
+            if not tx or not isinstance(tx, str):
+                raise LedgerError(f"event[{idx}].tx must be a non-empty string")
+            if not stream or not isinstance(stream, str):
+                raise LedgerError(f"event[{idx}].stream must be a non-empty string")
+            if meta is not None and not isinstance(meta, dict):
+                raise LedgerError(f"event[{idx}].meta must be a JSON object")
+            normalized.append(
+                {
+                    "tx": tx,
+                    "stream": stream,
+                    "project": spec.get("project"),
+                    "consumed": list(spec.get("consumed") or []),
+                    "produced": list(spec.get("produced") or []),
+                    "meta": dict(meta or {}),
+                }
+            )
+
+        with self._locked():
+            marking = self._sync_marking_unlocked()
+            working = copy.deepcopy(marking)
+            built_events: list[dict[str, Any]] = []
+            for spec in normalized:
+                event: dict[str, Any] = {
+                    "seq": int(working["seq"]) + 1,
+                    "ts": _utc_now_iso(),
+                    "tx": spec["tx"],
+                    "stream": spec["stream"],
+                    "project": spec["project"],
+                    "consumed": spec["consumed"],
+                    "produced": spec["produced"],
+                    "meta": spec["meta"],
+                    "prev_hash": working["last_hash"],
+                }
+                event["hash"] = _compute_event_hash(event)
+                _apply_event_to_marking(working, event)
+                built_events.append(event)
+
+            _append_jsonl_lines(self.events_path, built_events)
+            _atomic_write_json(self.marking_path, working)
+            return built_events
+
     def append(
         self,
         tx: str,
@@ -422,36 +525,18 @@ class NetLedger:
         produced: list[str] | None = None,
         meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        if not tx or not isinstance(tx, str):
-            raise LedgerError("tx must be a non-empty string")
-        if not stream or not isinstance(stream, str):
-            raise LedgerError("stream must be a non-empty string")
-        if meta is not None and not isinstance(meta, dict):
-            raise LedgerError("meta must be a JSON object")
-
-        consumed_list = list(consumed or [])
-        produced_list = list(produced or [])
-        meta_dict = dict(meta or {})
-
-        with self._locked():
-            marking = self._read_marking_unlocked()
-            event: dict[str, Any] = {
-                "seq": int(marking["seq"]) + 1,
-                "ts": _utc_now_iso(),
-                "tx": tx,
-                "stream": stream,
-                "project": project,
-                "consumed": consumed_list,
-                "produced": produced_list,
-                "meta": meta_dict,
-                "prev_hash": marking["last_hash"],
-            }
-            event["hash"] = _compute_event_hash(event)
-
-            _apply_event_to_marking(marking, event)
-            _append_jsonl_line(self.events_path, event)
-            _atomic_write_json(self.marking_path, marking)
-            return event
+        return self.append_batch(
+            [
+                {
+                    "tx": tx,
+                    "stream": stream,
+                    "project": project,
+                    "consumed": consumed,
+                    "produced": produced,
+                    "meta": meta,
+                }
+            ]
+        )[0]
 
     def status(self) -> dict[str, Any]:
         if not self.marking_path.is_file():
@@ -467,68 +552,72 @@ class NetLedger:
             raise LedgerIntegrityError(f"invalid marking snapshot {self.marking_path}; run replay")
         return data
 
+    def _replay_journal_unlocked(self) -> dict[str, Any]:
+        if not self.events_path.is_file():
+            raise LedgerNotInitializedError(f"event journal not found: {self.events_path}")
+
+        marking = _empty_marking()
+        expected_seq = 1
+        expected_prev_hash = ZERO_HASH
+        event_count = 0
+
+        try:
+            raw_lines = self.events_path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise LedgerIntegrityError(f"failed reading journal {self.events_path}: {exc}") from exc
+
+        for line_no, raw_line in enumerate(raw_lines, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                event = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise LedgerIntegrityError(
+                    f"malformed JSON at {self.events_path}:{line_no}: {exc}"
+                ) from exc
+            if not isinstance(event, dict):
+                raise LedgerIntegrityError(
+                    f"non-object event at {self.events_path}:{line_no}"
+                )
+
+            seq = event.get("seq")
+            if seq != expected_seq:
+                raise LedgerIntegrityError(
+                    f"seq mismatch at line {line_no}: expected {expected_seq}, got {seq!r}"
+                )
+            if expected_seq == 1 and event.get("tx") != "T_init":
+                raise LedgerIntegrityError(
+                    f"first event must be T_init, got {event.get('tx')!r}"
+                )
+            prev_hash = event.get("prev_hash")
+            if prev_hash != expected_prev_hash:
+                raise LedgerIntegrityError(
+                    f"prev_hash mismatch at seq={seq}: expected {expected_prev_hash}, got {prev_hash!r}"
+                )
+            actual_hash = event.get("hash")
+            computed_hash = _compute_event_hash(event)
+            if actual_hash != computed_hash:
+                raise LedgerIntegrityError(
+                    f"hash mismatch at seq={seq}: expected {computed_hash}, got {actual_hash!r}"
+                )
+
+            _apply_event_to_marking(marking, event)
+            expected_seq += 1
+            expected_prev_hash = actual_hash
+            event_count += 1
+
+        if event_count == 0:
+            raise LedgerIntegrityError(f"event journal is empty: {self.events_path}")
+
+        return marking
+
     def replay(self, reclaim_dead_pids: bool = False) -> dict[str, Any]:
         if not self.events_path.is_file():
             raise LedgerNotInitializedError(f"event journal not found: {self.events_path}")
 
         with self._locked():
-            if not self.events_path.is_file():
-                raise LedgerNotInitializedError(f"event journal not found: {self.events_path}")
-
-            marking = _empty_marking()
-            expected_seq = 1
-            expected_prev_hash = ZERO_HASH
-            event_count = 0
-
-            try:
-                raw_lines = self.events_path.read_text(encoding="utf-8").splitlines()
-            except (OSError, UnicodeDecodeError) as exc:
-                raise LedgerIntegrityError(f"failed reading journal {self.events_path}: {exc}") from exc
-
-            for line_no, raw_line in enumerate(raw_lines, start=1):
-                stripped = raw_line.strip()
-                if not stripped:
-                    continue
-                try:
-                    event = json.loads(stripped)
-                except json.JSONDecodeError as exc:
-                    raise LedgerIntegrityError(
-                        f"malformed JSON at {self.events_path}:{line_no}: {exc}"
-                    ) from exc
-                if not isinstance(event, dict):
-                    raise LedgerIntegrityError(
-                        f"non-object event at {self.events_path}:{line_no}"
-                    )
-
-                seq = event.get("seq")
-                if seq != expected_seq:
-                    raise LedgerIntegrityError(
-                        f"seq mismatch at line {line_no}: expected {expected_seq}, got {seq!r}"
-                    )
-                if expected_seq == 1 and event.get("tx") != "T_init":
-                    raise LedgerIntegrityError(
-                        f"first event must be T_init, got {event.get('tx')!r}"
-                    )
-                prev_hash = event.get("prev_hash")
-                if prev_hash != expected_prev_hash:
-                    raise LedgerIntegrityError(
-                        f"prev_hash mismatch at seq={seq}: expected {expected_prev_hash}, got {prev_hash!r}"
-                    )
-                actual_hash = event.get("hash")
-                computed_hash = _compute_event_hash(event)
-                if actual_hash != computed_hash:
-                    raise LedgerIntegrityError(
-                        f"hash mismatch at seq={seq}: expected {computed_hash}, got {actual_hash!r}"
-                    )
-
-                _apply_event_to_marking(marking, event)
-                expected_seq += 1
-                expected_prev_hash = actual_hash
-                event_count += 1
-
-            if event_count == 0:
-                raise LedgerIntegrityError(f"event journal is empty: {self.events_path}")
-
+            marking = self._replay_journal_unlocked()
             if reclaim_dead_pids:
                 self._reclaim_dead_pids_unlocked(marking)
 
@@ -541,7 +630,12 @@ class NetLedger:
 
         for stream_id in sorted(streams):
             active_tok = f"P_active:{stream_id}"
-            if active_tok not in marking["tokens"]:
+            verifying_tok = f"P_verifying:{stream_id}"
+            if active_tok in marking["tokens"]:
+                source_tok = active_tok
+            elif verifying_tok in marking["tokens"]:
+                source_tok = verifying_tok
+            else:
                 continue
             entry = streams[stream_id]
             pid = entry.get("pid")
@@ -572,7 +666,7 @@ class NetLedger:
                 "tx": "T_reclaim",
                 "stream": stream_id,
                 "project": None,
-                "consumed": [active_tok],
+                "consumed": [source_tok],
                 "produced": produced,
                 "meta": {"pid": None, "reclaimed_pid": pid},
                 "prev_hash": marking["last_hash"],

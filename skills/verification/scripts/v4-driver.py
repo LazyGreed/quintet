@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, deque
+import copy
 import hashlib
 import importlib.util
 import json
@@ -272,6 +273,14 @@ def _cmd_spawn(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     }
 
 
+def _stream_state_token(tokens: list[str], sid: str, states: tuple[str, ...]) -> str | None:
+    for prefix in states:
+        tok = f"{prefix}:{sid}"
+        if tok in tokens:
+            return tok
+    return None
+
+
 def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     state_dir = Path(args.state_dir)
     net = _load_net(state_dir)
@@ -287,6 +296,40 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     active_tok = f"P_active:{sid}"
     ready_tok = f"P_ready_to_land:{sid}"
     verifying_tok = f"P_verifying:{sid}"
+    inflight_states = ("P_ready_to_land", "P_active", "P_verifying", "P_recovering")
+
+    def _sim_append(
+        sim: dict[str, Any],
+        batch: list[dict[str, Any]],
+        tx: str,
+        st: str,
+        project: str | None,
+        consumed: list[str],
+        produced: list[str],
+        meta: dict[str, Any],
+    ) -> None:
+        spec = {
+            "tx": tx,
+            "stream": st,
+            "project": project,
+            "consumed": consumed,
+            "produced": produced,
+            "meta": meta,
+        }
+        tmp_event = {
+            "seq": int(sim["seq"]) + 1,
+            "ts": v4_ledger._utc_now_iso(),
+            "tx": tx,
+            "stream": st,
+            "project": project,
+            "consumed": consumed,
+            "produced": produced,
+            "meta": meta,
+            "prev_hash": sim["last_hash"],
+        }
+        tmp_event["hash"] = v4_ledger._compute_event_hash(tmp_event)
+        v4_ledger._apply_event_to_marking(sim, tmp_event)
+        batch.append(spec)
 
     if verdict == "PASS":
         is_reverify = False
@@ -308,9 +351,14 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             else hashlib.sha256(f"{sid}:pass".encode("utf-8")).hexdigest()
         )
 
-        ledger.append(
+        sim = copy.deepcopy(marking)
+        batch: list[dict[str, Any]] = []
+
+        _sim_append(
+            sim,
+            batch,
             tx="T_verify",
-            stream=sid,
+            st=sid,
             project=stream["project"],
             consumed=[source_tok],
             produced=[verifying_tok],
@@ -318,7 +366,7 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         )
 
         adj, _, _ = _dependency_maps(net)
-        cur_tokens = ledger.status().get("tokens") or []
+        cur_tokens = sim.get("tokens") or []
         contract_tokens = [
             f"P_contract:{sid}->{consumer}"
             for consumer in adj.get(sid, [])
@@ -326,9 +374,11 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         ]
         released_permits = [] if is_reverify else _stream_permit_tokens(stream, net["limits"])
 
-        accept_evt = ledger.append(
+        _sim_append(
+            sim,
+            batch,
             tx="T_accept",
-            stream=sid,
+            st=sid,
             project=stream["project"],
             consumed=[verifying_tok],
             produced=[ready_tok] + released_permits + contract_tokens,
@@ -346,19 +396,21 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         seen_invalidate: set[str] = set()
 
         for consumer in adj.get(sid, []):
-            cur_marking = ledger.status()
-            cur_toks = cur_marking.get("tokens") or []
-            if f"P_ready_to_land:{consumer}" not in cur_toks:
+            cur_toks = sim.get("tokens") or []
+            c_state = _stream_state_token(cur_toks, consumer, inflight_states)
+            if c_state is None:
                 continue
-            c_meta = (cur_marking.get("streams") or {}).get(consumer, {})
+            c_meta = (sim.get("streams") or {}).get(consumer, {})
             verified_digest = (c_meta.get("digests") or {}).get(f"upstream:{sid}") or old_export_digest
             if not verified_digest:
                 continue
             res = v4_net.eval_early_cutoff(verified_digest, new_digest)
             if not res["invalidate"]:
-                ledger.append(
+                _sim_append(
+                    sim,
+                    batch,
                     tx="T_early_cutoff",
-                    stream=consumer,
+                    st=consumer,
                     project=net["streams"][consumer]["project"],
                     consumed=[],
                     produced=[],
@@ -374,26 +426,29 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
         while to_invalidate:
             target = to_invalidate.popleft()
-            cur_marking = ledger.status()
-            cur_toks = cur_marking.get("tokens") or []
-            t_ready = f"P_ready_to_land:{target}"
-            if t_ready not in cur_toks:
+            cur_toks = sim.get("tokens") or []
+            t_state = _stream_state_token(cur_toks, target, inflight_states)
+            if t_state is None:
                 continue
-            t_meta = (cur_marking.get("streams") or {}).get(target, {})
-            held_locks = [
-                tok for tok in (t_meta.get("held_tokens") or []) if tok.startswith("P_lock:")
+            t_meta = (sim.get("streams") or {}).get(target, {})
+            held_reclaimable = [
+                tok
+                for tok in (t_meta.get("held_tokens") or [])
+                if tok.startswith(("P_lock:", "P_permit:"))
             ]
             out_contracts = [
                 f"P_contract:{target}->{nxt}"
                 for nxt in adj.get(target, [])
                 if f"P_contract:{target}->{nxt}" in cur_toks
             ]
-            ledger.append(
+            _sim_append(
+                sim,
+                batch,
                 tx="T_invalidate",
-                stream=target,
+                st=target,
                 project=net["streams"][target]["project"],
-                consumed=[t_ready] + out_contracts,
-                produced=[f"P_pending:{target}"] + held_locks,
+                consumed=[t_state] + out_contracts,
+                produced=[f"P_pending:{target}"] + held_reclaimable,
                 meta={"verdict": None, "pid": None},
             )
             cutoff_results.append(
@@ -403,6 +458,9 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 if nxt not in seen_invalidate:
                     seen_invalidate.add(nxt)
                     to_invalidate.append(nxt)
+
+        emitted = ledger.append_batch(batch)
+        accept_evt = emitted[1]
 
         return 0, {
             "ok": True,
@@ -432,9 +490,13 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     attempt_limit = int(limits.get("attempt_limit", 0))
     stagnation_limit = int(limits.get("stagnation_limit", 0))
 
-    ledger.append(
+    sim = copy.deepcopy(marking)
+    batch = []
+    _sim_append(
+        sim,
+        batch,
         tx="T_verify",
-        stream=sid,
+        st=sid,
         project=stream["project"],
         consumed=[active_tok],
         produced=[verifying_tok],
@@ -446,9 +508,11 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     )
 
     if can_recover:
-        evt = ledger.append(
+        _sim_append(
+            sim,
+            batch,
             tx="T_recover",
-            stream=sid,
+            st=sid,
             project=stream["project"],
             consumed=[verifying_tok],
             produced=[f"P_recovering:{sid}"],
@@ -460,6 +524,7 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "pid": None,
             },
         )
+        emitted = ledger.append_batch(batch)
         return 0, {
             "ok": True,
             "stream": sid,
@@ -469,15 +534,17 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "attempt": attempt,
             "repeat_count": repeat_count,
             "halted": False,
-            "event": evt,
+            "event": emitted[-1],
         }
 
     # Halt: release all held locks and permits
-    cur_meta = (ledger.status().get("streams") or {}).get(sid, {})
+    cur_meta = (sim.get("streams") or {}).get(sid, {})
     held_all = sorted(cur_meta.get("held_tokens") or [])
-    evt = ledger.append(
+    _sim_append(
+        sim,
+        batch,
         tx="T_halt",
-        stream=sid,
+        st=sid,
         project=stream["project"],
         consumed=[verifying_tok],
         produced=[f"P_failed:{sid}"] + held_all,
@@ -489,6 +556,7 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "pid": None,
         },
     )
+    emitted = ledger.append_batch(batch)
     return 0, {
         "ok": True,
         "stream": sid,
@@ -499,7 +567,7 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "repeat_count": repeat_count,
         "halted": True,
         "released": held_all,
-        "event": evt,
+        "event": emitted[-1],
     }
 
 
@@ -590,21 +658,25 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     anchor = order[0]
     anchor_proj = net["streams"][anchor]["project"]
-    ledger.append(
-        tx="T_saga_prepare",
-        stream=anchor,
-        project=anchor_proj,
-        consumed=[],
-        produced=["P_saga_prepare"],
-        meta={},
-    )
-    ledger.append(
-        tx="T_saga_commit",
-        stream=anchor,
-        project=anchor_proj,
-        consumed=["P_saga_prepare"],
-        produced=["P_saga_commit"],
-        meta={},
+    ledger.append_batch(
+        [
+            {
+                "tx": "T_saga_prepare",
+                "stream": anchor,
+                "project": anchor_proj,
+                "consumed": [],
+                "produced": ["P_saga_prepare"],
+                "meta": {},
+            },
+            {
+                "tx": "T_saga_commit",
+                "stream": anchor,
+                "project": anchor_proj,
+                "consumed": ["P_saga_prepare"],
+                "produced": ["P_saga_commit"],
+                "meta": {},
+            },
+        ]
     )
     return 0, {
         "ok": True,
@@ -638,20 +710,24 @@ def _execute_compensation(
             )
             compensated.append(sid)
 
-    # 2. Release all remaining locks on unlanded streams
+    # 2. Release all remaining locks and permits on unlanded streams
+    unlanded_states = ("P_ready_to_land", "P_active", "P_verifying", "P_recovering")
     for sid in order:
         cur_marking = ledger.status()
         cur_toks = cur_marking.get("tokens") or []
         smeta = (cur_marking.get("streams") or {}).get(sid, {})
-        held_locks = [
-            tok for tok in (smeta.get("held_tokens") or []) if tok.startswith("P_lock:")
+        held_reclaimable = [
+            tok
+            for tok in (smeta.get("held_tokens") or [])
+            if tok.startswith(("P_lock:", "P_permit:"))
         ]
-        ready_tok = f"P_ready_to_land:{sid}"
-        if not held_locks and ready_tok not in cur_toks:
+        held_locks = [tok for tok in held_reclaimable if tok.startswith("P_lock:")]
+        state_tok = _stream_state_token(cur_toks, sid, unlanded_states)
+        if not held_reclaimable and state_tok is None:
             continue
-        consumed = [ready_tok] if ready_tok in cur_toks else []
+        consumed = [state_tok] if state_tok is not None else []
         target_place = f"P_failed:{sid}" if sid == failed_stream else f"P_compensated:{sid}"
-        produced = ([target_place] if consumed else []) + held_locks
+        produced = ([target_place] if consumed else []) + held_reclaimable
         if consumed or produced:
             ledger.append(
                 tx="T_compensate",
@@ -659,9 +735,22 @@ def _execute_compensation(
                 project=net["streams"][sid]["project"],
                 consumed=consumed,
                 produced=produced,
-                meta={"landed_sha": None},
+                meta={"landed_sha": None, "pid": None},
             )
             released_locks.extend(held_locks)
+
+    # 3. Consume P_saga_compensate token on completion so it never leaks
+    cur_marking = ledger.status()
+    if "P_saga_compensate" in (cur_marking.get("tokens") or []) and order:
+        anchor = failed_stream if failed_stream in net["streams"] else order[0]
+        ledger.append(
+            tx="T_saga_compensate_done",
+            stream=anchor,
+            project=net["streams"][anchor]["project"],
+            consumed=["P_saga_compensate"],
+            produced=[],
+            meta={},
+        )
 
     return compensated, sorted(released_locks)
 
@@ -760,6 +849,91 @@ def _cmd_compensate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     }
 
 
+def _cmd_extend(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    state_dir = Path(args.state_dir)
+    net = _load_net(state_dir)
+    ledger = v4_ledger.NetLedger(state_dir)
+    _require_initialized_marking(ledger)
+
+    add_streams: list[dict[str, Any]] = []
+    for raw_json in args.add_stream_json or []:
+        try:
+            parsed = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            raise DriverError(f"malformed --add-stream-json: {exc}", code=2) from exc
+        if isinstance(parsed, dict):
+            add_streams.append(parsed)
+        elif isinstance(parsed, list):
+            add_streams.extend(parsed)
+        else:
+            raise DriverError("--add-stream-json must decode to a JSON object or array", code=2)
+    if args.add_plan:
+        try:
+            plan_data = v4_net.parse_plan(args.add_plan)
+        except v4_net.V4NetError as exc:
+            raise DriverError(str(exc), code=2, payload={"ok": False, "error": str(exc)}) from exc
+        add_streams.extend(plan_data["streams"])
+
+    try:
+        updated, report = v4_net.extend_net(
+            net,
+            add_edges=args.add_edge or [],
+            add_locks=args.add_lock or [],
+            add_streams=add_streams,
+        )
+    except v4_net.V4NetError as exc:
+        payload = exc.details.get("report") if isinstance(getattr(exc, "details", None), dict) else None
+        raise DriverError(str(exc), code=2, payload=payload or {"ok": False, "error": str(exc)}) from exc
+
+    old_spec = _build_ledger_net_spec(net)
+    new_spec = _build_ledger_net_spec(updated)
+
+    old_tokens = Counter(old_spec["tokens"])
+    new_tokens = Counter(new_spec["tokens"])
+    delta = new_tokens - old_tokens
+    minted: list[str] = []
+    for tok in sorted(delta):
+        minted.extend([tok] * delta[tok])
+
+    _atomic_write_json_0600(state_dir / NET_FILENAME, updated)
+    _atomic_write_json_0600(state_dir / LEDGER_NET_FILENAME, new_spec)
+
+    cur_marking = _require_initialized_marking(ledger)
+    cur_tokens = cur_marking.get("tokens") or []
+    new_stream_ids = [sid for sid in updated["streams"] if sid not in net["streams"]]
+    _, new_parents, _ = _dependency_maps(updated)
+    for sid in new_stream_ids:
+        for up in new_parents.get(sid, []):
+            up_ready = f"P_ready_to_land:{up}" in cur_tokens or f"P_landed:{up}" in cur_tokens
+            ctok = f"P_contract:{up}->{sid}"
+            if up_ready and ctok not in cur_tokens and ctok not in minted:
+                minted.append(ctok)
+    minted.sort()
+
+    anchor = new_stream_ids[0] if new_stream_ids else next(iter(updated["streams"]))
+    evt = ledger.append(
+        tx="T_extend",
+        stream=anchor,
+        project=updated["streams"][anchor]["project"],
+        consumed=[],
+        produced=minted,
+        meta={
+            "add_edge": list(args.add_edge or []),
+            "add_lock": list(args.add_lock or []),
+            "added_streams": new_stream_ids,
+            "minted": minted,
+        },
+    )
+    return 0, {
+        "ok": True,
+        "transition": "T_extend",
+        "added_streams": new_stream_ids,
+        "minted": minted,
+        "report": report,
+        "event": evt,
+    }
+
+
 def _cmd_replay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     ledger = v4_ledger.NetLedger(args.state_dir)
     marking = ledger.replay(reclaim_dead_pids=args.reclaim_dead_pids)
@@ -819,6 +993,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_replay.add_argument("--state-dir", required=True, help="State directory.")
     p_replay.add_argument("--reclaim-dead-pids", action="store_true", help="Reclaim orphaned tokens.")
 
+    p_extend = sub.add_parser("extend", help="Dynamically extend net and mint new tokens.")
+    p_extend.add_argument("--state-dir", required=True, help="State directory.")
+    p_extend.add_argument("--add-edge", action="append", default=[], help="Directed edge 'u:v'.")
+    p_extend.add_argument("--add-lock", action="append", default=[], help="Write lock 'stream:project:path'.")
+    p_extend.add_argument("--add-stream-json", action="append", default=[], help="JSON object/array of new stream(s).")
+    p_extend.add_argument("--add-plan", default=None, help="Plan file containing new stream(s).")
+
     p_status = sub.add_parser("status", help="Print current marking snapshot.")
     p_status.add_argument("--state-dir", required=True, help="State directory.")
 
@@ -837,6 +1018,7 @@ def main(argv: list[str] | None = None) -> int:
         "preflight-all": _cmd_preflight_all,
         "land": _cmd_land,
         "compensate": _cmd_compensate,
+        "extend": _cmd_extend,
         "replay": _cmd_replay,
         "status": _cmd_status,
     }

@@ -1223,7 +1223,8 @@ install_skills() {
       rel="${file#"$source_dir"/skills/}"
       if [[ "$rel" == verification/SKILL.md ]]; then
         put_relinked_markdown "$file" "$root/skills/$rel" \
-          -e 's|](\.\./\.\./docs/|](references/|g' || return 1
+          -e 's|](\.\./\.\./docs/|](references/|g' \
+          -e 's|](\.\./\.\./workflows/|](references/|g' || return 1
       else
         put "$file" "$root/skills/$rel" || return 1
       fi

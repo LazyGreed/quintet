@@ -139,6 +139,33 @@ test_workflow_switches_and_rule_backups() {
       assert_absent '^WRITE \|^BACKUP RULE \|^RELOCATE RULE ' "$tmp/workflow-again"
     done
 
+    # Switch v2 -> v4 -> v2 and verify no stale workflow headings leak.
+    for edition in v4 v2; do
+      cp -- "$agy_rule" "$tmp/previous-rule-$scope-$edition"
+      "$root/install.sh" --harness pi,claude,antigravity "${scope_args[@]}" --workflow "$edition" > "$tmp/workflow-switch-v4"
+      grep -Fxq "WORKFLOW $edition" "$tmp/workflow-switch-v4"
+      [[ "$(grep -c '^WRITE ' "$tmp/workflow-switch-v4")" -eq 3 ]]
+      for file in "${rules[@]}"; do
+        grep -Fxq "WRITE $file" "$tmp/workflow-switch-v4"
+        if [[ "$edition" == v4 ]]; then
+          assert_v4_rendered "$file"
+          assert_absent '^## Workflow v[12]' "$file"
+        else
+          assert_workflow v2 "$file"
+          assert_absent '^## Workflow v4' "$file"
+        fi
+      done
+      [[ "$(wc -c < "$agy_rule")" -le 24000 ]]
+      [[ "$(ls -A -- "${agy_rule%/*}")" == AGENTS.md ]]
+      backup_count=$((backup_count + 1))
+      [[ "$(find "$rule_backups" -type f | wc -l)" -eq "$backup_count" ]]
+      if [[ "$scope" == project ]]; then
+        for file in "${global_rules[@]}"; do assert_workflow v2 "$file"; done
+      fi
+      "$root/install.sh" --harness pi,claude,antigravity "${scope_args[@]}" --workflow "$edition" > "$tmp/workflow-again-v4"
+      assert_absent '^WRITE \|^BACKUP RULE \|^RELOCATE RULE ' "$tmp/workflow-again-v4"
+    done
+
     # The exact old generated name also covers user-only first-install backups.
     stale="$agy_rule.albert-backup-20261127101515-202082"
     user_only="$agy_rule.albert-backup-20261127101515-202083"

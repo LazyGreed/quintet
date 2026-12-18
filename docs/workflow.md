@@ -19,7 +19,8 @@ Terms used here:
 
 - A **stream** is one unit of work with one writer.
 - A **worktree** is a separate git checkout of the same repository.
-- A **ledger** is the SQLite file that records recovery attempts.
+- A **ledger** is the SQLite file for `v2` recovery attempts, or the append-only
+  JSONL marking journal (`net-events.jsonl`) for `v4`.
 - A **harness** is the agent CLI that hosts a session (Pi, Claude Code, Antigravity CLI
   or Codex).
 - Evidence labels are `observed`, `code-read`, `unverified`, `NOT RUN` and `BLOCKED`.
@@ -42,7 +43,8 @@ Terms used here:
 
 ## Select a workflow
 
-Use the installer's **Workflow** selector or pass `--workflow v1|v2|v4`.
+Use the installer's **Workflow** selector (`v1`, `v2`, or hotkey `4` for `v4` in
+`lib/tui.sh`) or pass `--workflow v1|v2|v4`.
 The installer defaults to `v2`. Rerun it at the same scope and restart the harness to
 switch. Each managed block contains the shared contract, one workflow and the
 coordinator personality.
@@ -94,7 +96,7 @@ All native workflows use risk-based review for routine single-stream work. For p
 - Assign shared and planned files, including lockfiles and generated outputs, to one
   writer or serialize.
 - A worker that needs an unowned path reports it to the coordinator.
-- Every parallel or `v2` graph stream needs a mechanical ownership check and a separate
+- Every parallel, `v2`, or `v4` graph stream needs a mechanical ownership check and a separate
   Vera `PASS` on the diff and its acceptance evidence before landing on the task
   integration branch.
 - Use `skills/verification/scripts/check-ownership.sh` to check changed and untracked
@@ -148,10 +150,10 @@ external, or unlanded checkouts unless the operator explicitly authorizes remova
 
 ## v1 coordinator sequencing
 
-Name the required handoff in `DEPENDENCIES`. Denia schedules the dependent work once the
+Name the required handoff in `DEPENDENCIES`. The coordinator schedules the dependent work once the
 handoff is available and updates affected briefs if it changes. Felix identifies the
 actual diff or worktree. Vera independently reviews that evidence, which can include an
-uncommitted diff. Denia verifies each parallel stream before integration and runs the
+uncommitted diff. The coordinator verifies each parallel stream before integration and runs the
 separate combined check after landing. See the [v1 instructions](../workflows/v1.md).
 
 An example provider brief follows.
@@ -384,7 +386,9 @@ execution kernel with zero extra manifest authoring tax:
 - `skills/verification/scripts/v4-driver.py`: drives net transitions (`T_spawn`,
   `T_verify`, `T_accept`, `T_early_cutoff`, `T_invalidate`, `T_recover`, `T_halt`,
   `T_preflight_all`, `T_land`, `T_compensate`) with Salsa-style early-cutoff contract
-  tokens and reverse-topological Saga compensation.
+  tokens and reverse-topological Saga compensation as a ledger/state-machine kernel
+  (caller supplies `--verdict`/`--digest`; coordinator still runs V2 Git/worktree/gate
+  scripts).
 
 ## Specialized skills
 

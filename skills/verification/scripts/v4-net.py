@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 EXIT_OK = 0
+EXIT_GATE_FAIL = 1
 EXIT_VIOLATION = 2
 
 ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -801,6 +802,17 @@ def compile_net(
         permit_marking[f"project:{proj}"] = _pool_init(validated_limits["max_per_project"])
     for acct in sorted(accounts):
         permit_marking[f"account:{acct}"] = _pool_init(validated_limits["max_per_account"])
+    custom_pools: set[str] = {
+        k for k, cap in validated_limits.items() if k not in DEFAULT_LIMITS and cap > 0
+    }
+    for stream in streams_map.values():
+        for k in stream.get("permit_demand") or {}:
+            if k not in ("global", "project", "account") and validated_limits.get(k, 0) > 0:
+                custom_pools.add(k)
+    for pool in sorted(custom_pools):
+        cap_val = _pool_init(validated_limits[pool])
+        permit_marking[pool] = cap_val
+        places["P_permit"]["capacities"][pool] = cap_val
 
     initial_marking: dict[str, Any] = {p: [] for p in REQUIRED_PLACES}
     initial_marking["P_pending"] = list(streams_map.keys())
@@ -1440,6 +1452,7 @@ def extend_net(
     net: dict[str, Any],
     add_edges: list[str | tuple[str, str]] | None = None,
     add_locks: list[str | tuple[str, str, str]] | None = None,
+    add_streams: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Dynamically extend a compiled CWF-net with edges (`u:v`) and/or locks
     (`stream:project:path`), re-running all 4 soundness checks fail-closed.
@@ -1449,6 +1462,15 @@ def extend_net(
 
     candidate = copy.deepcopy(net)
     streams: dict[str, dict[str, Any]] = candidate["streams"]
+
+    for raw_stream in add_streams or []:
+        if not isinstance(raw_stream, dict):
+            raise ValidationError("invalid_stream", f"Stream spec must be a JSON object, got {raw_stream!r}")
+        norm = _normalize_stream(raw_stream)
+        sid = norm["id"]
+        if sid in streams:
+            raise ValidationError("duplicate_stream", f"Stream {sid!r} already exists in net", {"id": sid})
+        streams[sid] = norm
 
     for edge in add_edges or []:
         if isinstance(edge, str):
@@ -1591,11 +1613,28 @@ def _cmd_extend(args: argparse.Namespace) -> int:
     except json.JSONDecodeError as exc:
         raise ValidationError("malformed_net", f"Invalid net JSON: {exc}") from exc
 
+    add_streams: list[dict[str, Any]] = []
+    for raw_json in args.add_stream_json or []:
+        try:
+            parsed = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            raise ValidationError("invalid_stream", f"Malformed --add-stream-json: {exc}") from exc
+        if isinstance(parsed, dict):
+            add_streams.append(parsed)
+        elif isinstance(parsed, list):
+            add_streams.extend(parsed)
+        else:
+            raise ValidationError("invalid_stream", "--add-stream-json must decode to a JSON object or array")
+    if args.add_plan:
+        plan_data = parse_plan(args.add_plan)
+        add_streams.extend(plan_data["streams"])
+
     try:
         updated, report = extend_net(
             net,
             add_edges=args.add_edge or [],
             add_locks=args.add_lock or [],
+            add_streams=add_streams,
         )
     except VerificationError as exc:
         report = exc.details.get("report", {"ok": False, "errors": [exc.to_dict()]})
@@ -1642,6 +1681,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="Write lock 'stream:project:path'",
+    )
+    p_extend.add_argument(
+        "--add-stream-json",
+        action="append",
+        default=[],
+        help="JSON object (or array) describing new stream(s) to add",
+    )
+    p_extend.add_argument(
+        "--add-plan",
+        default=None,
+        help="Path to key:value or JSON plan file containing new stream(s) to add",
     )
     p_extend.set_defaults(func=_cmd_extend)
 

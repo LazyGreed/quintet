@@ -502,7 +502,7 @@ class V2FederationE2ETests(unittest.TestCase):
                 ("verdict_ref", f"stream-server@{server_head}"),
                 ("verdict_base", api_base),
                 ("contract_digest", api_digest),
-                ("verified_contract", f"schema={proto_digest}"),
+                ("verified_contracts", f"schema={proto_digest}"),
             ],
             [
                 ("id", "ui"),
@@ -512,7 +512,7 @@ class V2FederationE2ETests(unittest.TestCase):
                 ("status", "PASS"),
                 ("verdict_ref", f"stream-ui@{ui_head}"),
                 ("verdict_base", web_base),
-                ("verified_contract", f"server={api_digest}"),
+                ("verified_contracts", f"server={api_digest}"),
             ],
             [
                 ("project", "proto"),
@@ -529,7 +529,7 @@ class V2FederationE2ETests(unittest.TestCase):
                 ("verdict_base", api_base),
                 ("input_ref", f"server=stream-server@{server_head}"),
                 ("contract_digest", f"server={api_digest}"),
-                ("verified_contract", f"schema={proto_digest}"),
+                ("verified_contracts", f"schema={proto_digest}"),
             ],
             [
                 ("project", "web"),
@@ -537,7 +537,7 @@ class V2FederationE2ETests(unittest.TestCase):
                 ("integration_ref", f"int-web@{ui_head}"),
                 ("verdict_base", web_base),
                 ("input_ref", f"ui=stream-ui@{ui_head}"),
-                ("verified_contract", f"server={api_digest}"),
+                ("verified_contracts", f"server={api_digest}"),
             ],
         ]
         evidence_file.write_text(_format_records(evidence_records), encoding="utf-8")
@@ -582,13 +582,14 @@ class V2FederationE2ETests(unittest.TestCase):
         saga_ledger = self.base / "saga-recovery.sqlite3"
         rec_proto = _run([
             sys.executable, "-B", str(CHECK_RECOVERY), "--ledger", str(saga_ledger),
-            "federation-record", "--project", "proto", "--ref", f"main@{schema_head}", "--status", "landed",
+            "federation-record", "--project", "proto", "--ref", f"main@{schema_head}",
+            "--status", "landed", "--base-sha", proto_base,
         ])
         self.assertEqual(rec_proto.returncode, 0, rec_proto.stdout + rec_proto.stderr)
         rec_api = _run([
             sys.executable, "-B", str(CHECK_RECOVERY), "--ledger", str(saga_ledger),
             "federation-record", "--project", "api", "--ref", f"main@{server_head}",
-            "--status", "failed", "--detail", "non-fast-forward",
+            "--status", "failed", "--detail", "non-fast-forward", "--base-sha", api_base,
         ])
         self.assertEqual(rec_api.returncode, 0, rec_api.stdout + rec_api.stderr)
 
@@ -602,6 +603,256 @@ class V2FederationE2ETests(unittest.TestCase):
         self.assertEqual(comp["compensation"][0]["action"], "revert")
         self.assertEqual(comp["compensation"][0]["project"], "proto")
         self.assertEqual(comp["compensation"][0]["ref"], f"main@{schema_head}")
+        self.assertEqual(comp["compensation"][0]["base"], proto_base)
+
+    def test_v2_gate_regression_fixes(self) -> None:
+        import importlib.util
+        import sqlite3
+
+        spec = importlib.util.spec_from_file_location("v2_gate_mod", V2_GATE)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1. Dotted stream IDs match STREAM_VERDICT_RE.
+        line = (
+            "STREAM api.v2; VERDICT PASS; "
+            "REF stream/api@1234567abcdef; BASE fedcba9876543; VERIFIED_AGAINST none"
+        )
+        m = mod.STREAM_VERDICT_RE.search(line)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), "api.v2")
+
+        # 2. _comp_overlap / globs_overlap handle wildcard segments precisely.
+        self.assertFalse(mod.globs_overlap("src/*.ts", "src/*.py"))
+        self.assertFalse(mod.globs_overlap("a*b", "a*c"))
+        self.assertTrue(mod.globs_overlap("src/foo.*", "src/*.py"))
+        self.assertTrue(mod.globs_overlap("a*b", "ab*"))
+        self.assertFalse(mod.globs_overlap("src/[ab].py", "src/[cd].py"))
+        self.assertTrue(mod.globs_overlap("src/[a-c].py", "src/[c-e].py"))
+
+        # 3. _parse_federated_evidence reads plural verified_contracts and falls back to singular.
+        ev_file = self.base / "ev-contracts.txt"
+        d1 = "1" * 64
+        d2 = "2" * 64
+        ev_file.write_text(
+            _format_records([
+                [
+                    ("id", "down"),
+                    ("project", "api"),
+                    ("verified_contracts", f"up={d1}"),
+                ],
+                [
+                    ("id", "legacy"),
+                    ("project", "web"),
+                    ("verified_contract", f"up={d2}"),
+                ],
+            ]),
+            encoding="utf-8",
+        )
+        s_ev, _ = mod._parse_federated_evidence(ev_file, {"api": {}, "web": {}}, {
+            "down": {"project": "api"},
+            "legacy": {"project": "web"},
+        })
+        self.assertEqual(s_ev["down"]["verified_contracts"], [f"up={d1}"])
+        self.assertEqual(s_ev["legacy"]["verified_contracts"], [f"up={d2}"])
+
+        # 4. record-verdict --combined does not emit contract_digest onto combined record.
+        comb_ev = self.base / "comb-ev.txt"
+        rc_proc = _run([
+            sys.executable, "-B", str(V2_GATE), "record-verdict",
+            "--evidence", str(comb_ev),
+            "--combined",
+            "--project", "api",
+            "--contract-digest", d1,
+            "--verdict-text", (
+                "JOIN; VERDICT PASS; INTEGRATION_REF int-api@1234567; "
+                "BASE 89abcdef0123; INPUT_REFS s1=branch-1@1234567"
+            ),
+        ])
+        self.assertEqual(rc_proc.returncode, 0, rc_proc.stdout + rc_proc.stderr)
+        self.assertNotIn("contract_digest", comb_ev.read_text(encoding="utf-8"))
+        self.assertNotIn("contract_digest", json.loads(rc_proc.stdout))
+
+        # 5. check-recovery.py migrates legacy DB without base_sha cleanly.
+        legacy_db = self.base / "legacy-fed.sqlite3"
+        with sqlite3.connect(legacy_db) as conn:
+            conn.execute("""CREATE TABLE federation_events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                project TEXT NOT NULL,
+                ref TEXT NOT NULL,
+                status TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )""")
+            conn.execute(
+                "INSERT INTO federation_events (project, ref, status, detail) VALUES (?, ?, ?, ?)",
+                ("proto", "main@1111111", "landed", "old"),
+            )
+            conn.commit()
+        old_plan = _run([sys.executable, "-B", str(CHECK_RECOVERY), "--ledger", str(legacy_db), "federation-plan"])
+        self.assertEqual(old_plan.returncode, 0, old_plan.stdout + old_plan.stderr)
+        rec_new = _run([
+            sys.executable, "-B", str(CHECK_RECOVERY), "--ledger", str(legacy_db),
+            "federation-record", "--project", "api", "--ref", "main@2222222",
+            "--status", "failed", "--base-sha", "0" * 40,
+        ])
+        self.assertEqual(rec_new.returncode, 0, rec_new.stdout + rec_new.stderr)
+        migrated = json.loads(
+            _run([sys.executable, "-B", str(CHECK_RECOVERY), "--ledger", str(legacy_db), "federation-plan"]).stdout
+        )
+        self.assertEqual(migrated["compensation"][0]["base"], None)
+
+    def test_stale_contract_bypass_rejected(self) -> None:
+        proto = self.base / "sc-proto"
+        api = self.base / "sc-api"
+        proto_base = _init_repo(proto, {".gitignore": ".wt/\n", "proto/user.proto": "message U { string id = 1; }\n"})
+        api_base = _init_repo(api, {".gitignore": ".wt/\n", "api/svc.py": "x = 1\n"})
+        wt_up = _add_worktree(proto, "sc", "up", "stream-up")
+        wt_down = _add_worktree(api, "sc", "down", "stream-down")
+        up_head = _commit_files(wt_up, {"proto/user.proto": "message U { string id = 1; int32 v = 2; }\n"}, "up v2")
+        down_head = _commit_files(wt_down, {"api/svc.py": "x = 2\n"}, "down v2")
+        _git(proto, "branch", "int-proto", up_head)
+        _git(api, "branch", "int-api", down_head)
+
+        plan_file = self.base / "sc-plan.txt"
+        ev_file = self.base / "sc-ev.txt"
+        plan_file.write_text(_format_records([
+            [
+                ("id", "up"), ("project", "proto"), ("repo", str(proto)),
+                ("base", f"main@{proto_base}"), ("write", "proto/**"),
+                ("contract_exports", "proto/*.proto"),
+            ],
+            [
+                ("id", "down"), ("project", "api"), ("repo", str(api)),
+                ("base", f"main@{api_base}"), ("write", "api/**"),
+                ("contract_depends", "up"),
+            ],
+        ]), encoding="utf-8")
+        up_digest = json.loads(_run([
+            sys.executable, "-B", str(V2_GATE), "verify-stream",
+            "--stream", "up", "--worktree", str(wt_up),
+            "--base", f"main@{proto_base}", "--plan", str(plan_file),
+            "--project", "proto", "--export", "proto/*.proto",
+        ]).stdout)["contract_digest"]
+
+        # Omit verified_contracts on downstream -> both check-graph.sh and join-federated MUST fail.
+        ev_file.write_text(_format_records([
+            [
+                ("id", "up"), ("project", "proto"), ("ref", f"stream-up@{up_head}"),
+                ("worktree", str(wt_up)), ("status", "PASS"),
+                ("verdict_ref", f"stream-up@{up_head}"), ("verdict_base", proto_base),
+                ("contract_digest", up_digest),
+            ],
+            [
+                ("id", "down"), ("project", "api"), ("ref", f"stream-down@{down_head}"),
+                ("worktree", str(wt_down)), ("status", "PASS"),
+                ("verdict_ref", f"stream-down@{down_head}"), ("verdict_base", api_base),
+            ],
+            [
+                ("project", "proto"), ("status", "PASS"),
+                ("integration_ref", f"int-proto@{up_head}"),
+                ("verdict_base", proto_base), ("input_ref", f"up=stream-up@{up_head}"),
+            ],
+            [
+                ("project", "api"), ("status", "PASS"),
+                ("integration_ref", f"int-api@{down_head}"),
+                ("verdict_base", api_base), ("input_ref", f"down=stream-down@{down_head}"),
+            ],
+        ]), encoding="utf-8")
+
+        cg = _run(["bash", str(CHECK_GRAPH), "invalidate", "--plan", str(plan_file), str(ev_file)])
+        self.assertEqual(cg.returncode, 1, cg.stdout + cg.stderr)
+        self.assertIn("missing verified_contracts", cg.stderr)
+
+        jf = _run([
+            sys.executable, "-B", str(V2_GATE), "join-federated",
+            "--plan", str(plan_file), "--evidence", str(ev_file), "--json",
+        ])
+        self.assertEqual(jf.returncode, 1, jf.stdout + jf.stderr)
+        self.assertIn("missing verified_contracts", jf.stderr)
+
+        # Duplicate combined evidence for SAME project -> check-graph.sh exits 2.
+        dup_ev = self.base / "sc-dup.txt"
+        dup_ev.write_text(_format_records([
+            [
+                ("project", "proto"), ("status", "PASS"),
+                ("integration_ref", f"int-proto@{up_head}"),
+                ("verdict_base", proto_base), ("input_ref", f"up=stream-up@{up_head}"),
+            ],
+            [
+                ("project", "proto"), ("status", "PASS"),
+                ("integration_ref", f"int-proto@{up_head}"),
+                ("verdict_base", proto_base), ("input_ref", f"up=stream-up@{up_head}"),
+            ],
+        ]), encoding="utf-8")
+        cg_dup = _run(["bash", str(CHECK_GRAPH), "invalidate", "--plan", str(plan_file), str(dup_ev)])
+        self.assertEqual(cg_dup.returncode, 2, cg_dup.stdout + cg_dup.stderr)
+        self.assertIn("duplicate combined evidence for project proto", cg_dup.stderr)
+
+    def test_join_federated_ref_and_worktree_safety(self) -> None:
+        repo = self.base / "jf-safe"
+        base_sha = _init_repo(repo, {".gitignore": ".wt/\n", "a.txt": "1\n"})
+        wt = _add_worktree(repo, "jf", "s1", "stream-s1")
+        head_sha = _commit_files(wt, {"a.txt": "2\n"}, "v2")
+        plan_file = self.base / "jf-plan.txt"
+        plan_file.write_text(_format_records([
+            [
+                ("id", "s1"), ("project", "solo"), ("repo", str(repo)),
+                ("base", f"main@{base_sha}"), ("write", "a.txt"),
+            ],
+        ]), encoding="utf-8")
+
+        # 1) Missing integration branch ref -> fail closed.
+        ev_missing = self.base / "jf-missing.txt"
+        ev_missing.write_text(_format_records([
+            [
+                ("project", "solo"), ("status", "PASS"),
+                ("integration_ref", f"does-not-exist@{head_sha}"),
+                ("verdict_base", base_sha), ("input_ref", f"s1=stream-s1@{head_sha}"),
+            ],
+        ]), encoding="utf-8")
+        p_miss = _run([
+            sys.executable, "-B", str(V2_GATE), "join-federated",
+            "--plan", str(plan_file), "--evidence", str(ev_missing), "--json",
+        ])
+        self.assertEqual(p_miss.returncode, 1, p_miss.stdout + p_miss.stderr)
+        self.assertIn("does not exist", p_miss.stderr)
+
+        # 2) integration_ref branch == target branch -> fail closed.
+        ev_same = self.base / "jf-same.txt"
+        ev_same.write_text(_format_records([
+            [
+                ("project", "solo"), ("status", "PASS"),
+                ("integration_ref", f"main@{base_sha}"),
+                ("verdict_base", base_sha), ("input_ref", f"s1=stream-s1@{head_sha}"),
+            ],
+        ]), encoding="utf-8")
+        p_same = _run([
+            sys.executable, "-B", str(V2_GATE), "join-federated",
+            "--plan", str(plan_file), "--evidence", str(ev_same), "--json",
+        ])
+        self.assertEqual(p_same.returncode, 1, p_same.stdout + p_same.stderr)
+        self.assertIn("must differ from target branch", p_same.stderr)
+
+        # 3) target_branch checked out in another linked worktree -> fail closed.
+        _git(repo, "branch", "int-solo", head_sha)
+        _git(repo, "checkout", "--detach", base_sha)
+        _git(repo, "worktree", "add", str(repo / ".wt" / "jf" / "target"), "main")
+        ev_linked = self.base / "jf-linked.txt"
+        ev_linked.write_text(_format_records([
+            [
+                ("project", "solo"), ("status", "PASS"),
+                ("integration_ref", f"int-solo@{head_sha}"),
+                ("verdict_base", base_sha), ("input_ref", f"s1=stream-s1@{head_sha}"),
+            ],
+        ]), encoding="utf-8")
+        p_linked = _run([
+            sys.executable, "-B", str(V2_GATE), "join-federated",
+            "--plan", str(plan_file), "--evidence", str(ev_linked), "--json",
+        ])
+        self.assertEqual(p_linked.returncode, 1, p_linked.stdout + p_linked.stderr)
+        self.assertIn("checked out in linked worktree", p_linked.stderr)
 
 
 if __name__ == "__main__":

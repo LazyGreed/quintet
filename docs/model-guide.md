@@ -6,7 +6,7 @@ users configuring their harness.
 > [!NOTE]
 > **TL;DR**
 >
-> - Quintet uses the models and providers configured in your harness. Both workflows
+> - Quintet uses the models and providers configured in your harness. All workflows (`v1`, `v2`, `v4`)
 >   install the same profiles and leave those settings in place.
 > - Use stronger reasoning for the coordinator, Felix and Vera. Use medium effort for Nora
 >   (medium to high) and Iris.

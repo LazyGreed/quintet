@@ -111,7 +111,7 @@ flowchart LR
 
 ```mermaid
 stateDiagram-v2
-  [*] --> P_pending : compile manifest (v2-net check PASS)
+  [*] --> P_pending : compile manifest (v4-net check PASS)
 
   P_pending --> P_active : T_spawn [locks + permits (k>0 or 0=unlimited) + upstream contracts]
   P_active --> P_verifying : T_verify [worker exit -> v2-gate + v2-contract]
@@ -181,7 +181,7 @@ All changes stay strictly on `personal`, pure Python stdlib + Bash, backward-com
 | :--- | :--- | :--- | :--- |
 | **W1-A** | CWF-net compiler & polynomial soundness verifier | `skills/verification/scripts/v4-net.py` (`+x`), `tests/test_v4_net.py` | Compiles V2 manifest + `workspaces.json` + `quota.py` limits into CWF-net; passes 4 polynomial checks in `< 50 ms`; rejects circular deps, deadlocking locks, demand `> k`; handles `0 = unlimited` as $\infty$-capacity; `100%` unit pass |
 | **W1-B** | Append-only marking ledger & crash replay | `skills/verification/scripts/v4-ledger.py` (`+x`), `tests/test_v4_ledger.py` | Atomic `flock` JSONL append (`0o600`), snapshot materialization, deterministic replay after mid-flight crash, orphan lock/permit reclamation |
-| **W1-C** | Transition driver, V4 workflow & installer E2E | `skills/verification/scripts/v4-driver.py` (`+x`), `workflows/v4.md`, `install.sh` (`--workflow v4`), `tests/test_v4_workflow_e2e.py`, `tests/install-e2e/v4-workflow.sh` | Drives net transitions (`T_spawn`, `T_verify`, `T_accept`, `T_early_cutoff`, `T_invalidate`, `T_recover`, `T_halt`, `T_preflight_all`, `T_land`, `T_compensate`); E2E covers cyclic recovery (`limit=0` & `limit=2`), early-cutoff suppression vs. real digest invalidation, dynamic edge add, crash replay, mid-land Saga compensation, and `--workflow v4` install checks |
+| **W1-C** | Transition driver, V4 workflow & installer E2E | `skills/verification/scripts/v4-driver.py` (`+x`), `workflows/v4.md`, `install.sh` (`--workflow v4`), `tests/test_v4_workflow_e2e.py`, `tests/install-e2e/v4-workflow.sh` | Drives net transitions (`T_spawn`, `T_verify`, `T_accept`, `T_early_cutoff`, `T_invalidate`, `T_recover`, `T_halt`, `T_preflight_all`, `T_land`, `T_compensate`) as a ledger/state-machine kernel (caller supplies `--verdict`/`--digest`; direct Git/V2 subprocess bridging is a follow-up step); E2E covers cyclic recovery (`limit=0` & `limit=2`), early-cutoff suppression vs. real digest invalidation, dynamic edge add (`v4-net.py extend`), crash replay, mid-land Saga compensation, and `--workflow v4` install checks |
 | **W1-D** | Docs & instruction-budget sync | `docs/adr/0010-colored-workflow-net-orchestration.md`, `docs/adr/README.md`, `README.md`, `docs/install.md`, `docs/workflow.md`, `docs/runtime-architecture.md` | `install.sh --workflow v4` rendered Antigravity prompt `<= 24,000` B; `v2` remains default; zero PII; full offline CI green |
 
 ## 8. Non-Goals & Reversibility

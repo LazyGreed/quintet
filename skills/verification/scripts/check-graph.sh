@@ -114,7 +114,7 @@ normalize_pattern() {
 }
 
 declare -a ids=()
-declare -A planned=() plan=() observed=() evidence=() combined=()
+declare -A planned=() plan=() observed=() evidence=() combined=() combined_by_project=()
 declare -A edge_kind=() upstreams=() edge_refs=() join_refs=()
 declare -A verified_contract_digests=() live_contract_digests=()
 declare -A project_common=() stream_base_common=() stream_base_branch=() stream_base_sha=() stream_base_repo=()
@@ -202,12 +202,16 @@ parse_record() {
     done
   else
     [[ -n "${fields[integration_ref]+x}" ]] || die_record "evidence record missing id or integration_ref"
-    [[ -z "${combined[integration_ref]+x}" ]] || die_record "duplicate combined evidence"
     [[ -z "${fields[ref]+x}${fields[worktree]+x}${fields[verdict_ref]+x}${fields[verified_against]+x}${fields[contract_digest]+x}${fields[verified_contracts]+x}" ]] ||
       die_record "stream evidence fields on combined record"
-    for key in status integration_ref verdict_base input_ref project; do
-      combined[$key]="${fields[$key]:-}"
-    done
+    local cproj="${fields[project]:-}" ckey="${fields[project]:-__default__}"
+    [[ -z "${combined_by_project[$ckey]+x}" ]] || die_record "duplicate combined evidence${cproj:+ for project $cproj}"
+    combined_by_project[$ckey]=1
+    if [[ -z "${combined[integration_ref]+x}" ]]; then
+      for key in status integration_ref verdict_base input_ref project; do
+        combined[$key]="${fields[$key]:-}"
+      done
+    fi
   fi
 }
 
@@ -772,8 +776,6 @@ check_edge() {
     fi
     if [[ -n "${verified_contract_digests[$id:$upstream]+x}" ]]; then
       expected_digest="${verified_contract_digests[$id:$upstream]}"
-    elif [[ -n "${evidence[$upstream:contract_digest]:-}" ]]; then
-      expected_digest="${evidence[$upstream:contract_digest],,}"
     else
       note_fail "missing verified_contracts: $id -> $upstream"
       return 1

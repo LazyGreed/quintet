@@ -29,7 +29,7 @@ RECOVERY_CHECKER = SCRIPTS_DIR / "check-recovery.py"
 SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 STREAM_VERDICT_RE = re.compile(
-    r"^\s*(?:[-*] )?`?STREAM ([\w-]+); VERDICT (PASS|FAIL|NOT RUN|BLOCKED); "
+    r"^\s*(?:[-*] )?`?STREAM ([\w.-]+); VERDICT (PASS|FAIL|NOT RUN|BLOCKED); "
     r"REF ([^;\s]+@[0-9a-fA-F]{7,64}); BASE ([0-9a-fA-F]{7,64}); "
     r"VERIFIED_AGAINST ([^;\n`]+)(?:;|`?$)",
     re.MULTILINE,
@@ -146,6 +146,78 @@ def _comps(pattern):
     return [c for c in p.split("/") if c not in ("", ".")]
 
 
+def _tokenize_seg(seg):
+    tokens = []
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if ch == "*":
+            if not tokens or tokens[-1][0] != "S":
+                tokens.append(("S", None))
+            i += 1
+        elif ch == "?":
+            tokens.append(("Q", None))
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and seg[j] == "!":
+                j += 1
+            if j < n and seg[j] == "]":
+                j += 1
+            while j < n and seg[j] != "]":
+                j += 1
+            if j >= n:
+                tokens.append(("L", "["))
+                i += 1
+            else:
+                body = seg[i + 1:j]
+                neg = body.startswith("!")
+                if neg:
+                    body = body[1:]
+                chars = set()
+                k = 0
+                while k < len(body):
+                    if k + 2 < len(body) and body[k + 1] == "-":
+                        lo, hi = ord(body[k]), ord(body[k + 2])
+                        if lo <= hi:
+                            chars.update(chr(c) for c in range(lo, hi + 1))
+                        k += 3
+                    else:
+                        chars.add(body[k])
+                        k += 1
+                tokens.append(("C", (frozenset(chars), neg)))
+                i = j + 1
+        else:
+            tokens.append(("L", ch))
+            i += 1
+    return tokens
+
+
+def _char_tokens_overlap(t1, t2):
+    k1, v1 = t1
+    k2, v2 = t2
+    if k1 in ("S", "Q") or k2 in ("S", "Q"):
+        return True
+    if k1 == "L" and k2 == "L":
+        return v1 == v2
+    if k1 == "L" and k2 == "C":
+        chars, neg = v2
+        return (v1 in chars) != neg
+    if k1 == "C" and k2 == "L":
+        chars, neg = v1
+        return (v2 in chars) != neg
+    c1, n1 = v1
+    c2, n2 = v2
+    if n1 and n2:
+        return True
+    if n1:
+        return bool(c2 - c1)
+    if n2:
+        return bool(c1 - c2)
+    return bool(c1 & c2)
+
+
 def _comp_overlap(x, y):
     gx, gy = any(c in x for c in "*?["), any(c in y for c in "*?[")
     if not gx and not gy:
@@ -154,7 +226,32 @@ def _comp_overlap(x, y):
         return fnmatch.fnmatchcase(y, x)
     if gy and not gx:
         return fnmatch.fnmatchcase(x, y)
-    return True
+    ta, tb = _tokenize_seg(x), _tokenize_seg(y)
+    memo = {}
+
+    def match(i, j):
+        key = (i, j)
+        if key in memo:
+            return memo[key]
+        if i == len(ta) and j == len(tb):
+            ans = True
+        elif i < len(ta) and ta[i][0] == "S" and match(i + 1, j):
+            ans = True
+        elif j < len(tb) and tb[j][0] == "S" and match(i, j + 1):
+            ans = True
+        elif i < len(ta) and j < len(tb) and _char_tokens_overlap(ta[i], tb[j]):
+            if ta[i][0] == "S" and tb[j][0] == "S":
+                ans = False
+            else:
+                ni = i if ta[i][0] == "S" else i + 1
+                nj = j if tb[j][0] == "S" else j + 1
+                ans = match(ni, nj)
+        else:
+            ans = False
+        memo[key] = ans
+        return ans
+
+    return match(0, 0)
 
 
 def globs_overlap(a, b):
@@ -744,8 +841,6 @@ def cmd_record_verdict(args):
             rec.append(("project", args.project))
         rec.extend([("status", status), ("integration_ref", iref), ("verdict_base", base)])
         rec.extend(("input_ref", item) for item in inputs)
-        if args.contract_digest:
-            rec.append(("contract_digest", args.contract_digest.lower()))
         if args.project:
             out_blocks = [
                 b for b in blocks
@@ -759,8 +854,6 @@ def cmd_record_verdict(args):
                "input_refs": inputs}
         if args.project:
             res["project"] = args.project
-        if args.contract_digest:
-            res["contract_digest"] = args.contract_digest.lower()
         return res
 
     if not args.stream:
@@ -933,7 +1026,9 @@ def _parse_federated_evidence(ev_path, projects, streams):
                 "verdict_ref": fields["verdict_ref"][0] if fields.get("verdict_ref") else None,
                 "verdict_base": fields["verdict_base"][0] if fields.get("verdict_base") else None,
                 "contract_digest": list(fields.get("contract_digest") or ()),
-                "verified_contract": list(fields.get("verified_contract") or ()),
+                "verified_contracts": list(
+                    fields.get("verified_contracts") or fields.get("verified_contract") or ()
+                ),
             }
         elif "integration_ref" in fields:
             proj = fields["project"][0] if fields.get("project") else None
@@ -959,7 +1054,9 @@ def _parse_federated_evidence(ev_path, projects, streams):
                 "verdict_base": fields["verdict_base"][0] if fields.get("verdict_base") else None,
                 "input_ref": inputs,
                 "contract_digest": list(fields.get("contract_digest") or ()),
-                "verified_contract": list(fields.get("verified_contract") or ()),
+                "verified_contracts": list(
+                    fields.get("verified_contracts") or fields.get("verified_contract") or ()
+                ),
                 "integration_worktree": (
                     fields["integration_worktree"][0] if fields.get("integration_worktree") else None
                 ),
@@ -1022,37 +1119,40 @@ def _build_project_topo(projects, streams):
 
 def _extract_expected_digests(up_sid, up_proj, down_sid, down_proj, stream_ev, join_ev):
     digests = []
+    down_digests = []
 
-    def _collect(entries, *, allow_bare):
+    def _collect(entries, target, *, allow_bare):
         for raw in entries:
             if "=" in raw:
                 key, val = raw.split("=", 1)
                 if key.strip() == up_sid:
-                    digests.append(val.strip().lower())
+                    target.append(val.strip().lower())
             elif allow_bare:
-                digests.append(raw.strip().lower())
+                target.append(raw.strip().lower())
 
     up_ev = stream_ev.get(up_sid)
     if up_ev:
-        _collect(up_ev.get("contract_digest") or (), allow_bare=True)
+        _collect(up_ev.get("contract_digest") or (), digests, allow_bare=True)
 
     up_join = join_ev.get(up_proj)
     if up_join:
-        _collect(up_join.get("contract_digest") or (), allow_bare=(len(digests) == 0))
+        _collect(up_join.get("contract_digest") or (), digests, allow_bare=(len(digests) == 0))
 
     down_ev = stream_ev.get(down_sid)
     if down_ev:
-        _collect(down_ev.get("verified_contract") or (), allow_bare=False)
+        _collect(down_ev.get("verified_contracts") or (), down_digests, allow_bare=False)
 
     down_join = join_ev.get(down_proj)
     if down_join:
-        _collect(down_join.get("verified_contract") or (), allow_bare=False)
+        _collect(down_join.get("verified_contracts") or (), down_digests, allow_bare=False)
 
-    if not digests:
+    if not down_digests:
         raise GateError(
-            f"missing recorded contract_digest for upstream stream {up_sid!r} (edge {up_sid} -> {down_sid})",
+            f"missing verified_contracts for upstream stream {up_sid!r} (edge {up_sid} -> {down_sid})",
             code=1,
         )
+    digests.extend(down_digests)
+
     for d in digests:
         if not SHA256_RE.fullmatch(d):
             raise GateError(f"invalid recorded contract_digest {d!r} for upstream stream {up_sid!r}", code=1)
@@ -1096,7 +1196,7 @@ def _live_contract_digest(up_sid, up_proj, exports, projects, stream_ev, join_ev
             _run(["git", "-C", repo, "worktree", "remove", "--force", wt_tmp])
 
 
-def _record_federation_event(ledger, project, ref, status, detail=""):
+def _record_federation_event(ledger, project, ref, status, detail="", base_sha=None):
     cmd = [
         sys.executable, str(RECOVERY_CHECKER),
         "--ledger", str(ledger),
@@ -1106,6 +1206,8 @@ def _record_federation_event(ledger, project, ref, status, detail=""):
         "--status", status,
         "--detail", detail,
     ]
+    if base_sha:
+        cmd.extend(["--base-sha", base_sha])
     proc = _run(cmd)
     if proc.returncode != 0:
         raise GateError(
@@ -1147,6 +1249,22 @@ def _build_local_compensation_plan(landed, failed_item):
         "reverted": [],
         "compensation": compensation,
     }
+
+
+def _find_worktree_for_branch(repo_real, branch):
+    proc = _run(["git", "-C", repo_real, "worktree", "list", "--porcelain"])
+    if proc.returncode != 0:
+        return None
+    target_ref = f"refs/heads/{branch}"
+    cur_wt = None
+    for line in proc.stdout.splitlines():
+        if line.startswith("worktree "):
+            cur_wt = os.path.realpath(line[len("worktree "):].strip())
+        elif line.startswith("branch ") and line[len("branch "):].strip() == target_ref:
+            return cur_wt
+        elif not line.strip():
+            cur_wt = None
+    return None
 
 
 def cmd_join_federated(args):
@@ -1210,13 +1328,30 @@ def cmd_join_federated(args):
                 code=1,
             )
         int_branch, int_sha = _parse_bound_ref(repo_real, jev["integration_ref"])
+        if int_branch == target_branch:
+            raise GateError(
+                f"project {pid!r} integration_ref branch must differ from target branch {target_branch!r}",
+                code=1,
+            )
         ref_chk = _run(["git", "-C", repo_real, "show-ref", "--verify", "--hash", f"refs/heads/{int_branch}"])
-        if ref_chk.returncode == 0 and ref_chk.stdout.strip() != int_sha:
+        if ref_chk.returncode != 0:
+            raise GateError(
+                f"project {pid!r} integration_ref branch does not exist: refs/heads/{int_branch}",
+                code=1,
+            )
+        if ref_chk.stdout.strip() != int_sha:
             raise GateError(
                 f"project {pid!r} integration_ref stale: expected {int_branch}@{int_sha} "
                 f"got {int_branch}@{ref_chk.stdout.strip()}",
                 code=1,
             )
+        if repo_info["checked_out_branch"] != target_branch:
+            linked_wt = _find_worktree_for_branch(repo_real, target_branch)
+            if linked_wt is not None and linked_wt != repo_real:
+                raise GateError(
+                    f"project {pid!r} target branch {target_branch!r} is checked out in linked worktree {linked_wt}",
+                    code=1,
+                )
         if not _is_ancestor(repo_real, base_sha, int_sha):
             raise GateError(
                 f"project {pid!r} integration_ref {int_branch}@{int_sha} is not fast-forwardable "
@@ -1275,7 +1410,7 @@ def cmd_join_federated(args):
                 "detail": err_msg,
             }
             if args.ledger:
-                _record_federation_event(args.ledger, pid, landed_ref, "failed", err_msg)
+                _record_federation_event(args.ledger, pid, landed_ref, "failed", err_msg, base_sha=base_sha)
                 comp_plan = _fetch_federation_plan(args.ledger)
             else:
                 comp_plan = _build_local_compensation_plan(landed, failed_item)
@@ -1300,7 +1435,7 @@ def cmd_join_federated(args):
         landed.append(landed_entry)
         if args.ledger:
             _record_federation_event(
-                args.ledger, pid, landed_ref, "landed", f"fast-forwarded from {base_sha}"
+                args.ledger, pid, landed_ref, "landed", f"fast-forwarded from {base_sha}", base_sha=base_sha
             )
 
     return {

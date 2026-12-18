@@ -399,5 +399,102 @@ for i in range(count):
         self.assertEqual(rebuilt["tokens"], expected_tokens)
 
 
+    def test_crash_window_recovery_on_stale_snapshot(self) -> None:
+        self._write_net({"tokens": ["P_pending:s1", "P_permit:global"]})
+        ledger = v4_ledger.NetLedger(self.state_dir)
+        ledger.init(self.net_path)
+        stale_marking = json.loads((self.state_dir / "net-marking.json").read_text(encoding="utf-8"))
+
+        # Append event seq=2, then revert snapshot back to seq=1 to simulate crash between append and replace
+        evt2 = ledger.append(
+            tx="T_spawn",
+            stream="s1",
+            consumed=["P_pending:s1", "P_permit:global"],
+            produced=["P_active:s1"],
+        )
+        (self.state_dir / "net-marking.json").write_text(json.dumps(stale_marking), encoding="utf-8")
+
+        evt3 = ledger.append(
+            tx="T_verify",
+            stream="s1",
+            consumed=["P_active:s1"],
+            produced=["P_verifying:s1"],
+        )
+        self.assertEqual(evt2["seq"], 2)
+        self.assertEqual(evt3["seq"], 3)
+        self.assertEqual(evt3["prev_hash"], evt2["hash"])
+        rebuilt = ledger.replay()
+        self.assertEqual(rebuilt["seq"], 3)
+        self.assertIn("P_verifying:s1", rebuilt["tokens"])
+
+    def test_reclaim_dead_pid_in_verifying(self) -> None:
+        self._write_net({"tokens": ["P_pending:s1", "P_lock:core:a.py", "P_permit:global"]})
+        ledger = v4_ledger.NetLedger(self.state_dir)
+        ledger.init(self.net_path)
+        dead_pid = 999999
+        ledger.append(
+            tx="T_spawn",
+            stream="s1",
+            consumed=["P_pending:s1", "P_lock:core:a.py", "P_permit:global"],
+            produced=["P_active:s1"],
+            meta={"pid": dead_pid},
+        )
+        ledger.append(
+            tx="T_verify",
+            stream="s1",
+            consumed=["P_active:s1"],
+            produced=["P_verifying:s1"],
+        )
+        rebuilt = ledger.replay(reclaim_dead_pids=True)
+        self.assertIn("P_recovering:s1", rebuilt["tokens"])
+        self.assertNotIn("P_verifying:s1", rebuilt["tokens"])
+        self.assertIn("P_lock:core:a.py", rebuilt["tokens"])
+        self.assertIn("P_permit:global", rebuilt["tokens"])
+
+    def test_append_batch_atomic_rollback_on_conservation_failure(self) -> None:
+        self._write_net({"tokens": ["P_pending:s1", "P_permit:global"]})
+        ledger = v4_ledger.NetLedger(self.state_dir)
+        ledger.init(self.net_path)
+        before_events = (self.state_dir / "net-events.jsonl").read_text(encoding="utf-8")
+        before_status = ledger.status()
+
+        with self.assertRaises(v4_ledger.TokenConservationError):
+            ledger.append_batch(
+                [
+                    {
+                        "tx": "T_spawn",
+                        "stream": "s1",
+                        "consumed": ["P_pending:s1", "P_permit:global"],
+                        "produced": ["P_active:s1"],
+                    },
+                    {
+                        "tx": "T_bad",
+                        "stream": "s1",
+                        "consumed": ["P_nonexistent"],
+                        "produced": ["P_verifying:s1"],
+                    },
+                ]
+            )
+
+        self.assertEqual((self.state_dir / "net-events.jsonl").read_text(encoding="utf-8"), before_events)
+        self.assertEqual(ledger.status()["seq"], before_status["seq"])
+        self.assertIn("P_pending:s1", ledger.status()["tokens"])
+
+    def test_initial_marking_zero_not_unlimited(self) -> None:
+        self._write_net({"initial_marking": {"P_pending:s1": 1, "P_permit:gpu": 0}})
+        ledger = v4_ledger.NetLedger(self.state_dir)
+        ledger.init(self.net_path)
+        marking = ledger.status()
+        self.assertNotIn("P_permit:gpu", marking["unlimited_places"])
+        self.assertNotIn("P_permit:gpu", marking["tokens"])
+        with self.assertRaises(v4_ledger.TokenConservationError):
+            ledger.append(
+                tx="T_spawn",
+                stream="s1",
+                consumed=["P_pending:s1", "P_permit:gpu"],
+                produced=["P_active:s1"],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
