@@ -9,7 +9,7 @@ import os
 import platform
 import sys
 
-from . import adapters, config, dag, events, notify, policy, recovery, state, supervisor, worktrees
+from . import adapters, config, dag, events, gates, notify, policy, recovery, state, supervisor, worktrees
 from .policy import Blocked
 
 ROOT_DEFAULT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -171,7 +171,7 @@ def _timeout(a):
     return t
 
 
-def _plan(cfg, role, cwd, root):
+def _plan(cfg, role, cwd):
     b = cfg["agents"][role] if cfg else None
     access = config.ACCESS[role]
     permissions = b.get("permissions", "role") if b else "role"
@@ -317,7 +317,7 @@ def run(a, out):
     state_root = state.state_path(project)
     worktrees.validate_state_root(project, state_root)
     if a.cmd == "plan":
-        return _plan(cfg, a.role, _cwd(a.cwd or os.getcwd()), state.state_dir(project)), 0
+        return _plan(cfg, a.role, _cwd(a.cwd or os.getcwd())), 0
     if a.cmd == "dispatch" and policy.inside(state_root, _cwd(a.cwd)):
         raise Blocked("runtime state is inside the worker checkout: %s" % a.cwd)
     store = state.Store(state.state_dir(project))
@@ -325,8 +325,17 @@ def run(a, out):
         _guard_worker()
         _timeout(a)
         cwd = _cwd(a.cwd)
-        prompt = compose_prompt(root, a.role, config.ACCESS[a.role], a.stream, a.owned, _brief(a.brief))
-        return _launch(a, store, cfg, project, a.role, cwd, prompt, stream=a.stream, owned=a.owned), 0
+        owned = []
+        for o in a.owned:
+            if not policy._comps(o):
+                raise Blocked("invalid --owned pattern %r: must be a non-empty relative path without '..' or "
+                              "control characters (required for overlap checks)" % (o,))
+            try:
+                owned.append(gates.normalize_pattern(o.strip().replace("\\", "/")))
+            except ValueError as e:
+                raise Blocked("invalid --owned pattern %r (required for overlap checks): %s" % (o, e))
+        prompt = compose_prompt(root, a.role, config.ACCESS[a.role], a.stream, owned, _brief(a.brief))
+        return _launch(a, store, cfg, project, a.role, cwd, prompt, stream=a.stream, owned=owned), 0
     if a.cmd == "resume":
         _guard_worker()
         _timeout(a)
@@ -347,6 +356,8 @@ def run(a, out):
                       owned=old["owned_paths"], resume_of=a.id, resume_id=old["native_session_id"])
         return res, 0
     if a.cmd == "wait":
+        if a.timeout is not None:
+            _timeout(a)
         done, pending = supervisor.wait(store, a.ids, a.any, a.timeout)
         sessions = [_summary(store, s) for s in a.ids]
         bad = [s for s in sessions if s["id"] in done and s["status"] != "completed"]
@@ -370,7 +381,10 @@ def run(a, out):
         if m["status"] not in events.TERMINAL:
             raise UsageError("session %s is not finished (status %s)" % (a.id, m["status"]))
         evs = events.read_events(store.path(a.id, "events.jsonl"))
-        fin = [e for e in evs if e["type"] == "session.finished"][-1]
+        fins = [e for e in evs if e["type"] == "session.finished"]
+        if not fins:
+            raise RuntimeError("session %s is %s but has no session.finished event" % (a.id, m["status"]))
+        fin = fins[-1]
         return {"id": a.id, "status": m["status"], "result_text": fin["result_text"],
                 "native_session_id": fin["native_session_id"],
                 "errors": [e for e in evs if e["type"] == "error"],
@@ -397,6 +411,8 @@ def _run_task_cmd(a, store, cfg, project, root):
         _timeout(a)
         if a.spec:
             spec = json.loads(_brief(a.spec))
+            if not isinstance(spec, dict):
+                raise UsageError("task spec must be a JSON object")
         else:
             if not a.brief or not a.owned:
                 raise UsageError("task submit requires --spec or (--brief and --owned)")
@@ -422,6 +438,8 @@ def _run_task_cmd(a, store, cfg, project, root):
         return dag.submit_task(store, cfg, spec, project, root, tid=a.tid, force_dag=a.force_dag), 0
     if tc == "step":
         _guard_worker()
+        if a.timeout is not None:
+            _timeout(a)
         res = dag.step_task(store, cfg, a.tid, wait=a.wait, timeout=a.timeout, auto_retry=not a.no_auto_retry)
         return res, 1 if res["status"] == "failed" else (3 if res["status"] == "blocked" else 0)
     if tc == "run":

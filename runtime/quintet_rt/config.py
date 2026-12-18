@@ -41,6 +41,9 @@ def _binding(obj, where):
         raise ConfigError("%s: effort must be one of %s or null" % (where, "|".join(EFFORTS)))
     if account is not None:
         _account_path(account, where)
+    # Project-local .quintet/runtime.json allows permissions="bypass" (required by existing tests:
+    # test_rt_core.py::test_pi_bypass_blocks_plan_doctor_and_dispatch,
+    # test_rt_hardening.py::test_doctor_and_plan_report_codex_bypass_policy).
     permissions = obj.get("permissions", "role")
     if permissions not in PERMISSIONS:
         raise ConfigError("%s: permissions must be one of %s" % (where, "|".join(PERMISSIONS)))

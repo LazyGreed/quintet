@@ -7,6 +7,9 @@ from . import events, notify
 
 TEXTS_CAP = 1 << 20  # characters retained for the fallback result
 RAW_CAP = 64 << 20  # bytes retained in raw.jsonl before truncation
+STDERR_CAP = 16 << 20  # bytes retained in harness.stderr before truncation
+REDACT_BUF_CAP = 64 << 10  # max bytes buffered without newline before flushing
+_STDERR_TRUNC_MARK = b"\n[truncated: stderr size cap reached]\n"
 
 
 class Emitter:
@@ -28,13 +31,25 @@ class Emitter:
     def raw(self, line):
         data = (self.redactor.text(line) + "\n").encode("utf-8", "replace")
         with self.rawlock:
+            if self.rawfd is None:
+                return
             if self.raw_len + len(data) > self._limits()[0]:
                 if not self.raw_cut:
                     self.raw_cut = True
-                    os.write(self.rawfd, b'{"qrt":"raw.jsonl truncated: size cap reached"}\n')
+                    _write_all(self.rawfd, b'{"qrt":"raw.jsonl truncated: size cap reached"}\n')
                 return
             self.raw_len += len(data)
-            os.write(self.rawfd, data)
+            _write_all(self.rawfd, data)
+
+    def close(self):
+        with self.rawlock:
+            fd = self.rawfd
+            self.rawfd = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def ensure_started(self):
         if not self.started:
@@ -90,9 +105,39 @@ def _emit_redacted(fd, redactor, data):
         pass
 
 
-def _redact_fd(read_fd, write_fd, redactor):
-    """Line-buffer bytes so a secret is redacted before it is written. Closes read_fd."""
+def _redact_fd(read_fd, write_fd, redactor, *, max_bytes=None, close_write=False):
+    """Line-buffer bytes so a secret is redacted before it is written. Caps memory and optional total output."""
+    max_lit = max((len(s.encode("utf-8", "replace")) for s in getattr(redactor, "literals", ())), default=0)
+    overlap = max(max_lit, 512)
+    buf_cap = max(REDACT_BUF_CAP, overlap * 2)
     buf = b""
+    written = 0
+    truncated = False
+
+    def emit_bytes(out):
+        nonlocal written, truncated
+        if truncated or not out:
+            return
+        try:
+            if max_bytes is None:
+                _write_all(write_fd, out)
+                return
+            room = max_bytes - written
+            if len(out) <= room:
+                _write_all(write_fd, out)
+                written += len(out)
+            else:
+                if room > 0:
+                    _write_all(write_fd, out[:room])
+                    written += room
+                truncated = True
+                _write_all(write_fd, _STDERR_TRUNC_MARK)
+        except OSError:
+            pass
+
+    def emit_redacted(raw):
+        emit_bytes(redactor.text(raw.decode("utf-8", "replace")).encode("utf-8", "replace"))
+
     try:
         while True:
             try:
@@ -100,15 +145,38 @@ def _redact_fd(read_fd, write_fd, redactor):
             except OSError:
                 chunk = b""
             if not chunk:
-                if buf:
-                    _emit_redacted(write_fd, redactor, buf)
+                if buf and not truncated:
+                    emit_redacted(buf)
                 break
+            if truncated:
+                continue  # keep draining pipe until EOF so child never stalls on stderr
             buf += chunk
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
-                _emit_redacted(write_fd, redactor, line + b"\n")
+                emit_redacted(line + b"\n")
+                if truncated:
+                    buf = b""
+                    break
+            if not truncated and len(buf) > buf_cap:
+                red = redactor.text(buf.decode("utf-8", "replace")).encode("utf-8", "replace")
+                if len(red) > overlap:
+                    cut = len(red) - overlap
+                    while cut > 0 and (red[cut] & 0xC0) == 0x80:
+                        cut -= 1
+                    emit_bytes(red[:cut])
+                    buf = b"" if truncated else red[cut:]
+                else:
+                    buf = red
     finally:
-        os.close(read_fd)
+        try:
+            os.close(read_fd)
+        except OSError:
+            pass
+        if close_write:
+            try:
+                os.close(write_fd)
+            except OSError:
+                pass
 
 
 def _splice_stderr(redactor):
@@ -117,13 +185,38 @@ def _splice_stderr(redactor):
         sys.stderr.flush()
     except Exception:
         pass
-    saved = os.dup(2)
-    read_fd, write_fd = os.pipe()
-    os.dup2(write_fd, 2)
-    os.close(write_fd)
-    thread = threading.Thread(target=_redact_fd, args=(read_fd, saved, redactor), name="qrt-stderr", daemon=True)
-    thread.start()
-    return saved, thread
+    saved = write_target = read_fd = write_fd = None
+    duped = False
+    try:
+        saved = os.dup(2)
+        write_target = os.dup(saved)
+        read_fd, write_fd = os.pipe()
+        os.dup2(write_fd, 2)
+        duped = True
+        os.close(write_fd)
+        write_fd = None
+        thread = threading.Thread(
+            target=_redact_fd,
+            args=(read_fd, write_target, redactor),
+            kwargs={"close_write": True},
+            name="qrt-stderr",
+            daemon=True,
+        )
+        thread.start()
+        return saved, thread
+    except BaseException:
+        if duped and saved is not None:
+            try:
+                os.dup2(saved, 2)
+            except OSError:
+                pass
+        for fd in (write_fd, read_fd, write_target, saved):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        raise
 
 
 def _unsplice_stderr(saved, thread):
@@ -135,26 +228,38 @@ def _unsplice_stderr(saved, thread):
         os.dup2(saved, 2)
     except OSError:
         pass
-    if thread is not None:
-        thread.join(2)
     try:
         os.close(saved)
     except OSError:
         pass
+    if thread is not None:
+        thread.join(2)
 
 
 def _spawn_file_redactor(read_fd, path, redactor):
-    out = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-
-    def go():
+    out = None
+    try:
+        out = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        thread = threading.Thread(
+            target=_redact_fd,
+            args=(read_fd, out, redactor),
+            kwargs={"max_bytes": STDERR_CAP, "close_write": True},
+            name="qrt-harness-err",
+            daemon=True,
+        )
+        thread.start()
+        return thread
+    except BaseException:
+        if out is not None:
+            try:
+                os.close(out)
+            except OSError:
+                pass
         try:
-            _redact_fd(read_fd, out, redactor)
-        finally:
-            os.close(out)
-
-    thread = threading.Thread(target=go, name="qrt-harness-err", daemon=True)
-    thread.start()
-    return thread
+            os.close(read_fd)
+        except OSError:
+            pass
+        raise
 
 
 def _finish(store, sid, emit, writer, result, reason, failure, proc, violated=False):

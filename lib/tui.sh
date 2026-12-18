@@ -36,7 +36,7 @@ quintet_tui() {
       codex) ti_codex=1 ;;
     esac
   done
-  local ti_focus=0 ti_message='' ti_preview='' ti_preview_file='' ti_key='' ti_next=''
+  local ti_focus=0 ti_message='' ti_preview='' ti_preview_file='' ti_rt_file='' ti_key='' ti_next=''
   local ti_bold='' ti_reset='' ti_reverse=''
   if [[ -z "${NO_COLOR:-}" && "${TERM:-dumb}" != dumb ]]; then
     ti_bold=$'\033[1m'; ti_reset=$'\033[0m'; ti_reverse=$'\033[7m'
@@ -46,6 +46,7 @@ quintet_tui() {
     trap - INT TERM RETURN
     printf '\033[?25h%s\n' "$ti_reset" >&3 2>/dev/null || true
     if [[ -n "$ti_preview_file" ]]; then rm -f -- "$ti_preview_file"; ti_preview_file=''; fi
+    if [[ -n "$ti_rt_file" ]]; then rm -f -- "$ti_rt_file"; ti_rt_file=''; fi
     exec 3>&- 2>/dev/null || true
   }
   trap '_quintet_tui_cleanup; trap - RETURN' RETURN
@@ -153,7 +154,7 @@ quintet_tui() {
     case "$kind" in m) ti_rt_m[i]="$new" ;; e) ti_rt_e[i]="$new" ;; a) ti_rt_a[i]="$new" ;; esac
   }
   _quintet_tui_runtime() {
-    local rf=0 i out_file pv_status line name
+    local rf=0 i pv_status line name
     while :; do
       printf '\033[?25l\033[H\033[J' >&3
       printf '%sQUINTET  /  RUNTIME ROUTING%s\n' "$ti_bold" "$ti_reset" >&3
@@ -171,15 +172,15 @@ quintet_tui() {
         printf '  Select at least one harness first.\n' >&3
       else
         _quintet_tui_args
-        out_file="$(mktemp)"
+        ti_rt_file="$(mktemp)"
         pv_status=0
-        "$source_dir/install.sh" "${ti_args[@]}" --routing-preview > "$out_file" 2>&1 || pv_status=$?
+        "$source_dir/install.sh" "${ti_args[@]}" --routing-preview > "$ti_rt_file" 2>&1 || pv_status=$?
         if ((pv_status)); then
-          printf '  ERROR: %s\n' "$(tail -n 1 "$out_file")" >&3
+          printf '  ERROR: %s\n' "$(tail -n 1 "$ti_rt_file")" >&3
         else
-          while IFS= read -r line; do printf '  %s\n' "${line:0:110}" >&3; done < "$out_file"
+          while IFS= read -r line; do printf '  %s\n' "${line:0:110}" >&3; done < "$ti_rt_file"
         fi
-        rm -f -- "$out_file"
+        rm -f -- "$ti_rt_file"; ti_rt_file=''
       fi
       _quintet_tui_readkey || return 1
       case "$ti_key" in
@@ -212,7 +213,7 @@ quintet_tui() {
       ti_message="Preview failed: $(tail -n 1 "$ti_preview_file")"
       rm -f -- "$ti_preview_file"; ti_preview_file=''; return 1
     fi
-    local n relocations preview_focus=0 result=0 preview_limit=10 migration='' carry=''
+    local n relocations preview_focus=0 result=0 preview_limit=10 migration='' carry='' line=''
     n="$(grep -c '^WRITE ' "$ti_preview_file" || true)"
     relocations="$(grep -c '^RELOCATE RULE ' "$ti_preview_file" || true)"
     if grep -q '^ARCHIVE ' "$ti_preview_file"; then
@@ -226,10 +227,10 @@ quintet_tui() {
     local routing=''
     routing="$(grep -E '^(ROUTING|RUNTIME) ' "$ti_preview_file" | cut -c1-110 || true)"
     if [[ -n "$routing" ]]; then preview_limit=$((preview_limit-$(printf '%s\n' "$routing" | wc -l | tr -d ' ')-1)); fi
-    ((preview_limit >= 2)) || preview_limit=2
     [[ -z "$migration" ]] || preview_limit=$((preview_limit-1))
     [[ -z "$carry" ]] || preview_limit=$((preview_limit-1))
     if ((relocations)); then preview_limit=$((preview_limit-1)); fi
+    ((preview_limit >= 2)) || preview_limit=2
     while :; do
       printf '\033[?25l\033[H\033[J' >&3
       printf '%sQUINTET  /  REVIEW%s\n\n' "$ti_bold" "$ti_reset" >&3
@@ -238,7 +239,10 @@ quintet_tui() {
       printf ' Workflow  %s\n Web       %s\n Planned   %s file writes\n' "$ti_workflow" "$([[ $ti_web -eq 1 ]] && echo enabled || echo disabled)" "$n" >&3
       [[ -z "$migration" ]] || printf ' %s\n' "$migration" >&3
       [[ -z "$carry" ]] || printf ' %s\n' "$carry" >&3
-      if [[ -n "$routing" ]]; then printf '\n %sRouting%s\n' "$ti_bold" "$ti_reset" >&3; printf '  %s\n' "$routing" >&3; fi
+      if [[ -n "$routing" ]]; then
+        printf '\n %sRouting%s\n' "$ti_bold" "$ti_reset" >&3
+        while IFS= read -r line; do printf '  %s\n' "$line" >&3; done <<< "$routing"
+      fi
       if ((relocations)); then
         printf ' Old rule backups to relocate: %s (outside rule discovery).\n' "$relocations" >&3
       fi

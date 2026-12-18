@@ -11,6 +11,69 @@ Contract (concrete adapters live in adapters/<harness>.py and expose `class Adap
     supervisor records that as crashed). The exit code is never a verdict.
 """
 from dataclasses import dataclass, field
+import math
+import time
+
+MAX_COUNT = 2 ** 63 - 1  # largest token counter accepted from a provider record (SQLite/JSON safe)
+
+
+def is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def iso(epoch):
+    """UTC timestamp, or None for anything gmtime cannot represent (inf, nan, huge, negative, non-number)."""
+    if not is_num(epoch):
+        return None
+    try:
+        if not math.isfinite(epoch) or epoch < 0:
+            return None
+        t = time.gmtime(epoch)
+        if t.tm_year > 9999:
+            return None
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", t)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def iso_after(delay_ms):
+    if not is_num(delay_ms):
+        return None
+    try:
+        return iso(time.time() + delay_ms / 1000.0)
+    except (OverflowError, ValueError):
+        return None
+
+
+def cost(v):
+    """Non-negative finite float cost from a provider record, or None for anything unusable (bool, str, nan/inf,
+    negative, or an int too large for a float: math.isfinite() raises OverflowError on those)."""
+    if not is_num(v):
+        return None
+    try:
+        f = float(v)
+        return f if math.isfinite(f) and f >= 0 else None
+    except (OverflowError, ValueError):
+        return None
+
+
+def count(usage, key, bad=None):
+    """Non-negative int token counter from a provider record. Absent -> 0; invalid (bool, str, nan/inf, negative,
+    beyond int64) -> 0 and the key is appended to `bad` when provided."""
+    v = usage.get(key)
+    if v is None:
+        return 0
+    if is_num(v):
+        try:
+            if isinstance(v, float) and not math.isfinite(v):
+                raise OverflowError
+            if 0 <= v <= MAX_COUNT:
+                return int(v)
+        except (OverflowError, ValueError):
+            pass
+    if bad is not None:
+        bad.append(key)
+    return 0
 
 
 @dataclass

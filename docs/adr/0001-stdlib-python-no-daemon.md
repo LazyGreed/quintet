@@ -21,12 +21,17 @@ library or `quintet_rt`, and parse them with Python 3.8 grammar.
 
 ## Consequences
 
-- No port, socket, or service manager to install, secure, or restart.
+- No long-running daemon, listening port, or service manager to install, secure,
+  or restart.
 - All state is files, so a crashed session is diagnosed by reading
   `session.json` and `events.jsonl`. A vanished supervisor is detected by a
   pid plus process start-time token and recorded as `crashed` by `reconcile`.
-- `wait` and `events --follow` poll files (about every 0.1 s). That costs local
-  CPU but no model tokens.
+- *Amendment (2026-12):* `wait` and `events --follow` no longer rely on a 0.1 s
+  polling loop as their primary mechanism. Each supervisor now binds a private
+  per-session `AF_UNIX` stream socket (`notify.py`) and wakes connected waiters
+  via `selectors` on journal updates or supervisor exit, keeping a 0.05 s timed
+  fallback only when a session lacks a reachable socket. All durable state still
+  lives in files and there is still no shared daemon.
 - Cross-session exclusion uses `flock` leases that the supervisor inherits, so a
   dead supervisor frees them. This needs a local filesystem with `flock`.
 - Python 3.8 syntax is checked statically. The code has not been run on a 3.8

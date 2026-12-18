@@ -42,13 +42,17 @@ def require_launch_support():
     return token
 
 
-def _read_proc_stat(name, pid):
+def _read_proc_stat(name, pid, *, ignore_permission=False):
     path = os.path.join(_PROC, str(name), "stat")
     try:
         with open(path, "rb") as f:
             record = f.read()
     except (FileNotFoundError, ProcessLookupError):
         return None
+    except PermissionError as e:
+        if ignore_permission:
+            return None
+        raise _procfs_error("cannot read %s (%s)" % (path, e)) from e
     except OSError as e:
         raise _procfs_error("cannot read %s (%s)" % (path, e)) from e
     try:
@@ -79,7 +83,7 @@ def proc_token(pid):
     """Read a Linux start-time token without substituting a different token format."""
     _require_procfs()
     record = _read_proc_stat(pid, pid)
-    if record is not None and record[0] not in _EXITED_STATES:
+    if record is not None and (record[0] not in _EXITED_STATES or record[2] > 1):
         return record[3]
     if record is None:
         _confirm_pid_absent(pid, _procfs_error("cannot see PID %d" % pid))
@@ -288,7 +292,7 @@ def _group_alive(pgid):
     for name in entries:
         if not name.isdecimal():
             continue
-        record = _read_proc_stat(name, int(name))
+        record = _read_proc_stat(name, int(name), ignore_permission=True)
         if record is not None and record[1] == pgid:
             found = True
             # An exited leader can still have other threads.
@@ -300,12 +304,15 @@ def _group_alive(pgid):
 
 
 def _confirm_group_stopped(pid, sid, grace, group_alive):
+    deadline = time.monotonic() + max(grace, 0)
     try:
-        if not group_alive(pid):
-            return
-        time.sleep(min(grace, 0.2))
-        if not group_alive(pid):
-            return
+        while True:
+            if not group_alive(pid):
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
     except Blocked as e:
         raise Blocked("cannot confirm process group %d of session %s has stopped. %s "
                       "Verify and stop the group manually, then retry reconciliation." % (pid, sid, e)) from e

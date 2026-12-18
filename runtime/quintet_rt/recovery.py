@@ -13,6 +13,7 @@ DEFAULT_LIMIT = 8
 STAGNATION_LIMIT = 2
 _LEDGER_EFFECTS = ("record_failure", "finish_recovery_pass", "_finish_ledger_pass", "abandon_recovery_attempt")
 _ATTEMPT_EFFECTS = ("update_attempt", "bind_native_session")
+_ALLOWED_OUTBOX_METHODS = frozenset(_LEDGER_EFFECTS + _ATTEMPT_EFFECTS)
 
 
 class RecoveryBlocked(Exception):
@@ -88,7 +89,7 @@ class TaskStore:
             )
 
     def load_task(self, tid):
-        with closing(self._connect()) as db:
+        with self._read() as db:
             row = db.execute("SELECT data FROM task_meta WHERE tid = ?", (tid,)).fetchone()
         if row is None:
             raise ValueError("unknown task %r" % (tid,))
@@ -153,14 +154,14 @@ class TaskStore:
                 yield db
 
     def in_flight_attempts(self):
-        with closing(self._connect()) as db:
+        with self._read() as db:
             rows = db.execute(
                 "SELECT * FROM attempt_bindings WHERE status = 'in_flight' ORDER BY scope, attempt"
             ).fetchall()
         return [dict(r) for r in rows]
 
     def next_binding_attempt(self, scope):
-        with closing(self._connect()) as db:
+        with self._read() as db:
             row = db.execute(
                 "SELECT COALESCE(MAX(attempt), 0) AS m FROM attempt_bindings WHERE scope = ?",
                 (scope,),
@@ -170,10 +171,14 @@ class TaskStore:
     @contextmanager
     def publish(self, doc):
         """Persist a state transition and its ledger effects before applying them."""
+        if doc.get("recovery_outbox"):
+            self.flush_outbox(doc)
         outcome = Outcome(self.task_dir)
         yield outcome
         ledger = [effect for effect in outcome.effects if effect[0] in _LEDGER_EFFECTS]
         if ledger:
+            if doc.get("recovery_outbox"):
+                self.flush_outbox(doc)
             doc["recovery_outbox"] = {"id": uuid.uuid4().hex, "effects": ledger}
         self._attempt_writes = [effect for effect in outcome.effects if effect[0] in _ATTEMPT_EFFECTS]
         try:
@@ -190,6 +195,8 @@ class TaskStore:
         legacy = any(method in (*_ATTEMPT_EFFECTS, "finish_recovery_pass") for method, _, _ in outbox["effects"])
         with self._write() if legacy else nullcontext():
             for index, (method, args, kwargs) in enumerate(outbox["effects"]):
+                if method not in _ALLOWED_OUTBOX_METHODS:
+                    raise RecoveryBlocked("disallowed outbox method: %r" % (method,))
                 if method in _LEDGER_EFFECTS:
                     kwargs = dict(kwargs, operation="%s/%d" % (outbox["id"], index))
                 getattr(self, method)(*args, **kwargs)
@@ -208,7 +215,7 @@ class TaskStore:
         argv.extend(args)
         self._recovery_status = None
         r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
-                           pass_fds=state.ADVANCE_FDS.get())
+                           pass_fds=state.ADVANCE_FDS.get(), timeout=60)
         if r.returncode != 0:
             raise RecoveryBlocked(r.stderr.strip() or r.stdout.strip() or ("check-recovery failed rc=%d" % r.returncode))
         out = json.loads(r.stdout)
@@ -224,8 +231,10 @@ class TaskStore:
                 self._recovery_status = {"limit": None, "stagnation_limit": STAGNATION_LIMIT,
                                          "scopes": {}, "initialized": False}
         out = self._recovery_status
-        if scope in out["scopes"]:
-            return dict(out, scopes={scope: out["scopes"][scope]})
+        if scope is not None:
+            if scope in out["scopes"]:
+                return dict(out, scopes={scope: out["scopes"][scope]})
+            return dict(out, scopes={})
         return out
 
     def _has_ledger_schema(self):

@@ -64,7 +64,7 @@ repo="$tmp/repo"
 mkdir -p "$repo/src"
 git -C "$repo" init -q
 git -C "$repo" config user.name "Albert Test"
-git -C "$repo" config user.email "albert-test@example.com"
+git -C "$repo" config user.email "quintet-test@example.com"
 git -C "$repo" checkout -b main -q
 printf 'base\n' > "$repo/src/a.py"
 printf 'keep\n' > "$repo/src/b.py"

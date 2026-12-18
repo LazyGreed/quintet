@@ -6,21 +6,33 @@ def _topo_sort(streams):
     by_id = {s["id"]: s for s in streams}
     visited = {}
     order = []
-
-    def visit(sid, stack):
-        st = visited.get(sid)
-        if st == "done":
-            return
-        if st == "active":
-            raise ValueError("dependency cycle: %s -> %s" % (" -> ".join(stack), sid))
-        visited[sid] = "active"
-        for up in list(by_id[sid].get("depends") or ()) + list(by_id[sid].get("read_depends") or ()):
-            visit(up, stack + [sid])
-        visited[sid] = "done"
-        order.append(sid)
-
-    for s in streams:
-        visit(s["id"], [])
+    for root in streams:
+        root_id = root["id"]
+        if visited.get(root_id) == "done":
+            continue
+        path = [root_id]
+        visited[root_id] = "active"
+        frames = [(root_id, iter(list(by_id[root_id].get("depends") or ())
+                                 + list(by_id[root_id].get("read_depends") or ())))]
+        while frames:
+            sid, deps = frames[-1]
+            try:
+                up = next(deps)
+            except StopIteration:
+                frames.pop()
+                path.pop()
+                visited[sid] = "done"
+                order.append(sid)
+                continue
+            st = visited.get(up)
+            if st == "done":
+                continue
+            if st == "active":
+                raise ValueError("dependency cycle: %s -> %s" % (" -> ".join(path), up))
+            visited[up] = "active"
+            path.append(up)
+            frames.append((up, iter(list(by_id[up].get("depends") or ())
+                                    + list(by_id[up].get("read_depends") or ()))))
     return order
 
 

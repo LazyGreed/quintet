@@ -5,30 +5,41 @@ from . import dag_state, gates, policy, worktrees
 
 
 def _check_downstream_staleness(doc, tstore, updated_sid):
-    """Compare each dependent's reviewed binding with the ownership-accepted upstream ref."""
-    up = doc["streams"][updated_sid]
+    """Compare each dependent's reviewed binding with the ownership-accepted upstream ref, transitively."""
     repo, base = doc["repo"], doc["base"]["sha"]
+    invalidated = {updated_sid}
     for sid in doc["order"]:
         ds = doc["streams"][sid]
-        if ds["state"] != "verified" or updated_sid not in ds["depends"] + ds["read_depends"]:
+        if ds["state"] != "verified":
             continue
-        old_ref = ds["verified_against"].get(updated_sid)
-        if dag_state.ref_matches(old_ref, up["branch"], up["head"], repo):
-            continue
-        if updated_sid in ds["depends"]:
-            detail = "hard dependency %s updated to %s" % (updated_sid, up["ref"])
-        else:
+        detail = None
+        for dep_id in ds["depends"] + ds["read_depends"]:
+            if dep_id not in invalidated:
+                continue
+            if dep_id != updated_sid:
+                detail = "upstream dependency %s invalidated by %s" % (dep_id, updated_sid)
+                break
+            up = doc["streams"][dep_id]
+            old_ref = ds["verified_against"].get(dep_id)
+            if dag_state.ref_matches(old_ref, up["branch"], up["head"], repo):
+                continue
+            if dep_id in ds["depends"]:
+                detail = "hard dependency %s updated to %s" % (dep_id, up["ref"])
+                break
             branch, old_sha = worktrees.parse_branch_ref(old_ref)
             if (branch != up["branch"] or not worktrees.is_ancestor(repo, base, old_sha)
                     or not worktrees.is_ancestor(repo, old_sha, up["head"])):
-                detail = "read_depends %s updated without recorded baseline" % updated_sid
-            else:
-                res = gates.check_read_diff(up["worktree"], ds["read"], old_sha, up["head"])
-                if not res["stale"]:
-                    continue
-                detail = "read_depends %s changed read paths: %s" % (updated_sid, ", ".join(res["intersecting"]))
-        ds.update(state="stale", evidence_status=None, last_error=detail)
-        tstore.record_failure(sid, detail, ["stale_upstream"], ref=ds["ref"], base_sha=base)
+                detail = "read_depends %s updated without recorded baseline" % dep_id
+                break
+            res = gates.check_read_diff(up["worktree"], ds["read"], old_sha, up["head"])
+            if not res["stale"]:
+                continue
+            detail = "read_depends %s changed read paths: %s" % (dep_id, ", ".join(res["intersecting"]))
+            break
+        if detail is not None:
+            ds.update(state="stale", evidence_status=None, last_error=detail)
+            tstore.record_failure(sid, detail, ["stale_upstream"], ref=ds["ref"], base_sha=base)
+            invalidated.add(sid)
 
 
 def process_felix_completion(doc, tstore, sid, attempt, session_id, status, result_text):
@@ -36,7 +47,7 @@ def process_felix_completion(doc, tstore, sid, attempt, session_id, status, resu
     s.pop("ownership_evidence", None)
     base_sha = doc["base"]["sha"]
     if status != "completed":
-        s["state"] = "failed"
+        s["state"] = "cancelled" if status == "cancelled" else "failed"
         s["last_error"] = "felix session %s ended with status %s" % (session_id, status)
         tstore.record_failure(
             sid, "felix session %s" % status, ["felix_" + status],
@@ -89,6 +100,22 @@ def process_felix_completion(doc, tstore, sid, attempt, session_id, status, resu
     s.pop("needs_felix", None)
 
 
+def _fail_vera(stream, tstore, sid, attempt, session_id, base_sha, state, detail, fingerprint,
+               *, evidence_status="FAIL", ref=None, attempt_status="failed", parsed=None):
+    stream["state"] = state
+    stream["evidence_status"] = evidence_status
+    stream["last_error"] = detail
+    if state == "stale":
+        stream.pop("needs_felix", None)
+    if parsed is not None:
+        stream["verdict_ref"] = parsed["verdict_ref"]
+        stream["verdict_base"] = parsed["verdict_base"]
+        stream["verified_against"] = parsed["verified_against"]
+    actual_ref = stream.get("ref") if ref is None else ref
+    tstore.record_failure(sid, detail, [fingerprint], session_id=session_id, ref=actual_ref, base_sha=base_sha)
+    tstore.update_attempt(sid, attempt, attempt_status, ref=actual_ref, detail=detail)
+
+
 def process_vera_completion(doc, tstore, sid, attempt, session_id, status, result_text,
                              snap_path=None, review_worktree=None, review_candidate=None):
     s = doc["streams"][sid]
@@ -102,23 +129,18 @@ def process_vera_completion(doc, tstore, sid, attempt, session_id, status, resul
         if not ro_res["ok"]:
             raise RuntimeError(ro_res["stderr"] or ro_res["stdout"])
     except (RuntimeError, OSError) as exc:
-        detail = "readonly verification failed during Vera: %s" % exc
-        s["state"] = "failed"
-        s["evidence_status"] = "FAIL"
-        s["last_error"] = detail
-        tstore.record_failure(sid, detail, ["readonly_violation"], session_id=session_id,
-                              ref=s.get("ref"), base_sha=base_sha)
-        tstore.update_attempt(sid, attempt, "failed", ref=s.get("ref"), detail=detail)
+        _fail_vera(s, tstore, sid, attempt, session_id, base_sha, "failed",
+                   "readonly verification failed during Vera: %s" % exc, "readonly_violation")
         return
 
     if status != "completed":
         detail = "vera session %s ended with status %s" % (session_id, status)
-        s["state"] = "failed"
-        s["evidence_status"] = "FAIL"
-        s["last_error"] = detail
-        tstore.record_failure(sid, detail, ["vera_" + status], session_id=session_id,
-                              ref=s.get("ref"), base_sha=base_sha)
-        tstore.update_attempt(sid, attempt, "failed", ref=s.get("ref"), detail=detail)
+        if status == "cancelled":
+            _fail_vera(s, tstore, sid, attempt, session_id, base_sha, "cancelled",
+                       detail, "vera_cancelled", attempt_status="cancelled")
+        else:
+            _fail_vera(s, tstore, sid, attempt, session_id, base_sha, "stale",
+                       detail, "vera_" + status)
         return
 
     try:
@@ -129,22 +151,14 @@ def process_vera_completion(doc, tstore, sid, attempt, session_id, status, resul
             review = worktrees.check_review_trial(doc["base"], review_worktree, review_candidate)
             gates.require_clean_checkout(dag_state.ownership_script(doc), review)
     except (RuntimeError, ValueError, OSError, policy.Blocked) as exc:
-        detail = str(exc)
-        s.update(state="failed", evidence_status="FAIL", last_error=detail)
-        tstore.record_failure(sid, detail, ["stale_checkout"], session_id=session_id,
-                              ref=s["ref"], base_sha=base_sha)
-        tstore.update_attempt(sid, attempt, "failed", ref=s["ref"], detail=detail)
+        _fail_vera(s, tstore, sid, attempt, session_id, base_sha, "failed",
+                   str(exc), "stale_checkout", ref=s["ref"])
         return
 
     parsed = gates.parse_stream_verdict(result_text, expected_stream=sid)
     if not parsed:
-        detail = "vera emitted missing or malformed STREAM binding line"
-        s["state"] = "failed"
-        s["evidence_status"] = "FAIL"
-        s["last_error"] = detail
-        tstore.record_failure(sid, detail, ["malformed_verdict"], session_id=session_id,
-                              ref=info["ref"], base_sha=base_sha)
-        tstore.update_attempt(sid, attempt, "failed", ref=info["ref"], detail=detail)
+        _fail_vera(s, tstore, sid, attempt, session_id, base_sha, "stale",
+                   "vera emitted missing or malformed STREAM binding line", "malformed_verdict", ref=info["ref"])
         return
 
     if (not dag_state.ref_matches(parsed["verdict_ref"], info["branch"], info["head"], doc["repo"])
@@ -152,12 +166,8 @@ def process_vera_completion(doc, tstore, sid, attempt, session_id, status, resul
         detail = "stale or mismatched vera bindings: got REF=%s BASE=%s, expected %s@%s BASE=%s" % (
             parsed["verdict_ref"], parsed["verdict_base"], info["branch"], info["head"], base_sha
         )
-        s["state"] = "stale"
-        s["evidence_status"] = "FAIL"
-        s["last_error"] = detail
-        tstore.record_failure(sid, detail, ["stale_verdict_binding"], session_id=session_id,
-                              ref=info["ref"], base_sha=base_sha)
-        tstore.update_attempt(sid, attempt, "failed", ref=info["ref"], detail=detail)
+        _fail_vera(s, tstore, sid, attempt, session_id, base_sha, "stale",
+                   detail, "stale_verdict_binding", ref=info["ref"])
         return
 
     expected_va = s["pending_verified_against"]
@@ -165,25 +175,16 @@ def process_vera_completion(doc, tstore, sid, attempt, session_id, status, resul
         detail = "vera VERIFIED_AGAINST %s does not match upstream snapshot %s" % (
             parsed["verified_against"], expected_va
         )
-        s["state"] = "stale"
-        s["evidence_status"] = "FAIL"
-        s["last_error"] = detail
-        tstore.record_failure(sid, detail, ["stale_verified_against"], session_id=session_id,
-                              ref=info["ref"], base_sha=base_sha)
-        tstore.update_attempt(sid, attempt, "failed", ref=info["ref"], detail=detail)
+        _fail_vera(s, tstore, sid, attempt, session_id, base_sha, "stale",
+                   detail, "stale_verified_against", ref=info["ref"])
         return
 
     if parsed["status"] != "PASS":
         detail = "vera verdict %s: %s" % (parsed["status"], " ".join((result_text or "").split())[:240])
-        s["state"] = "blocked" if parsed["status"] == "BLOCKED" else "failed"
-        s["evidence_status"] = parsed["status"]
-        s["verdict_ref"] = parsed["verdict_ref"]
-        s["verdict_base"] = parsed["verdict_base"]
-        s["verified_against"] = parsed["verified_against"]
-        s["last_error"] = detail
-        tstore.record_failure(sid, detail, ["vera_" + parsed["status"].lower().replace(" ", "_")],
-                              session_id=session_id, ref=info["ref"], base_sha=base_sha)
-        tstore.update_attempt(sid, attempt, "failed", ref=info["ref"], detail=detail)
+        _fail_vera(s, tstore, sid, attempt, session_id, base_sha,
+                   "blocked" if parsed["status"] == "BLOCKED" else "failed",
+                   detail, "vera_" + parsed["status"].lower().replace(" ", "_"),
+                   evidence_status=parsed["status"], ref=info["ref"], parsed=parsed)
         return
 
     s["state"] = "verified"
@@ -195,12 +196,8 @@ def process_vera_completion(doc, tstore, sid, attempt, session_id, status, resul
     if doc["mode"] == "dag":
         gate = dag_state.graph_gate(doc, tstore.task_dir, "invalidate", sid=sid)
         if not gate["ok"]:
-            s["state"] = "stale"
-            s["evidence_status"] = "FAIL"
-            s["last_error"] = gate["stderr"] or gate["stdout"]
-            tstore.record_failure(sid, s["last_error"], ["invalidate"], session_id=session_id,
-                                  ref=info["ref"], base_sha=base_sha)
-            tstore.update_attempt(sid, attempt, "failed", ref=info["ref"], detail=s["last_error"])
+            _fail_vera(s, tstore, sid, attempt, session_id, base_sha, "stale",
+                       gate["stderr"] or gate["stdout"], "invalidate", ref=info["ref"])
             return
     tstore.finish_recovery_pass(sid, attempt, "vera PASS", session_id=session_id, ref=info["ref"])
 
@@ -252,7 +249,8 @@ def accept_native_attachment(doc, tstore, stream):
                     raise RuntimeError("native Felix checkout changed after attachment")
             except (RuntimeError, OSError) as exc:
                 stream.update(state="ownership_failed", last_error=str(exc))
-                outcome.record_failure(sid, str(exc), ["stale_checkout"], session_id=session_id, ref=attachment["ref"])
+                outcome.record_failure(sid, str(exc), ["stale_checkout"], session_id=session_id,
+                                       ref=attachment["ref"], base_sha=doc["base"]["sha"])
                 outcome.update_attempt(sid, attempt, "failed", detail=str(exc))
             else:
                 process_felix_completion(doc, outcome, sid, attempt, session_id or ("native-" + sid),

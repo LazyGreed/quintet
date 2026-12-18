@@ -153,8 +153,8 @@ export REAL_CP="$(command -v cp)" FAIL_DST="${project_instructions[2]}"
 mkdir "$tmp/fail-copy"
 cat > "$tmp/fail-copy/cp" <<'CP'
 #!/usr/bin/env bash
-if [[ "$1" == -- && "$2" == */new-* && "$3" == "$FAIL_DST" ]]; then
-  printf 'partial write\n' > "$3"
+if [[ "$1" == -p && "$2" == -- && "$3" == */new-* && "$4" == "${FAIL_DST%/*}"/.quintet-tmp.* ]]; then
+  printf 'partial write\n' > "$4"
   exit 1
 fi
 exec "$REAL_CP" "$@"

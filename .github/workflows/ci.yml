@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, personal]
   pull_request:
 
 jobs:
@@ -36,3 +36,7 @@ jobs:
         run: python3 tests/tui-e2e.py
       - name: Workstream ownership E2E
         run: bash tests/workstream-e2e.sh
+      - name: Personality refresh E2E
+        run: bash tests/personality-refresh-e2e.sh
+      - name: Runtime live self-test (offline)
+        run: python3 -B tests/live-rt-selftest.py

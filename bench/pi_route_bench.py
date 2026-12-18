@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
 
 sys.dont_write_bytecode = True
@@ -134,6 +133,28 @@ def native_worker_matched(records, model):
     return identity == "MATCHED", identity
 
 
+def find_session_file(session_dir, session_id):
+    """Locate the Pi session JSONL file for session_id inside session_dir."""
+    if not session_dir.is_dir():
+        return None
+    if session_id:
+        for candidate in (session_dir / session_id, session_dir / (session_id + ".jsonl")):
+            if candidate.is_file():
+                return candidate
+        matches = sorted(session_dir.glob("*%s*.jsonl" % session_id))
+        if matches:
+            return matches[-1]
+    jsonl = sorted(session_dir.glob("*.jsonl"))
+    for path in reversed(jsonl):
+        try:
+            records = matched.pi_records(path)[0]
+        except (OSError, ValueError):
+            continue
+        if session_id and any(e.get("type") == "session" and e.get("id") == session_id for e in records):
+            return path
+    return jsonl[-1] if len(jsonl) == 1 else None
+
+
 def run_trial(source, identity, model, effort, timeout, out, budget, repeat=None):
     rows = []
     for arm in ARMS:
@@ -165,8 +186,8 @@ def run_trial(source, identity, model, effort, timeout, out, budget, repeat=None
         parent = turn.get("session")
         rows.append(row_from_turn(arm, "coordinator", identity, model, turn, repeat=repeat))
         if arm == "native":
-            session_file = case / "sessions" / (parent or "")
-            records = matched.pi_records(session_file)[0] if session_file.is_file() else []
+            session_file = find_session_file(case / "sessions", parent)
+            records = matched.pi_records(session_file)[0] if session_file else []
             usage = matched.pi_usage(session_file, model, session_file=True) if records else {}
             matched_worker, worker_identity = native_worker_matched(records, model)
             rows.append({"arm": arm, "role": "worker", "repeat": repeat,
@@ -183,22 +204,32 @@ def run_trial(source, identity, model, effort, timeout, out, budget, repeat=None
             rows.append({"arm": arm, "role": "worker", "repeat": repeat, "status": "NOT RUN"})
             continue
         else:
+            budget.take("route benchmark routed worker")
             launcher = Path(env["XDG_DATA_HOME"]) / "quintet" / "runtime" / "quintet-rt"
             brief = case / "brief.txt"
             brief.write_text(PROMPT + "\n", encoding="utf-8")
-            start = time.monotonic()
-            result = subprocess.run([str(launcher), "--project", str(repo), "--quintet-root", str(source),
-                                    "dispatch", "vera", "--cwd", str(repo), "--brief", str(brief),
-                                    "--timeout", str(timeout)], env=env, capture_output=True, text=True, timeout=timeout)
-            wall = time.monotonic() - start
-            payload = json.loads(result.stdout) if result.stdout.strip().startswith("{") else {}
+            start_ns = time.monotonic_ns()
+            censored = False
+            try:
+                result = subprocess.run([str(launcher), "--project", str(repo), "--quintet-root", str(source),
+                                         "dispatch", "vera", "--cwd", str(repo), "--brief", str(brief),
+                                         "--timeout", str(timeout)], env=env, capture_output=True, text=True, timeout=timeout)
+                stdout = result.stdout
+                returncode = result.returncode
+            except subprocess.TimeoutExpired as exc:
+                censored = True
+                raw_out = exc.stdout or ""
+                stdout = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, bytes) else raw_out
+                returncode = 124
+            wall = (time.monotonic_ns() - start_ns) / 1e9
+            payload = json.loads(stdout) if stdout.strip().startswith("{") else {}
             session = Path(env["QUINTET_STATE_DIR"]) / "sessions" / payload.get("session", "")
             events = []
             raw = session / "raw.jsonl"
             if (session / "events.jsonl").is_file():
                 events = [json.loads(line) for line in (session / "events.jsonl").read_text().splitlines() if line]
-            rows.append(runtime_row(arm, "worker", identity, model, events, raw, wall, False,
-                                     result.returncode, parent, repeat))
+            rows.append(runtime_row(arm, "worker", identity, model, events, raw, wall, censored,
+                                    returncode, parent, repeat))
     return rows
 
 
@@ -220,7 +251,7 @@ def main(argv=None):
     identity = live.harness_identity("pi")
     budget = live.common.Budget(live.common.live_cap())
     rows = []
-    args.out.mkdir(mode=0o700)
+    args.out.mkdir(parents=True, mode=0o700)
     for repeat in range(1, args.repeats + 1):
         rows.extend(run_trial(Path(source["path"]), identity, args.model, args.effort, args.timeout,
                               args.out / ("repeat-%d" % repeat), budget, repeat))

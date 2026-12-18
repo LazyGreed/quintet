@@ -43,6 +43,7 @@ Token accounting: usage events carry the per-call `last` breakdown (input = inpu
 cachedInputTokens, output = outputTokens); repeated identical cumulative totals are skipped.
 """
 import json
+import math
 import os
 import queue
 import re
@@ -156,7 +157,7 @@ def _same(a, b):
 
 
 def _iso(epoch):
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+    return base.iso(epoch)
 
 
 class _Eof(Exception):
@@ -188,7 +189,6 @@ class _Session:
         self.err_emitted = False
         self.last_total = None
         self.reset_at = None
-        self.denials = 0
 
     # --- transport -------------------------------------------------------------------------------------------
     def start_reader(self):
@@ -201,15 +201,18 @@ class _Session:
             self.lines.put(None)
         threading.Thread(target=pump, daemon=True).start()
 
-    def write(self, obj):
+    def _write_locked(self, obj):
         data = json.dumps(obj, separators=(",", ":")) + "\n"
-        with self.wlock:
-            try:
-                self.proc.stdin.write(data)
-                self.proc.stdin.flush()
-            except (OSError, ValueError):
-                return False
+        try:
+            self.proc.stdin.write(data)
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            return False
         return True
+
+    def write(self, obj):
+        with self.wlock:
+            return self._write_locked(obj)
 
     def read(self, timeout):
         """Next JSON object message (non-JSON and non-object lines go to emit.raw only)."""
@@ -225,23 +228,26 @@ class _Session:
                 continue
             if line is None:
                 raise _Eof()
-            text = line.rstrip("\n")
+            text = line.rstrip("\r\n")
             self.emit.raw(text)
             try:
                 msg = json.loads(text)
-            except ValueError:
-                continue
+            except (ValueError, RecursionError):
+                msg = None
             if isinstance(msg, dict):
                 return msg
+            if end is not None and time.monotonic() >= end:
+                raise _Timeout()
 
     def request(self, method, params, timeout=None):
         timeout = HANDSHAKE_TIMEOUT if timeout is None else timeout  # read at call time so it can be tuned
+        deadline = time.monotonic() + timeout
         self.next_id += 1
         rid = self.next_id
         if not self.write({"id": rid, "method": method, "params": params}):
             raise _Eof()
         while True:
-            msg = self.read(timeout)
+            msg = self.read(max(0.0, deadline - time.monotonic()))
             if "method" not in msg and msg.get("id") == rid:
                 if isinstance(msg.get("error"), dict):
                     e = msg["error"]
@@ -249,6 +255,8 @@ class _Session:
                 res = msg.get("result")
                 return res if isinstance(res, dict) else {}
             self.handle(msg)
+            if time.monotonic() >= deadline:
+                raise _Timeout()
 
     def fail(self, cls, message):
         self.emit({"type": "error", "class": norm_class(cls), "message": message[:500], "retry_at": self.reset_at})
@@ -262,14 +270,24 @@ class _Session:
 
     def interrupt(self):
         """Safe from any thread: ask the server to interrupt the active turn."""
-        if not (self.thread_id and self.turn_id) or self.interrupt_sent:
-            return False
-        self.interrupt_sent = True
-        return self.write({"id": "qrt-interrupt", "method": "turn/interrupt",
-                           "params": {"threadId": self.thread_id, "turnId": self.turn_id}})
+        with self.wlock:
+            if not (self.thread_id and self.turn_id) or self.interrupt_sent:
+                return False
+            self.interrupt_sent = True
+            return self._write_locked({"id": "qrt-interrupt", "method": "turn/interrupt",
+                                       "params": {"threadId": self.thread_id, "turnId": self.turn_id}})
 
     # --- incoming messages -----------------------------------------------------------------------------------
     def handle(self, msg):
+        try:
+            self._handle(msg)
+        except (ArithmeticError, RecursionError):
+            self.emit({"type": "error", "class": "unknown",
+                       "message": "malformed numeric value in a provider record", "retry_at": None})
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return  # a malformed provider record must not kill the session
+
+    def _handle(self, msg):
         method = msg.get("method")
         if not isinstance(method, str):
             return  # a response nobody waits for (e.g. turn/interrupt)
@@ -280,7 +298,6 @@ class _Session:
             self.notify(method, params)
 
     def deny(self, rid, method):
-        self.denials += 1
         if method in DENIALS:
             self.emit({"type": "tool", "name": "approval:" + method, "status": "denied"})
             self.write({"id": rid, "result": DENIALS[method]})
@@ -368,12 +385,9 @@ class _Session:
             return
         self.last_total = total
         last = tu["last"]
-
-        def n(k):
-            v = last.get(k)
-            return v if isinstance(v, int) and not isinstance(v, bool) else 0
-        self.emit({"type": "usage", "input": n("inputTokens"), "output": n("outputTokens"),
-                   "cache": n("cachedInputTokens"), "cost_usd": None})
+        self.emit({"type": "usage", "input": base.count(last, "inputTokens"),
+                   "output": base.count(last, "outputTokens"),
+                   "cache": base.count(last, "cachedInputTokens"), "cost_usd": None})
 
     def note_limits(self, snap):
         if not isinstance(snap, dict):
@@ -381,9 +395,14 @@ class _Session:
         best = None
         for k in ("primary", "secondary"):
             w = snap.get(k)
-            if isinstance(w, dict) and isinstance(w.get("resetsAt"), int) and (w.get("usedPercent") or 0) >= 100:
-                best = max(best or 0, w["resetsAt"])
-        self.reset_at = _iso(best) if best else None
+            if not isinstance(w, dict):
+                continue
+            used, resets = w.get("usedPercent"), w.get("resetsAt")
+            if not base.is_num(used) or (isinstance(used, float) and not math.isfinite(used)) or used < 100:
+                continue
+            if _iso(resets) is not None and resets > 0:
+                best = resets if best is None or resets > best else best
+        self.reset_at = _iso(best) if best is not None else None
 
     def turn_error(self, err, will_retry):
         if will_retry or not isinstance(err, dict) or self.err_emitted:
@@ -502,10 +521,11 @@ class _Session:
         return None  # inProgress / unknown status in a completed notification: not a verifiable result
 
     def shutdown(self):
-        try:
-            self.proc.stdin.close()
-        except (OSError, ValueError, AttributeError):
-            pass
+        with self.wlock:
+            try:
+                self.proc.stdin.close()
+            except (OSError, ValueError, AttributeError):
+                pass
 
 
 class Adapter(base.Adapter):
@@ -576,7 +596,7 @@ class Adapter(base.Adapter):
 
     def sandbox_request(self, spec):
         """(sandbox string, turn sandboxPolicy) for role mode or an explicit bypass binding."""
-        if getattr(spec, "permissions", "role") == "bypass":
+        if spec.permissions == "bypass":
             return "danger-full-access", {"type": "dangerFullAccess"}
         sandbox = SANDBOX_BY_ACCESS.get(spec.access)
         if sandbox is None:
@@ -595,5 +615,7 @@ class Adapter(base.Adapter):
         if s is not None and s.interrupt():
             return
         # No turn to interrupt yet: the loop interrupts as soon as the turn id is known; EOF stops a handshake.
-        if s is None or not (s.thread_id and s.turn_id):
+        if s is None:
             base.Adapter.cancel(self, proc)
+        elif not (s.thread_id and s.turn_id):
+            s.shutdown()

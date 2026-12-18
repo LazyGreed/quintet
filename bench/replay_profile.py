@@ -17,9 +17,10 @@ active = None
 
 class TrialProfile:
     def __enter__(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="qbench-trace-", dir="/var/tmp")
+        self.temp = tempfile.TemporaryDirectory(prefix="qbench-trace-", dir=os.environ.get("TMPDIR") or "/var/tmp")
         self.root = Path(self.temp.name)
         self.address = str(self.root / "events.sock")
+        self._lock = threading.Lock()
         self.events = []
         self.stop = threading.Event()
         self.driver_spawns = 0
@@ -92,10 +93,12 @@ class TrialProfile:
                             for line in data.splitlines():
                                 row = json.loads(line)
                                 # Keep only the fields needed for counters and timings.
-                                self.events.append({k: v for k, v in row.items() if k in {
+                                entry = {k: v for k, v in row.items() if k in {
                                     "event", "context", "sid", "name", "param", "value", "pid",
                                     "database", "action", "operation", "elapsed_ns", "count",
-                                }})
+                                }}
+                                with self._lock:
+                                    self.events.append(entry)
             except (OSError, ValueError) as exc:
                 self.error = "collector could not read trace: %s" % exc
             finally:
@@ -110,8 +113,9 @@ class TrialProfile:
         if self.expected_sessions:
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
-                finished = sum(e.get("context") == "supervisor" and e["event"] == "python_finished"
-                               for e in self.events)
+                with self._lock:
+                    finished = sum(e.get("context") == "supervisor" and e["event"] == "python_finished"
+                                   for e in self.events)
                 if finished >= self.expected_sessions:
                     break
                 time.sleep(0.01)
@@ -129,7 +133,9 @@ class TrialProfile:
         git_children = 0
         notifications = Counter()
         notification_ns = Counter()
-        for row in self.events:
+        with self._lock:
+            events_snapshot = list(self.events)
+        for row in events_snapshot:
             event = row["event"]
             context = row.get("context")
             if event == "python_started":

@@ -217,3 +217,28 @@ class RecoveryTests(orch.core.Base):
         _, invalidated = self.rt('task', 'status', tid)
         self.assertFalse(invalidated['approval_required_for_target_merge'])
         self.assertEqual(invalidated['integration']['status'], 'FAIL')
+
+    def test_terminal_claim_does_not_false_block_disjoint_active_writer_in_same_worktree(self):
+        from quintet_rt import events, policy, state, supervisor, supervisor_leases
+        _, wt1, _ = self.git_worktrees()
+        common = policy.git_dirs(wt1)[1]
+        store = state.Store(self.state)
+        old_sid = "20261218T000000-old001"
+        store.create(old_sid, {
+            "id": old_sid, "role": "felix", "access": "write", "stream": "s1", "harness": "codex",
+            "model": None, "effort": None, "account": None, "permissions": "role",
+            "cwd": wt1, "owned_paths": ["src/a.py"], "timeout": 30, "resume_of": None,
+            "resume_id": None, "native_session_id": None, "supervisor": None,
+            "child_pid": None, "status": "completed", "git": None,
+            "notify_sock": os.path.join(self.tmp, "n.sock"),
+            "created_at": events.now(), "started_at": events.now(), "finished_at": events.now(),
+            "operation": None,
+        }, "done")
+        claim_path = supervisor.claim_owned(common, old_sid, self.state, ["src/a.py"], wt1)
+        active_fd = supervisor_leases._worktree_lease(common, wt1, "20261218T000001-act002")
+        try:
+            with supervisor.claim_guard(common):
+                supervisor._owned_conflict(store, "20261218T000002-new003", ["src/a.py"], common)
+        finally:
+            os.close(active_fd)
+        self.assertFalse(os.path.exists(claim_path))

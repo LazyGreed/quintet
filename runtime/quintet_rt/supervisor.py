@@ -132,6 +132,7 @@ def _start_session(store, role, binding, cwd, prompt, stream, timeout, owned, re
             lease_fds = _hold_write_leases(launch, store, sid, git["common"], cwd, role, stream)
             claim_owned(git["common"], sid, store.root, owned, cwd)
         sock_path, _ = notify.sock_path_for(store, sid)
+        created = False
         try:
             meta = {"id": sid, "role": role, "access": access, "stream": stream, "harness": binding["harness"],
                     "model": binding["model"], "effort": binding["effort"], "account": acct,
@@ -143,18 +144,21 @@ def _start_session(store, role, binding, cwd, prompt, stream, timeout, owned, re
                     "operation": operation}
             if not operation or not os.path.isfile(store.path(sid, "session.json")):
                 store.create(sid, meta, prompt)
-        except BaseException:
-            if git:
-                release_claim(git["common"], sid)
-            raise
-        srv_sock = launch.enter_context(notify.bind_listener(sock_path))
-        pass_fds = [srv_sock.fileno(), launch_fd, *lease_fds]
-        log = launch.enter_context(open(store.path(sid, "supervisor.log"), "ab"))
-        try:
+            created = True
+            srv_sock = launch.enter_context(notify.bind_listener(sock_path))
+            pass_fds = [srv_sock.fileno(), launch_fd, *lease_fds]
+            log = launch.enter_context(open(store.path(sid, "supervisor.log"), "ab"))
             proc = supervisor_process.launch_supervisor(BOOT, RT_DIR, store, sid, log, pass_fds)
         except OSError as e:
             launch.close()
-            _terminate(store, sid, "failed", "unavailable", "cannot start supervisor: %s" % e)
+            if created:
+                _terminate(store, sid, "failed", "unavailable", "cannot start supervisor: %s" % e)
+            if git:
+                release_claim(git["common"], sid)
+            raise
+        except BaseException:
+            if git:
+                release_claim(git["common"], sid)
             raise
     identity_error = None
     try:
@@ -174,7 +178,7 @@ def _start_session(store, role, binding, cwd, prompt, stream, timeout, owned, re
         pass
     else:
         # Once running, the supervisor may have launched a harness in its own group.
-        reconcile_one(store, sid)
+        reconcile_one(store, sid, force=True)
     if identity_error is not None:
         raise identity_error
     raise Blocked("supervisor for session %s exited or could not be identified at startup" % sid)
@@ -200,7 +204,6 @@ def run(store, sid, notify_fd=None, lease_fds=()):
     box = {}
     splice = None
     err_thread = None
-    violated = False
     try:
         adapter = adapters.get(meta["harness"])
         cred = adapter.credential_spec()
@@ -257,21 +260,26 @@ def run(store, sid, notify_fd=None, lease_fds=()):
                     supervisor_process._close_harness_pipes(proc)
             if err_thread is not None:
                 err_thread.join(2)
-            if "error" in box:
+            final_reason = reason or ("cancelled" if _stop_requested(store, sid, stop) else None)
+            if "error" in box and failure is None and final_reason is None:
                 failure = "adapter error: %r" % (box["error"],)
             _publish_finish(store, meta, lease_fds, emit, writer, box.get("result"),
-                            reason or ("cancelled" if _stop_requested(store, sid, stop) else None),
-                            failure, proc, violated)
+                            final_reason, failure, proc)
         finally:
             if splice is not None:
                 supervisor_output._unsplice_stderr(*splice)
             if srv is not None:
                 srv.close()
+            try:
+                writer.close()
+            except OSError:
+                pass
+            emit.close()
 
 
-def _publish_finish(store, meta, lease_fds, emit, writer, result, reason, failure, proc, violated):
+def _publish_finish(store, meta, lease_fds, emit, writer, result, reason, failure, proc):
     with release_for_publication(meta, lease_fds):
-        _finish(store, meta["id"], emit, writer, result, reason, failure, proc, violated)
+        _finish(store, meta["id"], emit, writer, result, reason, failure, proc)
 
 
 def _read(path):
@@ -291,8 +299,8 @@ def _reconcile_child(meta):
     return supervisor_recovery._reconcile_child(meta, GRACE, _group_alive)
 
 
-def reconcile_one(store, sid):
-    return supervisor_recovery.reconcile_one(store, sid, GRACE, _group_alive)
+def reconcile_one(store, sid, force=False):
+    return supervisor_recovery.reconcile_one(store, sid, GRACE, _group_alive, force=force)
 
 
 def reconcile(store, ids=None, *, blocked=None):

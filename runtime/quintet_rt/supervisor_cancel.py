@@ -52,9 +52,15 @@ def supervise_until_exit(store, sid, adapter, proc, drive, exited, stop, cancel_
         if drive.is_alive():
             drive.join(0.1)
             continue
+        if exited.is_set():
+            return reason
+        if reason is not None:
+            next_edge = t0 + (2 * grace if termed else grace)
+            exited.wait(min(0.1, max(0.0, next_edge - now)))
+            continue
         if shutdown_deadline is None:
             shutdown_deadline = now + getattr(adapter, "shutdown_grace", grace)
-        if exited.is_set() or now >= shutdown_deadline:
+        if now >= shutdown_deadline:
             return reason
         exited.wait(min(0.1, shutdown_deadline - now))
 

@@ -31,7 +31,7 @@ from ..policy import Blocked
 
 BINARY = "pi"
 MIN_VERSION = None  # no lower bound is verified: flags were only checked against 1.7.0, so none is enforced
-MAX_COUNT = 2 ** 63 - 1  # largest token counter accepted from a provider record (SQLite/JSON safe)
+MAX_COUNT = base.MAX_COUNT
 READ_TOOLS = ("read", "grep", "find", "ls")
 WRITE_TOOLS = READ_TOOLS + ("edit", "write", "bash")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -71,17 +71,13 @@ def classify(text):
     return UNKNOWN
 
 
-def _is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
-
-
 def _vtuple(v):
     m = re.match(r"(\d+)\.(\d+)\.(\d+)", v or "")
     return tuple(int(x) for x in m.groups()) if m else None
 
 
 def version_gate(version):
-    """Probe fields for MIN_VERSION (see claude.base_version_gate); with no minimum every version is usable."""
+    """Probe fields for MIN_VERSION; with no minimum every version is usable."""
     if MIN_VERSION is None:
         return {"usable": True}
     cur, need = _vtuple(version), _vtuple(MIN_VERSION)
@@ -92,57 +88,6 @@ def version_gate(version):
         return {"usable": False, "class": "unsupported",
                 "reason": "pi %s is older than the required minimum %s" % (version, MIN_VERSION)}
     return {"usable": True}
-
-
-def _iso(epoch):
-    """UTC timestamp, or None for anything gmtime cannot represent (inf, nan, huge, negative, non-number)."""
-    if not _is_num(epoch):
-        return None
-    try:
-        if not math.isfinite(epoch) or epoch < 0:
-            return None
-        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
-    except (OverflowError, OSError, ValueError):
-        return None
-
-
-def _iso_after(delay_ms):
-    if not _is_num(delay_ms):
-        return None
-    try:
-        return _iso(time.time() + delay_ms / 1000.0)
-    except (OverflowError, ValueError):
-        return None
-
-
-def _cost(v):
-    """Non-negative finite float cost from a provider record, or None for anything unusable (bool, str, nan/inf,
-    negative, or an int too large for a float: math.isfinite() raises OverflowError on those)."""
-    if not _is_num(v):
-        return None
-    try:
-        f = float(v)
-        return f if math.isfinite(f) and f >= 0 else None
-    except (OverflowError, ValueError):
-        return None
-
-
-def _count(usage, key, bad):
-    """Non-negative int token counter. Absent -> 0; invalid (bool, str, nan/inf, negative, beyond int64) -> 0 and
-    the key is appended to `bad` so the caller can report it."""
-    v = usage.get(key)
-    if v is None:
-        return 0
-    if _is_num(v):
-        try:
-            if isinstance(v, float) and not math.isfinite(v):
-                raise OverflowError
-            if 0 <= v <= MAX_COUNT:
-                return int(v)
-        except (OverflowError, ValueError):
-            pass
-    bad.append(key)
-    return 0
 
 
 def assistant_text(message):
@@ -178,7 +123,7 @@ class Adapter(base.Adapter):
         return {e: e for e in EFFORTS}
 
     def tool_restriction(self, access, permissions="role"):
-        return "enforced"
+        return "enforced" if permissions == "role" and access in ("read", "write") else "none"
 
     def tools_for(self, access):
         return WRITE_TOOLS if access == "write" else READ_TOOLS
@@ -199,8 +144,9 @@ class Adapter(base.Adapter):
         except (OSError, subprocess.SubprocessError):
             pass
         cfg = os.path.expanduser(os.environ.get("PI_CODING_AGENT_DIR") or "~/.pi/agent")
+        p = os.path.join(cfg, "auth.json")
         try:
-            out["auth"] = "ok" if os.path.getsize(os.path.join(cfg, "auth.json")) > 2 else "missing"
+            out["auth"] = "ok" if os.path.isfile(p) and os.path.getsize(p) > 2 else "missing"
         except OSError:
             out["auth"] = "missing"
         out.update(version_gate(out["version"]))
@@ -208,6 +154,8 @@ class Adapter(base.Adapter):
 
     # ---- argv / env ---------------------------------------------------------------------------------------
     def argv_env(self, spec):
+        if spec.access not in ("read", "write"):
+            raise Blocked("pi adapter: unknown access %r" % (spec.access,))
         if spec.permissions == "bypass":
             raise Blocked("adapter pi does not support permission bypass")
         if spec.effort is not None and spec.effort not in self.harness_effort_map():
@@ -284,6 +232,12 @@ class Adapter(base.Adapter):
             if not isinstance(msg, dict):
                 continue
             if awaiting_resume:
+                if msg.get("type") == "extension_ui_request":
+                    try:
+                        self.ui_request(proc, msg, emit)
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        pass
+                    continue
                 if msg.get("type") != "response" or msg.get("id") != STATE_ID:
                     continue
                 data = msg.get("data")
@@ -336,17 +290,20 @@ class Adapter(base.Adapter):
             self.message_end(msg.get("message") or {}, emit, st)
         elif t == "tool_execution_start":
             name = str(msg.get("toolName") or "tool")
-            if isinstance(msg.get("toolCallId"), str):
-                st["tools"][msg["toolCallId"]] = name
+            tid = msg.get("toolCallId")
+            if isinstance(tid, str):
+                st["tools"][tid] = name
             emit({"type": "tool", "name": name, "status": "started"})
         elif t == "tool_execution_end":
-            name = str(msg.get("toolName") or st["tools"].get(msg.get("toolCallId")) or "tool")
+            tid = msg.get("toolCallId")
+            saved = st["tools"].pop(tid, None) if isinstance(tid, str) else None
+            name = str(msg.get("toolName") or saved or "tool")
             emit({"type": "tool", "name": name, "status": "error" if msg.get("isError") else "ok"})
         elif t == "auto_retry_start":
             delay = msg.get("delayMs")
             emit({"type": "error", "class": classify(str(msg.get("errorMessage") or "")),
                   "message": "auto retry %s/%s: %s" % (msg.get("attempt"), msg.get("maxAttempts"), msg.get("errorMessage")),
-                  "retry_at": _iso_after(delay)})
+                  "retry_at": base.iso_after(delay)})
         elif t == "auto_retry_end":
             if msg.get("success") is False:
                 self.error_once(emit, st, str(msg.get("finalError") or "retries exhausted"))
@@ -389,12 +346,12 @@ class Adapter(base.Adapter):
             cost = u.get("cost")
             total = cost.get("total") if isinstance(cost, dict) else None
             if total is not None:
-                total = _cost(total)
+                total = base.cost(total)
                 if total is None:
                     bad.append("cost.total")
-            st["usage"][0] = min(st["usage"][0] + _count(u, "input", bad), MAX_COUNT)
-            st["usage"][1] = min(st["usage"][1] + _count(u, "output", bad), MAX_COUNT)
-            st["usage"][2] = min(st["usage"][2] + _count(u, "cacheRead", bad) + _count(u, "cacheWrite", bad), MAX_COUNT)
+            st["usage"][0] = min(st["usage"][0] + base.count(u, "input", bad), MAX_COUNT)
+            st["usage"][1] = min(st["usage"][1] + base.count(u, "output", bad), MAX_COUNT)
+            st["usage"][2] = min(st["usage"][2] + base.count(u, "cacheRead", bad) + base.count(u, "cacheWrite", bad), MAX_COUNT)
             if total is not None:
                 new = st["usage"][3] + total
                 if math.isfinite(new):

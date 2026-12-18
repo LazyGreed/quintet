@@ -43,9 +43,22 @@ quintet-rt (CLI, short-lived)
   policy.py      cwd and linked-worktree guards, host environment, redaction inputs
   state.py       state dir, session store, flock leases, pid + start-time identity tokens
   events.py      normalized event schema and validation
-  supervisor.py  detached per-session process: starts the harness, journals events
+  supervisor.py  detached per-session process entrypoint; coordinates supervisor_* helpers:
+    supervisor_process.py   launch validation, process lookup, owned-child teardown
+    supervisor_leases.py    repository ownership claims and inherited write leases
+    supervisor_output.py    harness output capture, redaction, terminal journal publication
+    supervisor_cancel.py    cancellation requests and harness shutdown deadlines
+    supervisor_recovery.py  recovery of abandoned sessions after harness/lease exit
   notify.py      Unix socket wakeups for wait and event followers
-  dag.py         task stages, native handoffs, stale evidence, and integration
+  dag.py         task orchestration facade; coordinates dag_* helpers:
+    dag_spec.py             task spec validation and dependency ordering
+    dag_state.py            task locking, shared checkout checks, status projections
+    dag_submit.py           task submission and initial checkout provisioning
+    dag_schedule.py         ready-stage scheduling and resumable worker dispatch
+    dag_handoff.py          worker handoffs and prompts for native and runtime stages
+    dag_completion.py       worker results, native attachments, dependent evidence invalidation
+    dag_integration.py      integration assembly, verification, interrupted Git operations
+    dag_reconcile.py        replay of durable task intents and terminated-session collection
   worktrees.py   Git worktree bindings and trial assembly using the shared placement helper
   gates.py       V2 graph, ownership, and read-only gate subprocesses
   recovery.py    SQLite task and attempt bindings, plus the V2 recovery ledger

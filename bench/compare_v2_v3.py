@@ -13,7 +13,6 @@ import json
 import math
 import os
 from pathlib import Path
-import random
 import statistics
 import subprocess
 import sys
@@ -353,7 +352,7 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root, profile=None):
         if not is_improved_v2 or scenario in ("S3", "S4", "S5", "S6"):
             profile.expected_databases.add("recovery.sqlite3")
         profile.start()
-    t0 = time.monotonic()
+    t0_ns = time.monotonic_ns()
     redundant = 0
     stale_ev = 0
     own_viols = 0
@@ -479,7 +478,6 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root, profile=None):
         review("a", wt_a, ["a.py"], HIDDEN_PROBES[scenario])
         acc.record_turn("Land S1", "fast-forward integration/task")
         land_single("a", head_a)
-        accepted = _probe_hidden(repo, int_branch, scenario)
 
     elif scenario == "S2":
         acc.record_turn("Plan & dispatch parallel a, b", "worktrees + ready")
@@ -499,7 +497,6 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root, profile=None):
                 "b": review("b", wt_b, ["b.py"], "from b import value; assert value(-7) == -14")}
         acc.record_turn("Assemble integration & join", "merge + check-graph join")
         combine(refs)
-        accepted = _probe_hidden(repo, int_branch, scenario)
 
     elif scenario == "S3":
         acc.record_turn("Plan & dispatch root api + independent", "plan + ready")
@@ -515,7 +512,9 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root, profile=None):
         graph("ready", "--stream", "api")
         graph("ready", "--stream", "independent")
         ha = _v2_worker_commit(wt_api, "a.py", API_PROVISIONAL, "api provisional")
+        acc.add_simulated_worker_turn("api error provisional", "committed a.py")
         _v2_worker_commit(wt_ind, "c.py", "def value(n):\n    return n * 3\n", "ind value")
+        acc.add_simulated_worker_turn("independent c.value", "committed c.py")
         api_paths = ["a.py", "shared/types/error.py"]
         refs = {
             "api": review("api", wt_api, api_paths, 'from a import error; assert error(8) == {"code": 8}'),
@@ -524,6 +523,7 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root, profile=None):
         acc.record_turn("Review consumer against provisional API", "ready consumer + clean trial")
         graph("ready", "--stream", "consumer")
         hb = _v2_worker_commit(wt_con, "b.py", CONSUMER, "consumer render")
+        acc.add_simulated_worker_turn("consumer render", "committed b.py")
         trial = wt_root / "trial"
         run_cmd(["git", "-C", str(repo), "worktree", "add", "--detach", str(trial), hb])
         run_cmd(["git", "-C", str(trial), "merge", "--no-ff", "-m", "trial provisional", ha])
@@ -536,6 +536,7 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root, profile=None):
         run_cmd(rec + ["baseline", "api", "--failure", "contract_revision", "--evidence", "change error key"])
         run_cmd(rec + ["begin", "api", "--attempt", "1", "--kind", "edit", "--evidence", "change error key"])
         ha = _v2_worker_commit(wt_api, "shared/types/error.py", 'KEY = "errorCode"\n', "api errorCode")
+        acc.add_simulated_worker_turn("api errorCode key change", "committed shared/types/error.py")
         refs["api"] = review("api", wt_api, api_paths, 'from a import error; assert error(8) == {"errorCode": 8}')
         run_cmd(rec + ["finish", "api", "--attempt", "1", "--result", "pass", "--evidence", "Vera PASS"])
         stale = graph("invalidate", check=False)
@@ -550,7 +551,6 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root, profile=None):
         run_cmd(rec + ["finish", "consumer", "--attempt", "1", "--result", "pass", "--evidence", "recheck PASS"])
         acc.record_turn("Invalidate and join S3", "combined check")
         combine(refs)
-        accepted = _probe_hidden(repo, int_branch, scenario)
 
     elif scenario == "S4":
         acc.record_turn("Dispatch stream a (triggers ownership failure)", "worktree + felix")
@@ -574,7 +574,6 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root, profile=None):
         run_cmd([sys.executable, "-B", chk_rec, "--ledger", str(ledger), "finish", "a",
                  "--attempt", "1", "--result", "pass", "--evidence", "clean PASS"])
         land_single("a", ha)
-        accepted = _probe_hidden(repo, int_branch, scenario)
 
     elif scenario == "S5":
         acc.record_turn("Dispatch stream a -> pass Vera -> interrupted/mutated", "felix + vera")
@@ -598,7 +597,6 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root, profile=None):
         run_cmd([sys.executable, "-B", chk_rec, "--ledger", str(ledger), "finish", "a",
                  "--attempt", "1", "--result", "pass", "--evidence", "re-verified PASS"])
         land_single("a", ha2)
-        accepted = _probe_hidden(repo, int_branch, scenario)
 
     elif scenario == "S6":
         acc.record_turn("Plan & dispatch api + consumer (isolated PASS, join FAIL)", "ready + isolated")
@@ -610,7 +608,9 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root, profile=None):
                      "--stream", "api:%s:a.py" % wt_api, "--stream", "consumer:%s:b.py" % wt_con])
         graph("ready")
         _v2_worker_commit(wt_api, "a.py", API_DECIMAL, "api decimal")
+        acc.add_simulated_worker_turn("api encode decimal", "committed a.py")
         _v2_worker_commit(wt_con, "b.py", DECODE, "consumer #decimal")
+        acc.add_simulated_worker_turn("consumer decode #decimal", "committed b.py")
         refs = {"api": review("api", wt_api, ["a.py"], "from a import encode; assert encode(12) == '12'"),
                 "consumer": review("consumer", wt_con, ["b.py"], "from b import decode; assert decode('#12') == 12")}
         acc.record_turn("Combined check exposes wire mismatch", "join FAIL + route repair to API")
@@ -620,15 +620,16 @@ def run_v2_arm(arm_name, arm_dir, scenario, work_root, profile=None):
         run_cmd(rec + ["baseline", "api", "--failure", "wire_mismatch", "--evidence", "API missing required prefix"])
         run_cmd(rec + ["begin", "api", "--attempt", "1", "--kind", "edit", "--evidence", "emit # prefix"])
         _v2_worker_commit(wt_api, "a.py", API_PREFIXED, "api #decimal")
+        acc.add_simulated_worker_turn("api encode #decimal repair", "committed a.py")
         refs["api"] = review("api", wt_api, ["a.py"], "from a import encode; assert encode(12) == '#12'")
         run_cmd(rec + ["finish", "api", "--attempt", "1", "--result", "pass", "--evidence", "Vera PASS"])
         acc.record_turn("Retry the combined check", "invalidate + join")
         run_cmd(rec + ["begin", "integration", "--attempt", "1", "--kind", "recheck", "--evidence", "recheck roundtrip"])
         combine(refs)
         run_cmd(rec + ["finish", "integration", "--attempt", "1", "--result", "pass", "--evidence", "combined PASS"])
-        accepted = _probe_hidden(repo, int_branch, scenario)
 
-    latency = time.monotonic() - t0
+    latency = (time.monotonic_ns() - t0_ns) / 1e9
+    accepted = _probe_hidden(repo, int_branch, scenario)
     metrics = acc.summary()
     metrics.update({
         "arm": arm_name,
@@ -700,7 +701,7 @@ def run_v3_arm(arm_dir, scenario, work_root, profile=None):
     acc = ReplayAccounting(rule_bytes)
     if profile:
         profile.start()
-    t0 = time.monotonic()
+    t0_ns = time.monotonic_ns()
     redundant = 0
     stale_ev = 0
     own_viols = 0
@@ -873,8 +874,8 @@ def run_v3_arm(arm_dir, scenario, work_root, profile=None):
         scope = landed["recovery"]["scopes"]["integration"]
         assert (scope["state"], scope["used"], scope["pending_attempt"]) == ("complete", 1, None), scope
 
+    latency = (time.monotonic_ns() - t0_ns) / 1e9
     accepted = _probe_hidden(repo, "integration/task", scenario)
-    latency = time.monotonic() - t0
     if profile:
         profile.expected_sessions = len(seen_sessions)
         profile.expected_databases.add("task.sqlite3")
@@ -916,6 +917,7 @@ def summarize_arms(trials):
         for k in numeric_keys:
             vals = [float(r[k]) for r in rows if r.get(k) is not None]
             summary[k] = round(statistics.mean(vals), 4) if vals else None
+            summary[k + "_median"] = round(statistics.median(vals), 4) if vals else None
         out[arm] = summary
     return out
 
@@ -951,6 +953,7 @@ def render_markdown(doc):
         ("Replay estimated cost USD (mean)", "replay_estimated_cost_usd", "%.5f"),
         ("Provider billed cost USD", "billed_cost_usd", "%.5f"),
         ("Wall-clock latency s (mean)", "wall_latency_seconds", "%.3f"),
+        ("Wall-clock latency s (median)", "wall_latency_seconds_median", "%.3f"),
         ("Scripted coordinator-facing tool calls (mean)", "tool_calls", "%.2f"),
         ("Redundant dispatches (mean)", "redundant_dispatches", "%.2f"),
         ("Ownership violations (mean)", "ownership_violations", "%.2f"),
@@ -992,14 +995,7 @@ def render_markdown(doc):
 
 
 def live_plan(args):
-    rng = random.Random(args.seed)
-    arms = ["v2_orig", "v2_low", "v3"]
-    blocks = []
-    for s in args.scenarios:
-        for rep in range(1, args.repeats + 1):
-            order = list(arms)
-            rng.shuffle(order)
-            blocks.append({"scenario": s, "repeat": rep, "arm_order": order})
+    blocks = list(matched_trials.matched_blocks(args.scenarios, args.repeats, ["v2_orig", "v2_low", "v3"], args.seed))
     return {
         "mode": "live-plan",
         "status": "NOT RUN",
@@ -1143,29 +1139,31 @@ def main(argv=None):
     trials = []
 
     with tempfile.TemporaryDirectory(prefix="qbench-") as tmp:
-        for rep in range(args.repeats):
-            for s in args.scenarios:
-                for arm_name, source in sources.items():
-                    arm_dir = source["path"]
-                    wdir = Path(tmp) / ("r%d-%s-%s" % (rep, s, arm_name))
-                    runner = run_v3_arm if arm_name == "v3" else run_v2_arm
-                    arm_args = (arm_dir, s) if arm_name == "v3" else (arm_name, arm_dir, s)
-                    if args.profile and rep % 2:
+        for block in matched_trials.matched_blocks(args.scenarios, args.repeats, list(sources), args.seed):
+            rep = block["repeat"] - 1
+            s = block["scenario"]
+            for arm_name in block["arm_order"]:
+                source = sources[arm_name]
+                arm_dir = source["path"]
+                wdir = Path(tmp) / ("r%d-%s-%s" % (rep, s, arm_name))
+                runner = run_v3_arm if arm_name == "v3" else run_v2_arm
+                arm_args = (arm_dir, s) if arm_name == "v3" else (arm_name, arm_dir, s)
+                if args.profile and rep % 2:
+                    profile, traced = profile_trial(runner, arm_args, wdir)
+                row = runner(*arm_args, wdir / "plain" if args.profile else wdir)
+                if args.profile:
+                    if rep % 2 == 0:
                         profile, traced = profile_trial(runner, arm_args, wdir)
-                    row = runner(*arm_args, wdir / "plain" if args.profile else wdir)
-                    if args.profile:
-                        if rep % 2 == 0:
-                            profile, traced = profile_trial(runner, arm_args, wdir)
-                        profile["traced_latency_seconds"] = traced["wall_latency_seconds"]
-                        profile["tracer_delta_seconds"] = round(traced["wall_latency_seconds"] - row["wall_latency_seconds"], 4)
-                        profile["traced_first"] = bool(rep % 2)
-                        for k in ("accepted", "coordination_turns", "tool_calls", "ownership_violations", "stale_evidence"):
-                            if row[k] != traced[k]:
-                                profile["status"] = "incomplete"
-                                profile["notes"].append("instrumented replay changed %s" % k)
-                        row["observed_operations"] = profile
-                    row["repeat"] = rep + 1
-                    trials.append(row)
+                    profile["traced_latency_seconds"] = traced["wall_latency_seconds"]
+                    profile["tracer_delta_seconds"] = round(traced["wall_latency_seconds"] - row["wall_latency_seconds"], 4)
+                    profile["traced_first"] = bool(rep % 2)
+                    for k in ("accepted", "coordination_turns", "tool_calls", "ownership_violations", "stale_evidence"):
+                        if row[k] != traced[k]:
+                            profile["status"] = "incomplete"
+                            profile["notes"].append("instrumented replay changed %s" % k)
+                    row["observed_operations"] = profile
+                row["repeat"] = block["repeat"]
+                trials.append(row)
 
     if not args.smoke_v3:
         for arm, binding in bindings.items():

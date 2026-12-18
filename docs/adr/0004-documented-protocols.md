@@ -17,7 +17,7 @@ prompt over the protocol (stdin), never on argv:
 
 | Harness | Interface |
 | --- | --- |
-| Claude Code | `claude -p --input-format stream-json --output-format stream-json` |
+| Claude Code | `claude -p --verbose --input-format stream-json --output-format stream-json` |
 | Pi | `pi --mode rpc`, JSONL |
 | Codex | `codex app-server --listen stdio://`, JSON-RPC |
 | Antigravity CLI | `agy --input-format stream-json --output-format stream-json` |

@@ -304,6 +304,28 @@ class OrchestratorE2ETests(core.Base):
         for sid in ("hard", "reader", "disjoint"):
             self.assertEqual(updated["streams"][sid]["verified_against"], {"api": api["ref"]})
 
+    def test_transitive_downstream_staleness_in_three_hop_chain(self):
+        repo, base = self._init_project_repo(name="transitive-stale")
+        task = self._submit_native_task(repo, base, [
+            {"id": "a", "write": ["a.txt"], "brief": "Stream A"},
+            {"id": "b", "write": ["b.txt"], "depends": ["a"], "brief": "Stream B"},
+            {"id": "c", "write": ["c.txt"], "depends": ["b"], "brief": "Stream C"},
+        ])
+        verified = self._verify_native_task(task)
+        tid = verified["task_id"]
+        b_head = verified["streams"]["b"]["head"]
+        rc, retried = self.rt("task", "retry", tid, "a", "--evidence", "A changed")
+        self.assertEqual(rc, 0, retried)
+        rc, step = self.rt("task", "step", tid)
+        self.assertEqual(rc, 0, step)
+        _commit(verified["streams"]["a"]["worktree"], "a.txt", "a v2", "update A")
+        rc, updated = self.rt("task", "attach", tid, "a")
+        self.assertEqual(rc, 0, updated)
+        self.assertEqual(updated["streams"]["b"]["head"], b_head)
+        self.assertEqual(updated["streams"]["b"]["state"], "stale")
+        self.assertEqual(updated["streams"]["c"]["state"], "stale")
+        self.assertIn("invalidated by a", updated["streams"]["c"]["last_error"])
+
     def test_landed_bindings_revalidated_and_dirty_checkout_can_be_rechecked(self):
         for change in ("dirty", "integration head", "target head"):
             with self.subTest(change=change):

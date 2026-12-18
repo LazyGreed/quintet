@@ -61,7 +61,7 @@ and succeeds when only readiness checks fail. `quintet-rt doctor --strict` exits
 - A native-only install without `--with-runtime` writes no runtime files.
 - In a source checkout the launcher is `runtime/quintet-rt` and the profiles come from
   `agents/`.
-- Runtime installs bundle `check-graph.sh`, `check-ownership.sh`, `check-readonly.sh`
+- Runtime installs bundle `check-graph.sh`, `check-ownership.sh`, `check-readonly.sh`,
   `check-recovery.py`, and `worktree-placement.py` under `skills/verification/scripts/` alongside the runtime.
   Existing V3 tasks use the helpers shipped with the running `quintet-rt` after an
   upgrade. Their saved `quintet_root` still locates role profiles.
@@ -219,13 +219,20 @@ must stay outside worktree roots and linked checkouts.
 
 ```sh
 quintet-rt task submit --base main --brief brief.md --owned 'src/**'
+quintet-rt task step "$tid" --wait --timeout 1800
 quintet-rt task run "$tid" --timeout 1800
 quintet-rt task status "$tid"
+quintet-rt task retry "$tid" STREAM --evidence 'cause and fix' --brief repair.md
+quintet-rt task strategy "$tid" STREAM --evidence 'new approach'
+quintet-rt task replan "$tid" STREAM --evidence 'scope split'
 ```
 
 Set `tid` from the `task_id` returned by submit. `run` advances runtime stages until
-it needs a native handoff, reaches a terminal state, or times out. `step --wait`
-advances one round and waits for a session to finish. For a native stage, use the
+it needs a native handoff, reaches a terminal state, or times out. `task step "$tid"`
+advances one scheduling round; add `--wait` (with optional `--timeout`) to wait for
+an active session to finish. Pass `--no-auto-retry` to `task step` or `task run` to
+disable automatic retry after an ownership failure so the coordinator can inspect or
+recover manually. For a native stage, use the
 prepared `CHECKOUT` and brief in `native_ready`, including when the host offers
 automatic worktree isolation. After Felix commits, attach the result with
 `task attach "$tid" STREAM --stage felix`. Attach native Vera's structured `STREAM`
@@ -233,6 +240,12 @@ verdict with `task attach "$tid" STREAM --stage vera --verdict-file verdict.txt`
 `task handoff "$tid" STREAM --stage vera` prints the bindings and review instructions.
 A dependent Vera reviews a separate clean worktree that combines the stream tip
 with its verified prerequisites. A merge conflict blocks creation of that trial.
+
+When a stream or integration fails or blocks, record the recovery action with
+`task retry "$tid" STREAM --evidence TEXT [--brief FILE]` (where `--brief -` reads
+an updated Felix brief from stdin, and `STREAM` can be `integration` for a combined
+recheck), `task strategy "$tid" STREAM --evidence TEXT`, or
+`task replan "$tid" STREAM --evidence TEXT`.
 
 `--no-verify` applies to the single-stream fast path. DAG streams require independent
 Vera verdicts. After all streams pass, `task land "$tid"` prepares the integration

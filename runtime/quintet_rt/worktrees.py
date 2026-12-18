@@ -38,6 +38,7 @@ def git(cwd, *args, check=True, env_extra=None, binary=False, pass_fds=()):
         stderr=subprocess.PIPE,
         universal_newlines=not binary, errors=None if binary else "surrogateescape",
         pass_fds=state.ADVANCE_FDS.get() + pass_fds,
+        timeout=60,
     )
     if check and r.returncode != 0:
         detail = r.stderr.strip() or r.stdout.strip()
@@ -48,6 +49,8 @@ def git(cwd, *args, check=True, env_extra=None, binary=False, pass_fds=()):
 _PLACEMENT_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
                                "skills", "verification", "scripts", "worktree-placement.py")
 _placement_spec = importlib.util.spec_from_file_location("quintet_worktree_placement", _PLACEMENT_PATH)
+if _placement_spec is None or _placement_spec.loader is None:
+    raise ImportError("cannot load worktree placement helper from %s" % _PLACEMENT_PATH)
 placement_rules = importlib.util.module_from_spec(_placement_spec)
 _placement_spec.loader.exec_module(placement_rules)
 
@@ -174,11 +177,27 @@ def apply_integration_candidate(cwd, candidate, operation, from_head, branch, fr
         raise RuntimeError("integration changed before applying the candidate: %s" % cwd)
     _, changed, _ = git(cwd, "diff", "--name-only", "-z", "--no-renames", "--no-relative", "--diff-filter=AMT",
                         "HEAD", candidate, "--", binary=True)
-    _, ignored, _ = git(cwd, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", binary=True)
-    paths = set(changed.rstrip(b"\0").split(b"\0"))
-    for path in ignored.rstrip(b"\0").split(b"\0") if ignored else ():
-        if any(path == new or path.startswith(new + b"/") or new.startswith(path + b"/") for new in paths):
-            raise RuntimeError("integration would overwrite ignored path: %s" % os.fsdecode(path))
+    paths = {p for p in changed.rstrip(b"\0").split(b"\0") if p}
+    if paths:
+        ancestors = set()
+        for p in paths:
+            idx = p.find(b"/")
+            while idx != -1:
+                ancestors.add(p[:idx])
+                idx = p.find(b"/", idx + 1)
+        _, ignored, _ = git(cwd, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z",
+                            binary=True)
+        for raw in ignored.rstrip(b"\0").split(b"\0") if ignored else ():
+            if not raw:
+                continue
+            path = raw.rstrip(b"/")
+            if path in paths or path in ancestors:
+                raise RuntimeError("integration would overwrite ignored path: %s" % os.fsdecode(raw))
+            idx = path.find(b"/")
+            while idx != -1:
+                if path[:idx] in paths:
+                    raise RuntimeError("integration would overwrite ignored path: %s" % os.fsdecode(raw))
+                idx = path.find(b"/", idx + 1)
     git(cwd, "-c", "core.logAllRefUpdates=true", "reset", "--keep", candidate,
         env_extra={"GIT_REFLOG_ACTION": "quintet assemble " + operation})
 

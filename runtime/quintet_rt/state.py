@@ -7,7 +7,9 @@ import json
 import os
 import re
 import secrets
+import stat
 import subprocess
+import tempfile
 import time
 
 from .events import TERMINAL
@@ -36,9 +38,12 @@ def state_path(project, env=None):
 def state_dir(project, env=None):
     root = state_path(project, env)
     os.makedirs(root, mode=0o700, exist_ok=True)
-    os.chmod(root, 0o700)
-    if os.stat(root).st_uid != os.geteuid():
+    st = os.lstat(root)
+    if not stat.S_ISDIR(st.st_mode):
+        raise Blocked("state dir %s is not a directory" % root)
+    if st.st_uid != os.geteuid():
         raise Blocked("state dir %s is not owned by the current user" % root)
+    os.chmod(root, 0o700)
     return os.path.realpath(root)
 
 
@@ -49,6 +54,9 @@ def pid_token(pid):
             data = f.read()
         rest = data[data.rindex(")") + 2:].split()
         return None if rest[0] in ("Z", "X") else rest[19]
+    except (FileNotFoundError, ProcessLookupError):
+        if os.path.isdir("/proc"):
+            return None
     except (OSError, ValueError, IndexError):
         pass
     try:  # no /proc: fall back to ps
@@ -77,7 +85,7 @@ def file_guard(path):
 @contextlib.contextmanager
 def advance_guard(path):
     with file_guard(path) as fd:
-        token = ADVANCE_FDS.set((fd,))
+        token = ADVANCE_FDS.set(ADVANCE_FDS.get() + (fd,))
         try:
             yield
         finally:
@@ -150,10 +158,20 @@ class Store:
 
     def write(self, sid, meta):
         p = self.path(sid, "session.json")
-        tmp = p + ".tmp.%d" % os.getpid()
-        with open(tmp, "w") as f:
-            json.dump(meta, f, indent=1, sort_keys=True)
-        os.replace(tmp, p)  # atomic
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(p),
+                                             prefix="session.json.tmp.", delete=False) as f:
+                tmp = f.name
+                json.dump(meta, f, indent=1, sort_keys=True)
+            os.replace(tmp, p)  # atomic
+            tmp = None
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     @contextlib.contextmanager
     def locked(self, sid):

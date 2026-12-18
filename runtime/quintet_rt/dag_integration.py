@@ -2,7 +2,7 @@
 import os
 import time
 
-from . import config, dag_handoff, dag_state, events, gates, notify, policy, recovery, state, supervisor, worktrees
+from . import config, dag_handoff, dag_reconcile, dag_state, events, gates, policy, recovery, state, supervisor, worktrees
 
 
 def land_locked(store, cfg, doc, tstore, tdir, integration_branch=None, verdict=None,
@@ -93,11 +93,10 @@ def land_locked(store, cfg, doc, tstore, tdir, integration_branch=None, verdict=
             _integration_failure(doc, tstore, str(exc), fingerprint)
             return dag_state.save_summary(doc, tstore)
     if combined_verify:
-        verdict = _run_combined_vera(store, cfg, doc, tstore)
+        _start_combined_vera(store, cfg, doc, tstore)
     elif verdict is not None:
         integration["pending_verdict"] = verdict
         tstore.save_task(doc["tid"], doc)
-    if verdict is not None:
         _accept_combined(doc, tstore, verdict)
     return dag_state.save_summary(doc, tstore)
 
@@ -336,14 +335,14 @@ def reconcile_combined_session(store, cfg, doc, tstore, integration, continue_di
             _integration_failure(doc, tstore, "missing session after combined dispatch", "combined_interrupted")
             return
         supervisor.reconcile_one(store, session_id)
-        status = store.read(session_id)["status"]
+        status, rtext = dag_reconcile.read_terminal_session(store, session_id)
         if status == "completed":
-            _accept_combined(doc, tstore, _combined_result(store, session_id))
-        elif status in events.TERMINAL:
+            _accept_combined(doc, tstore, rtext)
+        elif status is not None:
             _integration_failure(doc, tstore, "combined review ended with status %s" % status, "combined_session_failed")
 
 
-def _run_combined_vera(store, cfg, doc, tstore):
+def _start_combined_vera(store, cfg, doc, tstore):
     if config.route(cfg, "vera") != "runtime":
         raise ValueError("Vera is native. Use task handoff and provide --combined-verdict-file")
     integration = doc["integration"]
@@ -356,13 +355,7 @@ def _run_combined_vera(store, cfg, doc, tstore):
         _dispatch_combined(store, cfg, doc, tstore)
         if integration["status"] == "FAIL":
             return None
-    done, _ = notify.wait_sessions(store, [sess], timeout=doc["timeout"], reconcile_fn=supervisor.reconcile_one)
-    if not done:
-        raise policy.Blocked("combined review still running: %s" % sess)
-    if store.read(sess)["status"] != "completed":
-        _integration_failure(doc, tstore, "combined review did not complete: %s" % sess, "combined_session_failed")
-        return None
-    return _combined_result(store, sess)
+    return sess
 
 
 def _dispatch_combined(store, cfg, doc, tstore):
@@ -393,13 +386,6 @@ def _publish_combined_dispatch(doc, tstore):
     with tstore.publish(doc) as outcome:
         del integration["dispatch_pending"]
         outcome.bind_native_session("integration", integration["attempt"], integration["session_id"])
-
-
-def _combined_result(store, sid):
-    journal = events.read_events(store.path(sid, "events.jsonl"))
-    if journal and journal[-1]["type"] == "session.finished" and journal[-1]["status"] == "completed":
-        return journal[-1]["result_text"] or ""
-    return ""
 
 
 def _accept_combined(doc, tstore, verdict_text):

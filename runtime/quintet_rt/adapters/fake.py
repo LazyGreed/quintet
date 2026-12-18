@@ -88,18 +88,25 @@ class Adapter(base.Adapter):
         return [sys.executable, "-I", "-B", "-c", CHILD], {}
 
     def drive(self, proc, spec, emit, cancel_event):
-        proc.stdin.write(json.dumps({"prompt": spec.prompt, "resume_id": spec.resume_id}) + "\n")
-        proc.stdin.flush()
+        try:
+            proc.stdin.write(json.dumps({"prompt": spec.prompt, "resume_id": spec.resume_id}) + "\n")
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            return None
+        native = None
         result = None
         for line in proc.stdout:
-            emit.raw(line.rstrip("\n"))
+            emit.raw(line.rstrip("\r\n"))
             try:
                 m = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(m, dict):
                 continue
             k = m.get("k")
             if k == "session":
-                emit({"type": "session.started", "harness": self.name, "native_session_id": m["id"]})
+                native = m.get("id")
+                emit({"type": "session.started", "harness": self.name, "native_session_id": native})
             elif k == "text":
                 emit({"type": "text", "text": m["text"]})
             elif k == "tool":
@@ -110,6 +117,6 @@ class Adapter(base.Adapter):
             elif k == "error":
                 emit({"type": "error", "class": m["cls"], "message": m["message"]})
             elif k == "result":
-                result = {"status": m["status"], "result_text": m.get("text")}
+                result = {"status": m["status"], "result_text": m.get("text"), "native_session_id": native}
                 break
         return result

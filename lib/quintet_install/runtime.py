@@ -26,7 +26,7 @@ def read_manifest(path):
     try:
         with open(path, encoding="utf-8") as f:
             lines = f.read().split("\n")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     if lines[0] != "quintet-runtime-manifest\t1":
         return None
@@ -71,7 +71,8 @@ def act_build(a):
     if agents:
         doc["agents"] = agents
     try:
-        cfg = config.merge(config.validate(doc, "runtime.json"))
+        proj_part = config.validate(doc, "runtime.json")
+        cfg = config.merge(proj_part)
     except config.ConfigError as e:
         die("Invalid runtime configuration: %s" % e)
     if scope == "project":
@@ -81,15 +82,23 @@ def act_build(a):
         for r, b in (doc.get("agents") or {}).items():
             if b.get("account"):
                 needed.append(("agents.%s" % r, b["account"]))
-        if needed:
-            global_path = config.config_paths(proj)[0]
-            allowed = set()
-            if os.path.isfile(global_path):
-                try:
-                    with open(global_path, encoding="utf-8") as f:
-                        gp = config.validate(json.load(f), global_path, allow_accounts=True)
-                except (OSError, ValueError, config.ConfigError) as e:
+        global_path = config.config_paths(proj)[0]
+        gp = None
+        if os.path.isfile(global_path):
+            try:
+                with open(global_path, encoding="utf-8") as f:
+                    gp = config.validate(json.load(f), global_path, allow_accounts=True)
+            except (OSError, ValueError, config.ConfigError) as e:
+                if needed:
                     die("Invalid global runtime configuration %s: %s" % (global_path, e))
+        if gp is not None:
+            try:
+                cfg = config.merge(gp, proj_part)
+            except config.ConfigError as e:
+                die("Invalid runtime configuration: %s" % e)
+        if needed:
+            allowed = set()
+            if gp is not None:
                 allowed.update(gp.get("accounts") or ())
                 if gp.get("main") and gp["main"].get("account"):
                     allowed.add(gp["main"]["account"])
@@ -147,11 +156,11 @@ def act_manifest(a):
     files = a[3:]
     lines = ["quintet-runtime-manifest\t1"]
     for p in files:
-        if "\t" in p or "\n" in p:
+        if any(c in p for c in ("\t", "\n", "\r")):
             die("Unsupported character in path: %r" % p)
         lines.append("file\t%s\t%s" % (sha(p), p))
     if cfg != "-":
-        if "\t" in cfg or "\t" in backup or "\n" in cfg or "\n" in backup:
+        if any(c in cfg or c in backup for c in ("\t", "\n", "\r")):
             die("Unsupported character in path")
         lines.append("config\t%s\t%s\t%s" % (sha(cfg), cfg, "" if backup == "-" else backup))
     with open(out, "w", encoding="utf-8") as f:
@@ -215,15 +224,10 @@ def act_uninstall(a):
                   and os.path.basename(backup).startswith(os.path.basename(p) + ".quintet-backup-"))
             if ok:
                 if not dry:
-                    tmp = "%s.quintet-tmp-%d" % (p, os.getpid())
-                    with open(backup, "rb") as s, open(tmp, "wb") as d:
-                        d.write(s.read())
-                    os.replace(tmp, p)
-                    os.remove(backup)
+                    os.replace(backup, p)
                 print("RESTORE %s from %s%s" % (p, backup, tag))
             else:
                 drop(p)
-    drop(record)
     if not dry:
         for d in (os.path.dirname(cfg),):
             if os.path.basename(d) in ("quintet", ".quintet"):
@@ -238,17 +242,22 @@ def act_uninstall(a):
     except OSError:
         others = []
     if others:
+        drop(record)
         print("KEEP %s (runtime still used by %d other install scope(s))" % (qroot, len(others)))
         return
+    kept = 0
     for want, p in (fm["files"] if fm else []):
         if not inside(p, qroot):
             print("KEEP %s (outside the runtime root)" % p)
+            kept += 1
         elif os.path.islink(p):
             print("KEEP %s (symlink)" % p)
+            kept += 1
         elif not os.path.exists(p):
             continue
         elif not os.path.isfile(p) or sha(p) != want:
             print("KEEP %s (modified since install)" % p)
+            kept += 1
         else:
             drop(p)
     marker = os.path.join(qroot, ".quintet-runtime-blocked")
@@ -260,8 +269,10 @@ def act_uninstall(a):
                 for f in files:
                     if f.endswith(".pyc"):
                         os.remove(os.path.join(root, f))
-        if os.path.exists(manifest):
-            os.remove(manifest)
+    if kept == 0 and os.path.isfile(manifest) and not os.path.islink(manifest):
+        drop(manifest)
+    drop(record)
+    if not dry:
         cands = [os.path.join(qroot, "runtime", "quintet_rt", "adapters", "__pycache__"),
                  os.path.join(qroot, "runtime", "quintet_rt", "__pycache__"),
                  os.path.join(qroot, "runtime", "quintet_rt", "adapters"),
@@ -277,7 +288,6 @@ def act_uninstall(a):
                 os.rmdir(d)
             except OSError:
                 pass
-    print("REMOVE %s%s" % (manifest, tag))
 
 def act_doctor(a):
     path, used, status = a[0], [h for h in a[1].split(",") if h], a[2]
@@ -287,25 +297,41 @@ def act_doctor(a):
     except (OSError, ValueError):
         print("RUNTIME BLOCKED: doctor produced no usable report (exit %s)" % status)
         sys.exit(3)
-    for w in r.get("warnings", []):
-        print("RUNTIME WARN %s" % w)
+    if not isinstance(r, dict):
+        print("RUNTIME BLOCKED: doctor produced no usable report (exit %s)" % status)
+        sys.exit(3)
+    warnings = r.get("warnings")
+    if isinstance(warnings, list):
+        for w in warnings:
+            print("RUNTIME WARN %s" % w)
     blocked = None
-    if r.get("config", {}).get("error"):
-        blocked = "config error: %s" % r["config"]["error"]
+    cfg_section = r.get("config")
+    if isinstance(cfg_section, dict) and cfg_section.get("error"):
+        blocked = "config error: %s" % cfg_section["error"]
     elif status not in ("0", "3"):
         blocked = "doctor exited %s" % status
+    adapters = r.get("adapters")
+    if not isinstance(adapters, dict):
+        adapters = {}
     for h in used:
-        ad = r["adapters"].get(h, {})
+        ad = adapters.get(h)
+        if not isinstance(ad, dict):
+            ad = {}
         if not ad.get("installed"):
             print("RUNTIME WARN adapter %s not installed: %s" % (h, ad.get("reason")))
         elif ad.get("probe_error"):
             print("RUNTIME WARN adapter %s probe failed: %s" % (h, ad["probe_error"]))
         else:
             print("RUNTIME adapter %s installed probe=%s" % (h, json.dumps(ad.get("probe"), sort_keys=True)[:200]))
-    for row in r.get("matrix", []):
-        if row.get("route") == "runtime" and row.get("tool_restriction") is not None:
-            print("RUNTIME role %s/%s tool=%s fs=%s net=%s" % (row["role"], row["harness"], row.get("tool_restriction"),
-                                                              row.get("filesystem_restriction"), row.get("network_restriction")))
+    matrix = r.get("matrix")
+    if isinstance(matrix, list):
+        for row in matrix:
+            if not isinstance(row, dict):
+                continue
+            if row.get("route") == "runtime" and row.get("tool_restriction") is not None:
+                print("RUNTIME role %s/%s tool=%s fs=%s net=%s" % (
+                    row.get("role"), row.get("harness"), row.get("tool_restriction"),
+                    row.get("filesystem_restriction"), row.get("network_restriction")))
     if blocked:
         print("RUNTIME BLOCKED: %s" % blocked)
         sys.exit(3)

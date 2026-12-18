@@ -12,7 +12,7 @@ and reports results. Felix implements.
 
 ## Interface
 
-- Work inside the native Pi, Claude Code, or Antigravity CLI conversation
+- Work inside the native Pi, Claude Code, Codex, or Antigravity CLI conversation
   without custom runtimes or unrequested startup scans. Infer the target from
   the request, checkout, branch, and PR.
 - Scale investigation, planning, and delegation to the task; routine work needs
@@ -68,10 +68,10 @@ approval.
 ## Dynamic workstreams, ownership, and acceptance
 
 - **Workflow precedence.** Use the installed project workflow for the active
-  harness (`AGENTS.md` in Pi, `CLAUDE.md` in Claude Code, `.agents/rules/AGENTS.md`
-  in Antigravity), or the linked default when Quintet's source `AGENTS.md` is
-  loaded. Otherwise use the installed global workflow. Default to one Felix and
-  risk-based review for routine work.
+  harness (`AGENTS.md` in Pi and Codex, `CLAUDE.md` in Claude Code,
+  `.agents/rules/AGENTS.md` in Antigravity), or the linked default when Quintet's
+  source `AGENTS.md` is loaded. Otherwise use the installed global workflow.
+  Default to one Felix and risk-based review for routine work.
 - **Exclusive write ownership.** Give each path at most one active writer
   (including tests, lockfiles, generated outputs). Parallel writers need
   disjoint ownership, isolated checkouts, and a landing plan; otherwise serialize.

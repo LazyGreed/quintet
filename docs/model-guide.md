@@ -31,6 +31,8 @@ users configuring their harness.
 | --- | --- |
 | Pi | Configure per-agent model and thinking overrides through `@tintinweb/pi-subagents`. |
 | Claude Code | A subagent can inherit the session model or use a dedicated model. |
+| Codex | Set per-agent `model` and `model_reasoning_effort` in standalone TOML profiles under `.codex/agents/` or `~/.codex/agents/`. |
+| Antigravity CLI | Configure per-agent model overrides in the subagent profile or session configuration. |
 | Any, with the optional runtime | Route a role through `quintet-rt` with a `model` and `effort` in `runtime.json`. See the [runtime guide](../runtime/README.md#configuration-runtimejson-version-1). |
 
 ## Limits

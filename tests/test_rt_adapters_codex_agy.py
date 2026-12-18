@@ -565,6 +565,24 @@ class CodexDriveTests(CodexHarness):
         self.assert_refused("read_ok", cwd="/elsewhere")
         self.assert_refused("bypass_ok", cwd="/elsewhere", permissions="bypass")
 
+    def test_request_respects_total_deadline_across_server_notifications(self):
+        sess = codex._Session(codex.Adapter(), mock.Mock(), spec_for(), Emit(), threading.Event())
+        seen_timeouts = []
+        sess.write = lambda msg: True
+
+        def fake_read(timeout):
+            seen_timeouts.append(timeout)
+            return {"method": "item/agentMessage/delta", "params": {}}
+
+        sess.read = fake_read
+        ticks = iter([100.0, 100.0, 100.4, 100.4, 101.1])
+        with mock.patch.object(codex.time, "monotonic", side_effect=lambda: next(ticks)):
+            with self.assertRaises(codex._Timeout):
+                sess.request("thread/start", {}, timeout=1.0)
+        self.assertEqual(len(seen_timeouts), 2)
+        self.assertAlmostEqual(seen_timeouts[0], 1.0, places=4)
+        self.assertAlmostEqual(seen_timeouts[1], 0.6, places=4)
+
 
 # ------------------------------------------------------------------------------------------------- agy
 class AgyHarness(Harness):
@@ -693,6 +711,11 @@ class AgyArgvTests(Harness):
         with self.env(PATH=os.path.join(self.tmp, "empty")):
             self.assertEqual(agy.Adapter().probe(), {"binary": None, "version": None, "auth": "missing"})
 
+    def test_rejects_invalid_model_flag_injection(self):
+        for bad in ("--dangerously-skip-permissions", "-m", "gemini;rm -rf /", "bad model", ""):
+            with self.assertRaisesRegex(Blocked, "unsafe model name"):
+                self.argv(model=bad)
+
 
 class AgyDriveTests(AgyHarness):
     def test_success_stream_is_normalized(self):
@@ -771,6 +794,16 @@ class AgyDriveTests(AgyHarness):
         with mock.patch.object(os, "killpg") as kill:
             supervisor._request_cancel(agy.Adapter(), fake)
         kill.assert_not_called()
+
+    def test_unhashable_step_index_does_not_crash(self):
+        em = Emit()
+        sess = agy._Session(agy.Adapter(), mock.Mock(), spec_for(), em, threading.Event())
+        sess.step({"conversation_id": "conv-1", "step_type": "tool", "state": "RUNNING",
+                   "tool_name": "read_file", "step_index": ["unhashable"]})
+        sess.step({"conversation_id": "conv-1", "step_type": "tool", "state": "DONE",
+                   "tool_name": "read_file", "step_index": {"k": "v"}})
+        self.assertEqual([(e["name"], e["status"]) for e in em.of("tool")],
+                         [("read_file", "started"), ("read_file", "ok")])
 
 
 if __name__ == "__main__":

@@ -5,9 +5,9 @@ worktree leases, the recursion guard, log redaction, and a small accidental-dest
 cwd check. Git ref compare-and-swap is not reimplemented: restoring other branches after
 the fact races concurrent legitimate writers.
 """
-import fnmatch
 import json
 import os
+import re
 import stat
 import subprocess
 
@@ -70,12 +70,12 @@ def require_linked_worktree(cwd):
     dirs = git_dirs(cwd)
     if not dirs or dirs[0] == dirs[1]:
         raise Blocked("write roles need a linked git worktree: %s is not one" % cwd)
-    kind = read_head(dirs[0])[0]
+    kind, data = read_head(dirs[0])
     if kind != "f":
         raise Blocked("write roles need a regular HEAD file in the worktree git dir %s (found %s); a link or "
                       "directory there is how a previous worker could aim the supervisor's writes elsewhere"
                       % (dirs[0], {"l": "a symlink", "x": "a non-regular file", "-": "nothing"}[kind]))
-    return dirs[0], dirs[1], head_branch(dirs[0])
+    return dirs[0], dirs[1], _head_branch_from_bytes(data)
 
 
 def read_head(gitdir):
@@ -107,11 +107,15 @@ def read_head(gitdir):
         os.close(fd)
 
 
+def _head_branch_from_bytes(data):
+    head = data.decode("utf-8", "replace").strip() if data is not None else ""
+    return head[len("ref: refs/heads/"):] if head.startswith("ref: refs/heads/") else None
+
+
 def head_branch(gitdir):
     """Branch name HEAD points at (refs/heads/<name>), or None when detached/unreadable/not a regular file."""
     kind, data = read_head(gitdir)
-    head = data.decode("utf-8", "replace").strip() if kind == "f" else ""
-    return head[len("ref: refs/heads/"):] if head.startswith("ref: refs/heads/") else None
+    return _head_branch_from_bytes(data) if kind == "f" else None
 
 
 def check_cwd(cwd, home=None):
@@ -186,20 +190,51 @@ def credential_dir(cred, env=None, account=None, cwd=None):
     return os.path.realpath(os.path.join(cwd or os.getcwd(), os.path.expanduser(root))) if root else None
 
 
+_CRED_KEY_RE = re.compile(
+    r"(?i)(?:token|secret|password|passwd|apikey|api[_-]?key|private[_-]?key|auth|bearer|cookie|credential|jwt|oauth)"
+    r"|^(?:key|access|refresh)$"
+)
+_KNOWN_TOKEN_RE = re.compile(
+    r"^(?:sk-[A-Za-z0-9_-]{16,}|(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|glpat-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:Bearer|Basic)\s+\S{6,})$"
+)
+_ISO_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$")
+_UPPER_TOKEN_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:[_-][A-Z0-9]+)+$")
+_KV_LINE_RE = re.compile(r"^\s*[^=:#\s][^=:#]*\s*[:=]\s*(.+?)\s*$")
+
+
+def _looks_like_token(s):
+    if _KNOWN_TOKEN_RE.match(s):
+        return True
+    if len(s) < 8 or any(c.isspace() for c in s) or _ISO_TS_RE.match(s):
+        return False
+    if s.startswith(("http://", "https://", "/")):
+        return False
+    if _UPPER_TOKEN_RE.match(s):
+        return True
+    if len(s) < 16:
+        return False
+    has_alpha = any(c.isalpha() for c in s)
+    has_digit = any(c.isdigit() for c in s)
+    return has_alpha and has_digit
+
+
 def credential_values(cred, env=None, account=None, cwd=None):
     """Read literal secrets for redaction from the selected account or inherited harness config."""
     env = os.environ if env is None else env
     out = set()
 
-    def leaves(x):
+    def leaves(x, key=None):
         if isinstance(x, str):
-            out.add(x)
+            if (isinstance(key, str) and _CRED_KEY_RE.search(key)) or _looks_like_token(x):
+                out.add(x)
         elif isinstance(x, dict):
-            for v in x.values():
-                leaves(v)
+            for k, v in x.items():
+                leaves(v, k)
         elif isinstance(x, list):
             for v in x:
-                leaves(v)
+                leaves(v, key)
 
     root = credential_dir(cred, env, account, cwd)
     if root:
@@ -214,7 +249,18 @@ def credential_values(cred, env=None, account=None, cwd=None):
                 leaves(json.loads(raw))
             except ValueError:
                 out.add(raw.strip())
-                out.update(l.strip() for l in raw.splitlines())
+                for line in raw.splitlines():
+                    s = line.strip()
+                    if not s:
+                        continue
+                    out.add(s)
+                    m = _KV_LINE_RE.match(s)
+                    if m:
+                        val = m.group(1).strip()
+                        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                            val = val[1:-1]
+                        if val:
+                            out.add(val)
     for k in getattr(cred, "api_env", ()) or ():
         if k in env and env[k]:
             out.add(env[k])
@@ -222,33 +268,38 @@ def credential_values(cred, env=None, account=None, cwd=None):
 
 
 def _comps(pattern):
+    if not isinstance(pattern, str) or any(ord(c) < 32 or ord(c) == 127 for c in pattern):
+        return []
     p = pattern.replace("\\", "/").strip()
+    if p.startswith("/"):
+        return []
     while p.startswith("./"):
         p = p[2:]
-    return [c for c in p.split("/") if c not in ("", ".")]
+    parts = [c for c in p.split("/") if c not in ("", ".")]
+    if ".." in parts:
+        return []
+    return parts
 
 
-def _comp_overlap(x, y):
-    gx, gy = any(c in x for c in "*?["), any(c in y for c in "*?[")
-    if gx and gy:
-        return True  # two globs: assume they can match a common name
-    if gx:
-        return fnmatch.fnmatchcase(y, x)
-    if gy:
-        return fnmatch.fnmatchcase(x, y)
-    return x == y
+def _owned_patterns(pattern):
+    parts = _comps(pattern)
+    if not parts:
+        raise ValueError("invalid --owned pattern: %r" % (pattern,))
+    norm = "/".join(parts)
+    if pattern.replace("\\", "/").strip().endswith("/"):
+        return (norm + "/**",)
+    if parts[-1] == "**":
+        return (norm,)
+    return (norm, norm + "/**")
 
 
 def owned_overlap(a, b):
     """Conservative: could two --owned path patterns (literal paths, directories or globs) name a common file? A path
     also covers everything beneath it, and `**` matches any depth."""
-    ca, cb = _comps(a), _comps(b)
-    for x, y in zip(ca, cb):
-        if x == "**" or y == "**":
-            return True
-        if not _comp_overlap(x, y):
-            return False
-    return True  # equal up to the shorter one: one is an ancestor directory of (or equal to) the other
+    from . import gates
+    pa = _owned_patterns(a)
+    pb = _owned_patterns(b)
+    return any(gates.patterns_overlap(x, y) for x in pa for y in pb)
 
 
 def binding_problem(adapter, permissions, account):

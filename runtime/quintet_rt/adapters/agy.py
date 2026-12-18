@@ -24,7 +24,7 @@ model call was made, so every one of these is UNVERIFIED against the binary):
     ERROR/INVALID/CANCELED/INTERRUPTED fail it; WAITING (a request the runtime cannot answer) fails it with a
     policy error rather than hanging; RUNNING and unknown statuses are not final;
   * result.error is a string or {"type","message"}; the error class is inferred from that text, so a
-    differently worded provider error becomes class "other";
+    differently worded provider error becomes class "unknown";
   * credentials: the Google-account login lives in the OS keyring, which this process can reach.
     GEMINI_API_KEY is still inherited (with modelProvider "gemini") and remains usable. Without a key the
     probe reports auth "unknown" and a run will most likely end with an auth error or no result;
@@ -54,6 +54,7 @@ from ..policy import Blocked
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 MIN_VERSION = "1.5.20"
+MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]@+-]{0,127}")
 CLASSES = ("auth", "rate_limit", "quota", "unavailable", "unsupported", "policy_violation", "unknown")
 READ_MODE = "plan"
 WRITE_MODE = "accept-edits"
@@ -108,6 +109,7 @@ def _error_text(err):
 class _Session:
     def __init__(self, adapter, proc, spec, emit, cancel_event):
         self.adapter, self.proc, self.spec, self.emit, self.cancel_event = adapter, proc, spec, emit, cancel_event
+        self.wlock = threading.Lock()
         self.lines = queue.Queue()
         self.native = None
         self.started = False
@@ -134,26 +136,31 @@ class _Session:
 
     def send_prompt(self):
         line = json.dumps({"event": "user", "message": {"content": self.spec.prompt}}) + "\n"
-        try:
-            self.proc.stdin.write(line)
-            self.proc.stdin.flush()
-        except (OSError, ValueError):
-            return False
+        with self.wlock:
+            if self.cancel_event.is_set():
+                return False
+            try:
+                self.proc.stdin.write(line)
+                self.proc.stdin.flush()
+            except (OSError, ValueError):
+                return False
         return True
 
     def run(self):
         threading.Thread(target=self.pump, daemon=True).start()
         try:
-            if not self.send_prompt():
+            if self.cancel_event.is_set() or not self.send_prompt():
                 return None
             while self.result is None:
                 try:
                     line = self.lines.get(timeout=0.2)
                 except queue.Empty:
+                    if self.cancel_event.is_set():
+                        self.shutdown()
                     continue
                 if line is None:
                     return None  # stream ended without a result event
-                self.line(line.rstrip("\n"))
+                self.line(line.rstrip("\r\n"))
             return self.result
         finally:
             self.shutdown()
@@ -162,17 +169,23 @@ class _Session:
         self.emit.raw(text)
         try:
             msg = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             return
         if not isinstance(msg, dict):
             return
-        kind = msg.get("event")
-        if kind == "init":
-            self.start_session(msg.get("conversation_id"))
-        elif kind == "step_update" and isinstance(msg.get("step_update"), dict):
-            self.step(msg["step_update"])
-        elif kind == "result" and isinstance(msg.get("result"), dict):
-            self.final(msg["result"])
+        try:
+            kind = msg.get("event")
+            if kind == "init":
+                self.start_session(msg.get("conversation_id"))
+            elif kind == "step_update" and isinstance(msg.get("step_update"), dict):
+                self.step(msg["step_update"])
+            elif kind == "result" and isinstance(msg.get("result"), dict):
+                self.final(msg["result"])
+        except (ArithmeticError, RecursionError):
+            self.emit({"type": "error", "class": "unknown",
+                       "message": "malformed numeric value in a provider record"})
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return  # a malformed provider record must not kill the session
         # any other event (including a vendor event this adapter does not know) is raw-only
 
     def step(self, st):
@@ -187,9 +200,13 @@ class _Session:
             info = st.get("tool_info") if isinstance(st.get("tool_info"), dict) else {}
             name = str(st.get("tool_name") or info.get("name") or "tool")[:200]
             idx = st.get("step_index")
+            valid_idx = isinstance(idx, (int, str)) and not isinstance(idx, bool)
             if state == "DONE":
-                self.tools.pop(idx, None)
+                if valid_idx:
+                    self.tools.pop(idx, None)
                 self.emit({"type": "tool", "name": name, "status": "error" if info.get("error") else "ok"})
+            elif not valid_idx:
+                self.emit({"type": "tool", "name": name, "status": "started"})
             elif idx not in self.tools:
                 self.tools[idx] = name
                 self.emit({"type": "tool", "name": name, "status": "started"})
@@ -201,11 +218,9 @@ class _Session:
             return
         u = res.get("usage")
         if isinstance(u, dict):
-            def n(k):
-                v = u.get(k)
-                return v if isinstance(v, int) and not isinstance(v, bool) else 0
-            self.emit({"type": "usage", "input": n("input_tokens"), "output": n("output_tokens"),
-                       "cache": n("cache_read_tokens"), "cost_usd": None})
+            self.emit({"type": "usage", "input": base.count(u, "input_tokens"),
+                       "output": base.count(u, "output_tokens"),
+                       "cache": base.count(u, "cache_read_tokens"), "cost_usd": None})
         resp = res.get("response")
         text = resp if isinstance(resp, str) and resp.strip() else ("".join(self.texts) if self.texts else None)
         if status == "SUCCESS":
@@ -227,10 +242,11 @@ class _Session:
         return {"status": status, "result_text": text, "native_session_id": self.native}
 
     def shutdown(self):
-        try:
-            self.proc.stdin.close()
-        except (OSError, ValueError, AttributeError):
-            pass
+        with self.wlock:
+            try:
+                self.proc.stdin.close()
+            except (OSError, ValueError, AttributeError):
+                pass
 
 
 class Adapter(base.Adapter):
@@ -239,6 +255,10 @@ class Adapter(base.Adapter):
     cancel_signal = signal.SIGINT  # agy reports an interrupted turn before the supervisor escalates
     # Conversations live in the host home. --conversation continues that native session. It is not task reconcile.
     RESUME_PERSISTED = True
+
+    def __init__(self, name=None):
+        base.Adapter.__init__(self, name)
+        self._session = None
 
     def capabilities(self):
         return {"resume": self.RESUME_PERSISTED, "steer": False, "interrupt": True, "usage": True,
@@ -288,6 +308,8 @@ class Adapter(base.Adapter):
             raise Blocked("adapter agy does not support account directory selection")
         if spec.access not in ("read", "write"):
             raise Blocked("agy adapter: unknown access %r" % (spec.access,))
+        if spec.model is not None and not MODEL_RE.fullmatch(spec.model):
+            raise Blocked("agy: unsafe model name %r" % (spec.model,))
         if spec.effort is not None and spec.effort not in self.harness_effort_map():
             raise Blocked("agy does not support effort %r" % (spec.effort,))
         if spec.resume_id is not None and not events.valid_native_id(spec.resume_id):
@@ -304,9 +326,17 @@ class Adapter(base.Adapter):
             argv += ["--effort", self.harness_effort_map()[spec.effort]]
         if spec.resume_id:
             argv += ["--conversation", spec.resume_id]
-        if getattr(spec, "permissions", "role") == "bypass":
+        if spec.permissions == "bypass":
             argv.append("--dangerously-skip-permissions")
         return argv, {}
 
     def drive(self, proc, spec, emit, cancel_event):
-        return _Session(self, proc, spec, emit, cancel_event).run()
+        self._session = _Session(self, proc, spec, emit, cancel_event)
+        return self._session.run()
+
+    def cancel(self, proc):
+        s = self._session
+        if s is not None:
+            s.shutdown()
+        else:
+            base.Adapter.cancel(self, proc)

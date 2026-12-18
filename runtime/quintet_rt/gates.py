@@ -19,7 +19,34 @@ def find_script(name, project=None, quintet_root=None):
     return path
 
 
+def _check_no_ctrl(val, label="value"):
+    if not isinstance(val, str) or any(ord(c) < 32 or ord(c) == 127 for c in val):
+        raise ValueError("invalid %s: %r" % (label, val))
+    return val
+
+
+def _write_atomic(path, text):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=parent,
+                                         prefix=".%s.tmp." % os.path.basename(path), delete=False) as f:
+            tmp_path = f.name
+            f.write(text)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def normalize_pattern(pattern):
+    if not isinstance(pattern, str) or any(ord(c) < 32 or ord(c) == 127 for c in pattern):
+        raise ValueError("invalid path pattern: %r" % (pattern,))
     p = pattern
     while p.startswith("./"):
         p = p[2:]
@@ -139,12 +166,14 @@ def check_read_diff(wt_dir, read_patterns, old_sha, new_sha):
         env=worktrees.clean_git_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        timeout=60,
     )
     if r.returncode != 0:
         raise RuntimeError("check_read_diff git diff failed: %s" % r.stderr.decode("utf-8", "replace").strip())
     tokens = r.stdout.split(b"\0")
     changed = []
     intersecting = []
+    intersecting_seen = set()
     idx = 0
     while idx < len(tokens):
         st = tokens[idx].decode("utf-8", "replace")
@@ -159,7 +188,8 @@ def check_read_diff(wt_dir, read_patterns, old_sha, new_sha):
             idx += 1
             if path:
                 changed.append(path)
-                if any(rx.match(path) for rx in regexes) and path not in intersecting:
+                if any(rx.match(path) for rx in regexes) and path not in intersecting_seen:
+                    intersecting_seen.add(path)
                     intersecting.append(path)
     return {"stale": bool(intersecting), "intersecting": intersecting, "changed": changed}
 
@@ -167,13 +197,13 @@ def check_read_diff(wt_dir, read_patterns, old_sha, new_sha):
 def _run_gate_cmd(argv):
     env = worktrees.clean_git_env({"TMPDIR": tempfile.gettempdir()})
     r = subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       universal_newlines=True, errors="replace")
+                       universal_newlines=True, errors="replace", timeout=60)
     return {"ok": r.returncode == 0, "rc": r.returncode, "stdout": r.stdout.strip(), "stderr": r.stderr.strip()}
 
 
 def check_committed_ownership(script, repo, base, head, writes, cache):
     version = os.stat(script)
-    key = (base, head, tuple(writes), script, version.st_dev, version.st_ino,
+    key = (os.path.realpath(repo), base, head, tuple(writes), script, version.st_dev, version.st_ino,
            version.st_ctime_ns, version.st_mtime_ns, version.st_size)
     argv = ["bash", script, "--repo", repo, "--base", base, "--head", head,
             "--commits", "--require-changes", "--", *writes]
@@ -196,9 +226,7 @@ def require_clean_checkout(script, info):
 def run_readonly_snapshot(script, wt_dir, snap_path):
     res = _run_gate_cmd(["bash", script, "snapshot", wt_dir])
     if res["ok"]:
-        os.makedirs(os.path.dirname(snap_path), exist_ok=True)
-        with open(snap_path, "w", encoding="utf-8") as f:
-            f.write(res["stdout"] + ("\n" if res["stdout"] else ""))
+        _write_atomic(snap_path, res["stdout"] + ("\n" if res["stdout"] else ""))
     return res
 
 
@@ -210,19 +238,17 @@ def emit_plan(streams, path):
     """Write a check-graph.sh plan file from stream dicts."""
     blocks = []
     for s in streams:
-        lines = ["id: %s" % s["id"]]
+        lines = ["id: %s" % _check_no_ctrl(s["id"], "stream id")]
         for w in s.get("write") or ():
             lines.append("write: %s" % normalize_pattern(w))
         for r in s.get("read") or ():
             lines.append("read: %s" % normalize_pattern(r))
         for d in s.get("depends") or ():
-            lines.append("depends: %s" % d)
+            lines.append("depends: %s" % _check_no_ctrl(d, "depends"))
         for rd in s.get("read_depends") or ():
-            lines.append("read_depends: %s" % rd)
+            lines.append("read_depends: %s" % _check_no_ctrl(rd, "read_depends"))
         blocks.append("\n".join(lines))
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n\n".join(blocks) + ("\n" if blocks else ""))
+    _write_atomic(path, "\n\n".join(blocks) + ("\n" if blocks else ""))
 
 
 def emit_evidence(streams, integration, path):
@@ -232,33 +258,37 @@ def emit_evidence(streams, integration, path):
         status = s.get("evidence_status")
         if not status:
             continue
-        lines = ["id: %s" % s["id"]]
+        lines = ["id: %s" % _check_no_ctrl(s["id"], "stream id")]
         if s.get("ref"):
-            lines.append("ref: %s" % s["ref"])
+            lines.append("ref: %s" % _check_no_ctrl(s["ref"], "ref"))
         if s.get("worktree"):
-            lines.append("worktree: %s" % s["worktree"])
-        lines.append("status: %s" % status)
+            lines.append("worktree: %s" % _check_no_ctrl(s["worktree"], "worktree"))
+        lines.append("status: %s" % _check_no_ctrl(status, "status"))
         if s.get("verdict_ref"):
-            lines.append("verdict_ref: %s" % s["verdict_ref"])
+            lines.append("verdict_ref: %s" % _check_no_ctrl(s["verdict_ref"], "verdict_ref"))
         if s.get("verdict_base"):
-            lines.append("verdict_base: %s" % s["verdict_base"])
+            lines.append("verdict_base: %s" % _check_no_ctrl(s["verdict_base"], "verdict_base"))
         for dep_id, dep_ref in sorted((s.get("verified_against") or {}).items()):
             if dep_ref:
-                lines.append("verified_against: %s=%s" % (dep_id, dep_ref))
+                lines.append("verified_against: %s=%s" % (
+                    _check_no_ctrl(dep_id, "verified_against id"),
+                    _check_no_ctrl(dep_ref, "verified_against ref"),
+                ))
         blocks.append("\n".join(lines))
     if integration and integration.get("status") and integration.get("integration_ref"):
         lines = [
-            "status: %s" % integration["status"],
-            "integration_ref: %s" % integration["integration_ref"],
-            "verdict_base: %s" % integration["verdict_base"],
+            "status: %s" % _check_no_ctrl(integration["status"], "integration status"),
+            "integration_ref: %s" % _check_no_ctrl(integration["integration_ref"], "integration_ref"),
+            "verdict_base: %s" % _check_no_ctrl(integration["verdict_base"], "verdict_base"),
         ]
         for dep_id, dep_ref in sorted((integration.get("input_refs") or {}).items()):
             if dep_ref:
-                lines.append("input_ref: %s=%s" % (dep_id, dep_ref))
+                lines.append("input_ref: %s=%s" % (
+                    _check_no_ctrl(dep_id, "input_ref id"),
+                    _check_no_ctrl(dep_ref, "input_ref ref"),
+                ))
         blocks.append("\n".join(lines))
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n\n".join(blocks) + ("\n" if blocks else ""))
+    _write_atomic(path, "\n\n".join(blocks) + ("\n" if blocks else ""))
 
 
 def run_check_graph(script, subcmd, plan_path, base_ref, evidence_path, repo,

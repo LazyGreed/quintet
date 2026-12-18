@@ -25,6 +25,7 @@ evidence is stale, assigns re-verification, and owns the revision-bound join. Se
 | Antigravity subagents | Coordinator tools | Coordinator relay |
 | Claude Code agent teams | `SendMessage` in an active team | Use when exposed |
 | Claude Code subagents | Version-dependent | Relay if tools are absent |
+| Codex subagents | Coordinator tools | Coordinator relay |
 | Pi | Coordinator steering or exposed peer tools | Check active tools |
 | Oh My Pi | `agent://` where supported | Check the active route |
 

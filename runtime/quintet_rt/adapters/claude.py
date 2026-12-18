@@ -7,7 +7,7 @@ Hardening (flags verified against `claude --help` 2.1.332 and observed with a ho
 project dir): the role's built-in tools are an allowlist (`--tools`), `Agent` is denied, `dontAsk` plus
 `--permission-prompts none` turns every would-be prompt into a denial (no human is attached), and
 `--setting-sources user --strict-mcp-config --disable-slash-commands` stop project hooks, project MCP servers
-and project commands from running under `-p`. No bypass or skip-permission flag is ever passed.
+and project commands from running under `-p`.
 
 Cancellation is in-band: a stream-json `control_request` `interrupt`. The core escalates to SIGTERM/SIGKILL
 on the harness process group after its grace period. `--dangerously-skip-permissions` is passed only when the
@@ -18,7 +18,6 @@ call: logged-out config dir). Everything else under tests/fixtures/claude is han
 SDK message types.
 """
 import json
-import math
 import os
 import re
 import shutil
@@ -29,6 +28,7 @@ import uuid
 
 from . import base
 from .. import events
+from ..policy import Blocked
 
 BINARY = "claude"
 MIN_VERSION = "2.1.259"  # first version with --permission-prompts
@@ -39,7 +39,7 @@ MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]@+-]{0,127}")
 VERSION_RE = re.compile(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.]+)?)")
 SESSION_NS = uuid.UUID("5e1d4c1c-6b0e-4a54-9a0c-0f8f3b7a2c11")
 
-MAX_COUNT = 2 ** 63 - 1  # largest token counter accepted from a provider record (SQLite/JSON safe)
+MAX_COUNT = base.MAX_COUNT
 
 
 def _vocab(preferred, legacy):
@@ -48,7 +48,6 @@ def _vocab(preferred, legacy):
 
 
 UNKNOWN = _vocab("unknown", "other")
-POLICY_VIOLATION = _vocab("policy_violation", "policy")
 
 # SDKAssistantMessageError values (docs) -> normalized error classes.
 ERROR_FIELD_CLASS = {
@@ -113,61 +112,6 @@ def version_gate(version):
     return {"usable": True}
 
 
-def _is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
-
-
-def _iso(epoch):
-    """UTC timestamp, or None for anything gmtime cannot represent (inf, nan, huge, negative, non-number)."""
-    if not _is_num(epoch):
-        return None
-    try:
-        if not math.isfinite(epoch) or epoch < 0:
-            return None
-        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
-    except (OverflowError, OSError, ValueError):
-        return None
-
-
-def _iso_after(delay_ms):
-    if not _is_num(delay_ms):
-        return None
-    try:
-        return _iso(time.time() + delay_ms / 1000.0)
-    except (OverflowError, ValueError):
-        return None
-
-
-def _cost(v):
-    """Non-negative finite float cost from a provider record, or None for anything unusable (bool, str, nan/inf,
-    negative, or an int too large for a float: math.isfinite() raises OverflowError on those)."""
-    if not _is_num(v):
-        return None
-    try:
-        f = float(v)
-        return f if math.isfinite(f) and f >= 0 else None
-    except (OverflowError, ValueError):
-        return None
-
-
-def _count(usage, key, bad):
-    """Non-negative int token counter from a provider record. Absent -> 0; invalid (bool, str, nan/inf, negative,
-    beyond int64) -> 0 and the key is appended to `bad` so the caller can report it."""
-    v = usage.get(key)
-    if v is None:
-        return 0
-    if _is_num(v):
-        try:
-            if isinstance(v, float) and not math.isfinite(v):
-                raise OverflowError
-            if 0 <= v <= MAX_COUNT:
-                return int(v)
-        except (OverflowError, ValueError):
-            pass
-    bad.append(key)
-    return 0
-
-
 def user_message(text):
     return {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
 
@@ -195,7 +139,7 @@ class Adapter(base.Adapter):
         return {e: e for e in EFFORTS}
 
     def tool_restriction(self, access, permissions="role"):
-        return "enforced"
+        return "enforced" if permissions == "role" and access in ("read", "write") else "none"
 
     def tools_for(self, access):
         return WRITE_TOOLS if access == "write" else READ_TOOLS
@@ -215,8 +159,9 @@ class Adapter(base.Adapter):
         except (OSError, subprocess.SubprocessError):
             pass
         cfg = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+        p = os.path.join(cfg, ".credentials.json")
         try:
-            out["auth"] = "ok" if os.path.getsize(os.path.join(cfg, ".credentials.json")) > 0 else "missing"
+            out["auth"] = "ok" if os.path.isfile(p) and os.path.getsize(p) > 0 else "missing"
         except OSError:
             out["auth"] = "missing"
         out.update(version_gate(out["version"]))
@@ -224,6 +169,8 @@ class Adapter(base.Adapter):
 
     # ---- argv / env ---------------------------------------------------------------------------------------
     def argv_env(self, spec):
+        if spec.access not in ("read", "write"):
+            raise Blocked("claude adapter: unknown access %r" % (spec.access,))
         if spec.effort is not None and spec.effort not in self.harness_effort_map():
             raise ValueError("claude: unsupported effort %r" % (spec.effort,))
         if spec.model is not None and not MODEL_RE.fullmatch(spec.model):
@@ -243,7 +190,7 @@ class Adapter(base.Adapter):
             argv += ["--resume", spec.resume_id]
         else:
             argv += ["--session-id", self.new_session_uuid(spec)]
-        if getattr(spec, "permissions", "role") == "bypass":
+        if spec.permissions == "bypass":
             argv.append("--dangerously-skip-permissions")
         return argv, {}
 
@@ -255,15 +202,18 @@ class Adapter(base.Adapter):
         return str(uuid.uuid4())
 
     # ---- stdin writer (drive thread and cancel() thread share it) -----------------------------------------
-    def _send(self, proc, obj):
+    def _write_locked(self, proc, obj):
         data = json.dumps(obj, separators=(",", ":")) + "\n"
+        try:
+            proc.stdin.write(data)
+            proc.stdin.flush()
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def _send(self, proc, obj):
         with self._wlock:
-            try:
-                proc.stdin.write(data)
-                proc.stdin.flush()
-                return True
-            except (OSError, ValueError):
-                return False
+            return self._write_locked(proc, obj)
 
     def _close_stdin(self, proc):
         with self._wlock:
@@ -278,11 +228,15 @@ class Adapter(base.Adapter):
 
     # ---- event stream -------------------------------------------------------------------------------------
     def drive(self, proc, spec, emit, cancel_event):
-        if cancel_event.is_set():
-            self._close_stdin(proc)
-            return None
-        if not self._send(proc, user_message(spec.prompt)):
-            return None
+        with self._wlock:
+            if cancel_event.is_set():
+                try:
+                    proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
+                return None
+            if not self._write_locked(proc, user_message(spec.prompt)):
+                return None
         st = {"native": None, "started": False, "tools": {}, "err": None, "result": None}
         for line in proc.stdout:
             line = line.rstrip("\r\n")
@@ -322,7 +276,7 @@ class Adapter(base.Adapter):
             info = msg.get("rate_limit_info") or {}
             if info.get("status") == "rejected":
                 emit({"type": "error", "class": "rate_limit", "message": "rate limit reached",
-                      "retry_at": _iso(info.get("resetsAt"))})
+                      "retry_at": base.iso(info.get("resetsAt"))})
         elif t == "control_request":
             self.deny_permission(proc, msg, emit)
         elif t == "result":
@@ -333,7 +287,7 @@ class Adapter(base.Adapter):
         status = msg.get("error_status")
         emit({"type": "error", "class": classify(msg.get("error"), status if isinstance(status, int) else None, None),
               "message": "api retry %s/%s" % (msg.get("attempt"), msg.get("max_retries")),
-              "retry_at": _iso_after(msg.get("retry_delay_ms"))})
+              "retry_at": base.iso_after(msg.get("retry_delay_ms"))})
 
     def assistant(self, msg, emit, st):
         body = msg.get("message") or {}
@@ -347,8 +301,9 @@ class Adapter(base.Adapter):
                 emit({"type": "text", "text": b["text"]})
             elif b.get("type") == "tool_use":
                 name = str(b.get("name") or "tool")
-                if isinstance(b.get("id"), str):
-                    st["tools"][b["id"]] = name
+                tid = b.get("id")
+                if isinstance(tid, str):
+                    st["tools"][tid] = name
                 emit({"type": "tool", "name": name, "status": "started"})
         err = msg.get("error")
         if isinstance(err, str) and err and st["err"] is None:
@@ -360,7 +315,8 @@ class Adapter(base.Adapter):
         content = (msg.get("message") or {}).get("content")
         for b in content if isinstance(content, list) else []:
             if isinstance(b, dict) and b.get("type") == "tool_result":
-                name = st["tools"].get(b.get("tool_use_id"), "tool")
+                tid = b.get("tool_use_id")
+                name = st["tools"].pop(tid, "tool") if isinstance(tid, str) else "tool"
                 emit({"type": "tool", "name": name, "status": "error" if b.get("is_error") else "ok"})
 
     def deny_permission(self, proc, msg, emit):
@@ -378,12 +334,12 @@ class Adapter(base.Adapter):
         usage = msg.get("usage")
         if isinstance(usage, dict):
             bad = []
-            n_in, n_out = _count(usage, "input_tokens", bad), _count(usage, "output_tokens", bad)
-            cache = min(_count(usage, "cache_read_input_tokens", bad) + _count(usage, "cache_creation_input_tokens", bad),
-                        MAX_COUNT)
+            n_in, n_out = base.count(usage, "input_tokens", bad), base.count(usage, "output_tokens", bad)
+            cache = min(base.count(usage, "cache_read_input_tokens", bad)
+                        + base.count(usage, "cache_creation_input_tokens", bad), MAX_COUNT)
             cost = msg.get("total_cost_usd")
             if cost is not None:
-                cost = _cost(cost)
+                cost = base.cost(cost)
                 if cost is None:
                     bad.append("total_cost_usd")
             emit({"type": "usage", "input": n_in, "output": n_out, "cache": cache,
@@ -391,7 +347,8 @@ class Adapter(base.Adapter):
             if bad:
                 emit({"type": "error", "class": UNKNOWN, "retry_at": None,
                       "message": "malformed usage field(s) ignored: %s" % ", ".join(bad)})
-        text = msg.get("result") if isinstance(msg.get("result"), str) else None
+        raw_result = msg.get("result")
+        text = raw_result if isinstance(raw_result, str) and raw_result.strip() else None
         # subtype can be "success" while is_error is true (observed for a logged-out config): is_error decides.
         failed = bool(msg.get("is_error")) or msg.get("subtype") not in (None, "success")
         if failed and st["err"] is None:

@@ -1,5 +1,6 @@
 """Normalized worker events: one JSON object per line, monotonic seq, UTC timestamp."""
 import json
+import math
 import os
 import re
 import threading
@@ -56,8 +57,10 @@ def normalize(ev):
         for f in ("input", "output", "cache"):
             if not isinstance(out[f], int) or isinstance(out[f], bool):
                 raise ValueError("usage.%s must be an integer" % f)
-        if out["cost_usd"] is not None and not isinstance(out["cost_usd"], (int, float)):
-            raise ValueError("usage.cost_usd must be a number or null")
+        cost = out["cost_usd"]
+        if cost is not None:
+            if isinstance(cost, bool) or not isinstance(cost, (int, float)) or math.isnan(cost) or math.isinf(cost):
+                raise ValueError("usage.cost_usd must be a finite number or null")
     if t == "error":
         out["class"] = LEGACY_CLASSES.get(out["class"], out["class"]) if isinstance(out["class"], str) else out["class"]
         if out["class"] not in ERROR_CLASSES:
@@ -186,7 +189,12 @@ class EventWriter:
         with self.lock:
             self.seq += 1
             line = json.dumps(dict({"seq": self.seq, "ts": now()}, **ev), separators=(",", ":"))
-            os.write(self.fd, (line + "\n").encode("utf-8"))  # one write = one atomic append
+            data = memoryview((line + "\n").encode("utf-8"))
+            while data:
+                n = os.write(self.fd, data)
+                if n <= 0:
+                    raise OSError("short write to event journal")
+                data = data[n:]
             return self.seq
 
     def close(self):

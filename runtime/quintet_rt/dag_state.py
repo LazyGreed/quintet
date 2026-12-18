@@ -162,7 +162,15 @@ def snapshot(doc, tdir, label, cwd):
 def graph_gate(doc, tdir, command, sid=None, verdict=None):
     script = gates.find_script("check-graph.sh", project=doc["project"], quintet_root=doc["quintet_root"])
     ev_path = os.path.join(tdir, "evidence")
-    gates.emit_evidence([doc["streams"][k] for k in doc["order"]], verdict, ev_path)
+    evidence_streams = []
+    for k in doc["order"]:
+        s = doc["streams"][k]
+        direct = set(s["depends"]) | set(s["read_depends"])
+        va = s.get("verified_against") or {}
+        if any(dep not in direct for dep in va):
+            s = dict(s, verified_against={dep: ref for dep, ref in va.items() if dep in direct})
+        evidence_streams.append(s)
+    gates.emit_evidence(evidence_streams, verdict, ev_path)
     integration = doc["integration"] if command == "join" else None
     return gates.run_check_graph(
         script, command, os.path.join(tdir, "plan"), doc["base"]["ref"], ev_path, doc["repo"], stream_id=sid,
@@ -194,11 +202,13 @@ def _dependencies_verified(doc, stream):
 
 
 def verified_against_snapshot(doc, stream):
+    upstream = upstream_ids(doc, stream)
     va = {}
-    for up_id in stream["depends"] + stream["read_depends"]:
-        up = doc["streams"][up_id]
-        if up.get("ref"):
-            va[up_id] = up["ref"]
+    for up_id in doc["order"]:
+        if up_id in upstream:
+            up = doc["streams"][up_id]
+            if up.get("ref"):
+                va[up_id] = up["ref"]
     return va
 
 
@@ -213,13 +223,15 @@ def next_stage(doc, stream, scopes, auto_retry):
     status = stream["state"]
     retry = scopes.get(stream["id"], {})
     retry_ready = retry.get("state", "ready") == "ready"
-    if status in ("pending", "ready"):
+    if status == "pending":
         return "felix"
+    if status == "ready":
+        return "felix" if retry_ready else None
     if status == "felix_done":
         return "vera"
-    if status == "stale" and retry_ready:
+    if auto_retry and retry_ready and status == "stale":
         if stream.get("needs_felix") or not stream["verify"]:
-            return "felix" if auto_retry else None
+            return "felix"
         return "vera"
     if auto_retry and retry_ready and status in ("failed", "ownership_failed"):
         return "felix"
@@ -234,6 +246,8 @@ def _refresh_task_status(doc, scopes=None, auto_retry=False):
         if integration.get("status") == "FAIL":
             ledger = (scopes or {}).get("integration", {})
             doc["status"] = "failed" if ledger.get("state") == "ready" else "blocked"
+        elif integration.get("status") == "prepared" and integration.get("session_id"):
+            doc["status"] = "running"
         else:
             doc["status"] = {"PASS": "landed", "prepared": "awaiting_combined",
                              "assembling": "assembling"}.get(integration.get("status"), "verified")
@@ -243,6 +257,8 @@ def _refresh_task_status(doc, scopes=None, auto_retry=False):
         doc["status"] = "running"
     elif states & {"felix_awaiting_native", "vera_awaiting_native"}:
         doc["status"] = "awaiting_native"
+    elif "cancelled" in states and not (states & {"failed", "ownership_failed"}):
+        doc["status"] = "cancelled"
     elif states & {"blocked", "stale", "pending", "ready", "felix_done"}:
         doc["status"] = "blocked"
     else:
@@ -264,6 +280,14 @@ def summary_doc(doc, tstore, recovery_status=None):
     integration = doc.get("integration")
     if integration and "pending_verdict" in integration:
         integration = {key: value for key, value in integration.items() if key != "pending_verdict"}
+    ancestors = {}
+    for sid in doc["order"]:
+        s = doc["streams"][sid]
+        anc = set()
+        for up in s["depends"] + s["read_depends"]:
+            anc.add(up)
+            anc.update(ancestors[up])
+        ancestors[sid] = anc
     return {
         "task_id": doc["tid"],
         "mode": doc["mode"],
@@ -289,7 +313,7 @@ def summary_doc(doc, tstore, recovery_status=None):
                 "cleaned_up": doc["streams"][sid].get("cleaned_up", False),
                 "cleanup_error": doc["streams"][sid].get("cleanup_error"),
                 "last_error": doc["streams"][sid]["last_error"],
-                "blocked_by": [up for up in doc["order"] if up in upstream_ids(doc, doc["streams"][sid])
+                "blocked_by": [up for up in doc["order"] if up in ancestors[sid]
                                and doc["streams"][up]["state"] != "verified"],
                 "sessions": doc["streams"][sid]["sessions"],
             }

@@ -221,6 +221,7 @@ def wait_sessions(store, ids, any_mode=False, timeout=None, reconcile_fn=None):
 
             # Subscribe before re-checking to prevent missed wakeups.
             need_fallback_slice = False
+            registered_new = False
             for sid in pending:
                 if sid in conns:
                     continue
@@ -229,12 +230,14 @@ def wait_sessions(store, ids, any_mode=False, timeout=None, reconcile_fn=None):
                 if sock is not None:
                     conns[sid] = sock
                     sel.register(sock, selectors.EVENT_READ, data=sid)
+                    registered_new = True
                 else:
                     need_fallback_slice = True
 
-            _check_all()
-            if not pending or (any_mode and done):
-                return done, pending
+            if registered_new:
+                _check_all()
+                if not pending or (any_mode and done):
+                    return done, pending
 
             left = (end - time.monotonic()) if end is not None else None
             if left is not None and left <= 0:
@@ -258,16 +261,55 @@ def wait_sessions(store, ids, any_mode=False, timeout=None, reconcile_fn=None):
 def follow_events(store, sid, after, out, reconcile_fn=None):
     """Stream events from events.jsonl to out using AF_UNIX + selectors wakeups (no polling)."""
     seq = after
+    offset = 0
     ev_path = store.path(sid, "events.jsonl")
     sel = selectors.DefaultSelector()
     sock = None
 
-    def _flush_new():
+    def _emit_line(line):
         nonlocal seq
-        for e in events.read_events(ev_path, seq):
-            out.write(json.dumps(e, separators=(",", ":")) + "\n")
-            seq = e["seq"]
-        out.flush()
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            return False
+        if isinstance(ev, dict) and isinstance(ev.get("seq"), int) and ev["seq"] > seq:
+            out.write(json.dumps(ev, separators=(",", ":")) + "\n")
+            seq = ev["seq"]
+            return True
+        return False
+
+    def _flush_new(final=False):
+        nonlocal offset
+        try:
+            with open(ev_path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                if size < offset:
+                    offset = 0
+                if size == offset:
+                    return False
+                f.seek(offset)
+                chunk = f.read()
+        except FileNotFoundError:
+            return False
+        emitted = False
+        last_nl = chunk.rfind(b"\n")
+        if last_nl >= 0:
+            complete = chunk[:last_nl + 1]
+            offset += len(complete)
+            for line in complete.splitlines():
+                if _emit_line(line):
+                    emitted = True
+            tail = chunk[last_nl + 1:]
+        else:
+            tail = chunk
+        if final and tail.strip():
+            if _emit_line(tail):
+                offset += len(tail)
+                emitted = True
+        if emitted:
+            out.flush()
+        return emitted
 
     def _drop_sock():
         nonlocal sock
@@ -289,8 +331,7 @@ def follow_events(store, sid, after, out, reconcile_fn=None):
                 reconcile_fn(store, sid)
             meta = store.read(sid)
             if meta["status"] in events.TERMINAL:
-                _flush_new()
-                if not events.read_events(ev_path, seq):
+                if not _flush_new(final=True):
                     return 0
                 continue
             if sock is None:

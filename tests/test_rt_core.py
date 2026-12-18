@@ -630,10 +630,12 @@ class SessionTests(Base):
                 if marker.encode() in cmd:
                     seen.append(p)
         self.assertEqual(seen, [])
-        cmdline = open("/proc/%d/cmdline" % child, "rb").read()
+        with open("/proc/%d/cmdline" % child, "rb") as fh:
+            cmdline = fh.read()
         self.assertNotIn(b"bwrap", cmdline)
         self.assertNotIn(b"--dangerously-skip-permissions", cmdline)
-        prompt = open(os.path.join(self.state, "sessions", sid, "prompt.txt")).read()
+        with open(os.path.join(self.state, "sessions", sid, "prompt.txt")) as fh:
+            prompt = fh.read()
         self.assertIn(marker, prompt)
         self.assertIn("Role: vera", prompt)
         self.assertIn("read-only", prompt)
@@ -697,13 +699,15 @@ class PolicyTests(Base):
         acct = os.path.join(self.tmp, "acct")
         os.makedirs(acct)
         secret_path = os.path.join(acct, "auth.json")
-        open(secret_path, "w").write('{"token": "ACCOUNT-SECRET-VALUE"}')
+        with open(secret_path, "w") as fh:
+            fh.write('{"token": "ACCOUNT-SECRET-VALUE"}')
         self.allow_accounts(acct)
         self.write_config("claude", {"felix": {"harness": "codex", "account": acct}})
         os.environ["SECRET_TOKEN"] = "AMBIENT-SECRET-VALUE"
         wt = self.wt()
         marker = os.path.join(wt, "visible.txt")
-        open(marker, "w").write("visible-marker")
+        with open(marker, "w") as fh:
+            fh.write("visible-marker")
         sid = self.run_to_end("felix", "@fake env HOME\n@fake env SECRET_TOKEN\n@fake env QUINTET_FAKE_HOME\n"
                                        "@fake read %s\n@fake read %s" % (secret_path, marker), wt)
         self.assertEqual(self.meta(sid)["status"], "completed", self.evs(sid))
@@ -715,7 +719,8 @@ class PolicyTests(Base):
         self.assertIn("[REDACTED]", t)
         self.assertIn("visible-marker", t)
         self.assertFalse(os.path.isdir(os.path.join(self.state, "sessions", sid, "home")))
-        raw = open(os.path.join(self.state, "sessions", sid, "events.jsonl")).read()
+        with open(os.path.join(self.state, "sessions", sid, "events.jsonl")) as fh:
+            raw = fh.read()
         self.assertNotIn("ACCOUNT-SECRET-VALUE", raw)
 
     def test_harness_stderr_is_redacted_before_the_log(self):
@@ -727,7 +732,8 @@ class PolicyTests(Base):
         os.write(w, ("before " + secret + " after\n").encode())
         os.close(w)
         thread.join(2)
-        logged = open(path).read()
+        with open(path) as fh:
+            logged = fh.read()
         self.assertNotIn(secret, logged)
         self.assertIn("[REDACTED]", logged)
 
@@ -780,6 +786,55 @@ class PolicyTests(Base):
         with mock.patch.dict(os.environ, {"QUINTET_STATE_DIR": os.path.join(self.tmp, "wt", "st")}):
             code, data = self.rt("dispatch", "vera", "--cwd", self.cwd(), "--brief", self.brief("x"))
         self.assertEqual(code, 3, data)
+
+    def test_credential_values_redacts_token_shaped_and_skips_benign_metadata(self):
+        acct = os.path.join(self.tmp, "acct-meta")
+        os.makedirs(acct)
+        with open(os.path.join(acct, "auth.json"), "w") as fh:
+            json.dump({
+                "own": "TOKEN_OWN",
+                "provider": "anthropic",
+                "scope": "user:inference",
+                "expires": "2026-12-18T14:22:34Z",
+                "url": "https://api.example.com/v1/TOKEN_OWN",
+                "path": "/home/user/.config/TOKEN_OWN",
+            }, fh)
+        cred = types.SimpleNamespace(env_var="TEST_ACCT", default_dir=None, files=("auth.json",), api_env=())
+        vals = policy.credential_values(cred, env={}, account=acct)
+        self.assertIn("TOKEN_OWN", vals)
+        for benign in ("anthropic", "user:inference", "2026-12-18T14:22:34Z",
+                       "https://api.example.com/v1/TOKEN_OWN", "/home/user/.config/TOKEN_OWN"):
+            self.assertNotIn(benign, vals)
+
+    def test_owned_overlap_rejects_traversal_and_control_chars_and_disjoint_globs(self):
+        for bad in ("../a.py", "src/../a.py", "src/a\x00.py", "src/a\n.py", "src/a\x7f.py"):
+            with self.assertRaises(ValueError):
+                policy.owned_overlap(bad, "src/a.py")
+        self.assertFalse(policy.owned_overlap("src/*.py", "src/*.js"))
+        self.assertFalse(policy.owned_overlap("src/a/**", "src/b/**"))
+        self.assertTrue(policy.owned_overlap("src/*.py", "src/app.py"))
+
+    def test_gates_normalize_pattern_rejects_control_chars(self):
+        from quintet_rt import gates
+        for bad in ("src/a\x00.py", "src/a\n.py", "src/a\x1f.py", "src/a\x7f.py"):
+            with self.assertRaises(ValueError):
+                gates.normalize_pattern(bad)
+
+    def test_recovery_status_missing_scope_returns_empty_scopes(self):
+        from quintet_rt import recovery
+        tstore = recovery.TaskStore(os.path.join(self.tmp, "tstore"), project=self.project)
+        self.assertEqual(tstore.recovery_status(scope="missing")["scopes"], {})
+        tstore._recovery_status = {"limit": 3, "stagnation_limit": 2,
+                                   "scopes": {"a": {"state": "ready"}}, "initialized": True}
+        self.assertEqual(tstore.recovery_status(scope="missing", reuse=True)["scopes"], {})
+        self.assertEqual(tstore.recovery_status(scope="a", reuse=True)["scopes"], {"a": {"state": "ready"}})
+
+    def test_events_normalize_rejects_bool_and_nonfinite_cost_usd(self):
+        for bad in (True, False, float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                events.normalize({"type": "usage", "input": 1, "output": 2, "cost_usd": bad})
+        self.assertEqual(events.normalize({"type": "usage", "input": 1, "output": 2, "cost_usd": 0.25})["cost_usd"], 0.25)
+        self.assertIsNone(events.normalize({"type": "usage", "input": 1, "output": 2, "cost_usd": None})["cost_usd"])
 
 
 class BlockedTests(Base):

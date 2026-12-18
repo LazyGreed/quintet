@@ -3,6 +3,7 @@ import calendar
 import contextlib
 import json
 import os
+import threading
 import time
 
 from . import events, policy, state
@@ -10,6 +11,7 @@ from .policy import Blocked
 from .supervisor_process import supervisor_alive
 
 ACTIVE_GRACE = 30  # seconds an unregistered session or claim still counts as active
+_HELD_GUARDS = threading.local()
 
 
 def _claims_dir(common):
@@ -54,24 +56,61 @@ def _worktree_lease(common, cwd, sid):
         raise Blocked("cannot acquire worktree lease in %s: %s" % (d, e))
 
 
-def _hold_write_leases(stack, store, sid, common, cwd, role, stream):
-    fds = [store.lease("cwd-" + state.digest(os.path.realpath(cwd)), sid)]
-    stack.callback(os.close, fds[-1])
-    fds.append(_worktree_lease(common, cwd, sid))
-    stack.callback(os.close, fds[-1])
+def _lease_held_by_other(err, sid):
+    """Return True when a Blocked lease error proves a different named session holds the exclusive flock."""
+    marker = " is held by live session "
+    msg = str(err)
+    if marker not in msg:
+        return False
+    holder = msg.rsplit(marker, 1)[1].strip()
+    return bool(holder) and holder != sid and holder != "unknown"
+
+
+def _hold_write_leases(stack, store, sid, common, cwd, role, stream, *, ignore_other_holder=False):
+    def take(fn):
+        try:
+            fd = fn()
+        except Blocked as e:
+            if ignore_other_holder and _lease_held_by_other(e, sid):
+                return None
+            raise
+        stack.callback(os.close, fd)
+        return fd
+
+    acquirers = [
+        lambda: store.lease("cwd-" + state.digest(os.path.realpath(cwd)), sid),
+        lambda: _worktree_lease(common, cwd, sid),
+    ]
     if stream:
-        fds.append(store.lease("stream-%s-%s" % (role, state.digest(stream)), sid))
-        stack.callback(os.close, fds[-1])
+        acquirers.append(lambda: store.lease("stream-%s-%s" % (role, state.digest(stream)), sid))
+    fds = []
+    for fn in acquirers:
+        fd = take(fn)
+        if fd is not None:
+            fds.append(fd)
     return fds
 
 
+@contextlib.contextmanager
 def claim_guard(common):
     """Serialize writer dispatch and terminal publication across all state dirs for one repository."""
+    key = os.path.realpath(common)
+    held = getattr(_HELD_GUARDS, "paths", None)
+    if held is None:
+        held = _HELD_GUARDS.paths = set()
+    if key in held:
+        yield None
+        return
     try:
         os.makedirs(_claims_dir(common), mode=0o700, exist_ok=True)
     except OSError as e:
         raise Blocked("cannot record ownership claims in %s: %s" % (_claims_dir(common), e))
-    return state.file_guard(os.path.join(_claims_dir(common), "dispatch.guard"))
+    with state.file_guard(os.path.join(_claims_dir(common), "dispatch.guard")) as fd:
+        held.add(key)
+        try:
+            yield fd
+        finally:
+            held.discard(key)
 
 
 def _read_json(path):
@@ -151,8 +190,15 @@ def _owned_conflict(sid, owned, common, *, read_json, reconcile_one):
                 raise Blocked("cannot verify the worktree for ownership claim %s" % path)
         if cwd is not None:
             # Even an unregistered harness can inherit the worktree lease.
-            fd = _worktree_lease(common, cwd, other)
-            os.close(fd)
+            # When the claimed session is already terminal, a different live writer holding the worktree lease
+            # proves `other` does not hold it, so do not false-block on the disjoint active writer.
+            try:
+                fd = _worktree_lease(common, cwd, other)
+            except Blocked as e:
+                if not (m is not None and m["status"] in events.TERMINAL and _lease_held_by_other(e, other)):
+                    raise
+            else:
+                os.close(fd)
         release_claim(common, other)
 
 
@@ -165,6 +211,8 @@ def release_for_publication(meta, lease_fds):
         for fd in lease_fds:
             os.close(fd)
         yield
+        if git:
+            release_claim(git["common"], meta["id"])
 
 
 def _age(iso):

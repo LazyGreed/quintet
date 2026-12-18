@@ -1,7 +1,7 @@
 """Replay of durable task intents and collection of terminated sessions."""
 import os
 
-from . import dag_completion, dag_integration, dag_schedule, dag_state, events, policy, supervisor, worktrees
+from . import dag_completion, dag_integration, dag_schedule, dag_state, events, policy, supervisor
 
 
 def reconcile_task(store, doc, tstore, cfg=None, continue_dispatch=False, *, check_checkout):
@@ -57,18 +57,24 @@ def _recheck_stream_checkouts(doc, tstore):
         if s.get("cleaned_up") or s["state"] not in ("verified", "felix_done", "stale") or s.get("needs_felix"):
             continue
         try:
-            if doc["mode"] == "fast":
-                dag_state.bound_stream_checkout(doc, s)
-            else:
-                info = worktrees.check_stream_worktree(s["worktree"], doc["base"], s["branch"], check_status=True)
-                if not info["clean"] or info["ref"] != s["ref"]:
-                    raise RuntimeError("stream %s worktree changed (expected %s, current %s)" % (
-                        s["id"], s["ref"], info["ref"]))
+            dag_state.bound_stream_checkout(doc, s)
         except (RuntimeError, ValueError, OSError, policy.Blocked) as exc:
             detail = str(exc)
             with tstore.publish(doc) as outcome:
                 s.update(state="stale", evidence_status="FAIL", needs_felix=True, last_error=detail)
                 outcome.record_failure(s["id"], detail, ["stale_checkout"], ref=s["ref"], base_sha=doc["base"]["sha"])
+
+
+def read_terminal_session(store, sess_id):
+    """Return (status, result_text) if sess_id is terminal (verifying events.jsonl), else (None, None)."""
+    meta = store.read(sess_id)
+    if meta["status"] not in events.TERMINAL:
+        return None, None
+    evs = events.read_events(store.path(sess_id, "events.jsonl"))
+    fin = evs[-1] if evs and evs[-1]["type"] == "session.finished" else None
+    status = meta["status"] if fin and fin["status"] == meta["status"] else "crashed"
+    rtext = (fin["result_text"] or "") if fin else ""
+    return status, rtext
 
 
 def _reconcile_active_sessions(store, doc, tstore):
@@ -85,13 +91,9 @@ def _reconcile_active_sessions(store, doc, tstore):
             )
             continue
         supervisor.reconcile_one(store, sess_id)
-        meta = store.read(sess_id)
-        if meta["status"] not in events.TERMINAL:
+        status, rtext = read_terminal_session(store, sess_id)
+        if status is None:
             continue
-        evs = events.read_events(store.path(sess_id, "events.jsonl"))
-        fin = evs[-1] if evs and evs[-1]["type"] == "session.finished" else None
-        status = meta["status"] if fin and fin["status"] == meta["status"] else "crashed"
-        rtext = fin["result_text"] if fin else ""
         with tstore.publish(doc) as outcome:
             s["active_session"] = None
             if act["stage"] == "felix":

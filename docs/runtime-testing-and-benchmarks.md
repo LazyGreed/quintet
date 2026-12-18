@@ -347,22 +347,23 @@ pass prints `PASS (fake: no live evidence)`.
 - N repeats per path alternate runtime and direct (R D, D R, R D) to spread drift.
   The first pair is a cold start and is included unless `--warmup K` adds K leading
   pairs that are recorded but excluded from the statistics.
-- The direct arm gets the same environment allowlist as the runtime
-  (`policy.ENV_ALLOW`), `QUINTET_WORKER=1`, and a temporary `HOME` plus harness
-  config directory holding only a copy of `auth.json`, deleted after each run. It
-  reads no real settings and writes no session files into the real `~/.pi/agent`.
-- The runtime arm is sandboxed (`bwrap`: read-only filesystem for this role, masked
-  `HOME`, namespaces) and supervised. The direct arm is not sandboxed and has no
-  supervisor. The runtime arm also pays for composing the prompt, writing state
-  files and normalizing events. The direct arm reuses the runtime's composed
-  `prompt.txt`. If none exists, the pair fails (no fallback to the raw brief).
+- The direct arm uses the runtime's host environment policy
+  (`policy.clean_env`), inheriting the operator's host environment and native Pi
+  configuration while setting `QUINTET_WORKER=1`, `QUINTET_SESSION_DIR=1`,
+  `PI_OFFLINE=1`, and `PI_SKIP_VERSION_CHECK=1`.
+- Both arms use trusted-host execution under the operator's account. The runtime
+  arm runs the harness through a detached supervisor with harness read-only flags,
+  prompt composition, state files, and event normalization. The direct arm runs the
+  harness directly without a supervisor. The direct arm reuses the runtime's
+  composed `prompt.txt`. If none exists, the pair fails (no fallback to the raw
+  brief).
 
 ### Columns
 
 | Column | Meaning |
 | --- | --- |
-| `latency_s` | Wall time from just before `dispatch` or `Popen` to the observed terminal state. For the runtime this includes starting the CLI, the sandbox and the supervisor. |
-| Runtime CPU and RSS | Supervisor (self), tree (everything below the supervisor: `bwrap` and the harness) and CLI (the `quintet-rt dispatch` process, as an `RUSAGE_CHILDREN` delta). |
+| `latency_s` | Wall time from just before `dispatch` or `Popen` to the observed terminal state. For the runtime this includes starting the CLI and the supervisor. |
+| Runtime CPU and RSS | Supervisor (self), tree (everything below the supervisor: the harness and its children) and CLI (the `quintet-rt dispatch` process, as an `RUSAGE_CHILDREN` delta). |
 | Direct CPU and RSS | Tree: the harness and its children. The exact `wait4` CPU is also reported. |
 | events | Normalized events for the runtime, raw protocol lines for the direct run. These are not the same thing. The runtime's raw log line count is shown for comparison. |
 | tokens | Input plus output from usage events or message usage. |

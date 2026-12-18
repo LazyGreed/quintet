@@ -78,7 +78,11 @@ Observed on 2026-12-02 from GitHub Actions job `test`. These runs do not include
 
 ## Observed results
 
-The table records historical runs before trusted host execution.
+The table records historical baseline runs on `main` before trusted host execution
+(254 runtime unit tests on 2026-11-30 at `23f0f6d`). Current `personal` branch
+revisions run trusted-host execution with expanded `test_rt_*.py` coverage; re-run
+the suite locally to observe current counts rather than treating the historical
+baseline below as current totals.
 
 | Check | Result | Date | Where |
 | --- | --- | --- | --- |

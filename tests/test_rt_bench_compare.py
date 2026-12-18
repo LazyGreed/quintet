@@ -131,7 +131,7 @@ class QualificationOfflineTests(unittest.TestCase):
              mock.patch.object(bench.matched, "pi_usage", return_value={}):
             rows = bench.run_trial(self.root, {"version": "test"}, "group/free", "low", 1, self.root / "trial", Budget())
         self.assertEqual(calls, ["route benchmark direct", "route benchmark native coordinator",
-                                 "route benchmark routed coordinator"])
+                                 "route benchmark routed coordinator", "route benchmark routed worker"])
         self.assertEqual([row["role"] for row in rows], ["direct", "coordinator", "worker", "coordinator", "worker"])
         self.assertIn("one entry per Pi session", Path(bench.__file__).read_text(encoding="utf-8"))
 

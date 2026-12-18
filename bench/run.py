@@ -91,19 +91,23 @@ class Sampler(threading.Thread):
         threading.Thread.__init__(self)
         self.daemon = True
         self.root, self.period, self.stop_ev = root, period, threading.Event()
-        self.self_cpu = self.self_rss = self.tree_rss = 0
+        self.self_cpu = self.self_rss = self.tree_rss = self.total_rss = 0
         self.tree_cpu = {}
 
     def run(self):
         while True:
             table = read_proc()
+            self_rss_now = 0
             if self.root in table:
                 _, cpu, rss = table[self.root]
                 self.self_cpu, self.self_rss = max(self.self_cpu, cpu), max(self.self_rss, rss)
+                self_rss_now = rss
             kids = descendants(table, self.root)
             for p in kids:
                 self.tree_cpu[p] = max(self.tree_cpu.get(p, 0), table[p][1])
-            self.tree_rss = max(self.tree_rss, sum(table[p][2] for p in kids))
+            kids_rss_now = sum(table[p][2] for p in kids)
+            self.tree_rss = max(self.tree_rss, kids_rss_now)
+            self.total_rss = max(self.total_rss, self_rss_now + kids_rss_now)
             if self.stop_ev.is_set():
                 return
             time.sleep(self.period)
@@ -112,7 +116,8 @@ class Sampler(threading.Thread):
         self.stop_ev.set()
         self.join(5)
         return {"self_cpu_s": self.self_cpu / float(TICK), "self_rss_mb": self.self_rss * PAGE / 1048576.0,
-                "tree_cpu_s": sum(self.tree_cpu.values()) / float(TICK), "tree_rss_mb": self.tree_rss * PAGE / 1048576.0}
+                "tree_cpu_s": sum(self.tree_cpu.values()) / float(TICK), "tree_rss_mb": self.tree_rss * PAGE / 1048576.0,
+                "total_rss_mb": self.total_rss * PAGE / 1048576.0}
 
 
 def rusage_children():
@@ -127,7 +132,7 @@ def tokens_of(evs):
 
 
 def run_runtime(sbx, project, cwd, brief, fake, timeout):
-    t0 = time.monotonic()
+    t0_ns = time.monotonic_ns()
     c0 = rusage_children()
     rc, p = sbx.dispatch(project, "vera", cwd, brief, timeout=timeout, what="bench runtime")
     cli_cpu = rusage_children() - c0
@@ -137,8 +142,11 @@ def run_runtime(sbx, project, cwd, brief, fake, timeout):
         return {"mode": "runtime", "status": "FAIL", "detail": "dispatch exit %s: %s" % (rc, json.dumps(p)[:300])}
     sid = p["session"]
     sampler, meta = None, None
+    from quintet_rt import notify, state
+    store = state.Store(sbx.state)
+    deadline_ns = t0_ns + int((timeout + 30) * 1e9)
     try:
-        while time.monotonic() - t0 < timeout + 30:
+        while time.monotonic_ns() < deadline_ns:
             meta = sbx.meta(sid)
             sup = (meta.get("supervisor") or {}).get("pid")
             if sampler is None and sup and meta["status"] not in TERMINAL:
@@ -146,10 +154,18 @@ def run_runtime(sbx, project, cwd, brief, fake, timeout):
                 sampler.start()
             if meta["status"] in TERMINAL:
                 break
-            time.sleep(0.05)
+            if sampler is not None:
+                rem = max(0.0, (deadline_ns - time.monotonic_ns()) / 1e9)
+                done, _ = notify.wait_sessions(store, [sid], timeout=rem)
+                if done:
+                    break
+            else:
+                time.sleep(0.005)
     finally:
-        s = sampler.finish() if sampler else {"self_cpu_s": None, "self_rss_mb": None, "tree_cpu_s": None, "tree_rss_mb": None}
-    latency = time.monotonic() - t0
+        s = sampler.finish() if sampler else {
+            "self_cpu_s": None, "self_rss_mb": None, "tree_cpu_s": None, "tree_rss_mb": None, "total_rss_mb": None,
+        }
+    latency = (time.monotonic_ns() - t0_ns) / 1e9
     meta, evs = sbx.meta(sid), sbx.events(sid)
     raw = sbx.raw_text(sid)
     cause = C.blocked_cause(evs)
@@ -223,18 +239,18 @@ def _pump(proc, msgs, q):
 def _run_direct(sbx, cwd, argv, env, msgs, fake, timeout):
     sbx.budget.take("bench direct")
     c0 = rusage_children()
-    t0 = time.monotonic()
+    t0_ns = time.monotonic_ns()
     proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, universal_newlines=True, bufsize=1, start_new_session=True)
     sampler = Sampler(proc.pid)
     sampler.start()
     lines, usage, interventions, err, done, timed_out = 0, [], 0, None, False, False
-    deadline = t0 + timeout
+    deadline_ns = t0_ns + int(timeout * 1e9)
     q = queue.Queue()
     try:
         _pump(proc, msgs, q)
         while True:
-            left = deadline - time.monotonic()
+            left = (deadline_ns - time.monotonic_ns()) / 1e9
             if left <= 0:
                 timed_out = True
                 break
@@ -282,7 +298,7 @@ def _run_direct(sbx, cwd, argv, env, msgs, fake, timeout):
                 proc.wait()
         finally:
             s = sampler.finish()
-    latency = time.monotonic() - t0
+    latency = (time.monotonic_ns() - t0_ns) / 1e9
     exact_cpu = rusage_children() - c0
     cause = None
     if err:
@@ -295,7 +311,7 @@ def _run_direct(sbx, cwd, argv, env, msgs, fake, timeout):
     return {"mode": "direct", "status": "BLOCKED" if cause else ("PASS" if ok else "FAIL"),
             "detail": cause or ("" if ok else detail),
             "latency_s": latency, "tree_cpu_s": s["self_cpu_s"] + s["tree_cpu_s"], "tree_cpu_exact_s": exact_cpu,
-            "tree_rss_mb": s["self_rss_mb"] + s["tree_rss_mb"], "events": lines,
+            "tree_rss_mb": s["total_rss_mb"], "events": lines,
             "tokens": sum(usage) if usage else None, "interventions": interventions + (0 if ok else 1)}
 
 

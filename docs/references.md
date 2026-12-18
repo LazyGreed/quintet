@@ -30,7 +30,7 @@ to trace where a feature or rule came from.
   before the shared installer. The [historical v2 revision][v2] contains the
   original graph-aware contract. Both workflows now use the same profiles and
   approval boundaries.
-- Kanade's supplied *Quintet Graph-Aware Coordination: Final Proposal*,
+- Supplied *Quintet Graph-Aware Coordination: Final Proposal*,
   revision v3 targeting the baseline revision recorded in
   [Status and evidence](status.md#workflow-benchmark-baseline-revision), informed the v2 readiness, invalidation,
   and join rules. The proposal's revision number is independent of the

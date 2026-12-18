@@ -9,15 +9,23 @@ import sys
 user_settings, project_settings, listing, *pins = sys.argv[1:]
 # Match JavaScript String.trim() in Pi and pi-subagents.
 js_whitespace = '\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
-resolved = {}
+resolved = {'user': {}, 'project': {}}
+section = None
 source = None
 for line in listing.splitlines():
-    if line.startswith('    ') and source is not None:
-        resolved[source] = Path(line[4:])
-    elif line.startswith('  '):
+    stripped = line.strip()
+    if stripped == 'User packages:':
+        section, source = 'user', None
+    elif stripped == 'Project packages:':
+        section, source = 'project', None
+    elif line.startswith('    ') and source is not None and section is not None:
+        resolved[section][source] = Path(line[4:])
+    elif line.startswith('  ') and section is not None:
         source = re.sub(r' \(filtered\)$', '', line[2:])
     else:
         source = None
+        if stripped.endswith(':'):
+            section = None
 
 
 def read_json(path):
@@ -45,22 +53,26 @@ def check_subagent_fallback():
     effective, source = 'none', paths[0]  # The installer creates this default when absent.
     for path in paths:
         try:
-            config = json.loads(path.read_text(encoding='utf-8'), parse_constant=reject_json_constant)
+            config = json.loads(path.read_text(encoding='utf-8-sig'), parse_constant=reject_json_constant)
         except FileNotFoundError:
             if path.is_symlink():
                 raise ValueError(f'cannot read Pi subagent settings from {path}. Repair the link before retrying.')
             continue
         except (OSError, ValueError) as error:
             raise ValueError(f'cannot read Pi subagent settings from {path}. Repair the file before retrying. {error}') from error
-        value = config.get('fallbackSubagent') if isinstance(config, dict) else None
-        if isinstance(value, str):
-            value = value.strip(js_whitespace).lower()
+        if not isinstance(config, dict):
+            raise ValueError(f'expected a JSON object in {path}')
+        if 'fallbackSubagent' not in config:
+            if path == paths[0]:
+                effective, source = None, path
+            continue
+        value = config['fallbackSubagent']
         if value is False:
             effective, source = 'none', path
-        elif isinstance(value, str) and value:
-            effective, source = value, path
-        elif path == paths[0]:
-            effective, source = None, path
+        elif isinstance(value, str) and value.strip(js_whitespace):
+            effective, source = value.strip(js_whitespace).lower(), path
+        else:
+            raise ValueError(f'invalid fallbackSubagent in {path}: expected "none" or false')
     if effective != 'none':
         raise ValueError(f'set "fallbackSubagent": "none" in {source} before retrying. Pi must reject unresolved worker names.')
 
@@ -80,8 +92,8 @@ def registrations(filename, user):
         if not isinstance(source, str) or not source or '\n' in source or '\r' in source:
             raise ValueError(f'invalid package source in {path}')
         npm_name, npm_version = parse_npm_spec(source[4:]) if source.startswith('npm:') else (None, None)
-        installed = resolved.get(source) if user else None
-        if npm_name and not user:
+        installed = resolved['user' if user else 'project'].get(source)
+        if npm_name and not user and installed is None:
             installed = path.parent / 'npm' / 'node_modules' / npm_name
         elif npm_name is None and not installed and not re.match(r'^(git:|https?://|ssh://)', source):
             installed = path.parent / os.path.expanduser(source)

@@ -176,6 +176,11 @@ class CommonArgvMixin:
     def test_tool_restriction_is_enforced_and_no_signal_cancel_needed(self):
         self.assertEqual(self.a.tool_restriction("read"), "enforced")
         self.assertEqual(self.a.tool_restriction("write"), "enforced")
+        self.assertEqual(self.a.tool_restriction("read", "bypass"), "none")
+        self.assertEqual(self.a.tool_restriction("write", "bypass"), "none")
+        self.assertEqual(self.a.tool_restriction("admin", "role"), "none")
+        with self.assertRaisesRegex(policy.Blocked, "unknown access"):
+            self.a.argv_env(spec(access="admin"))
         self.assertTrue(self.a.capabilities()["interrupt"])
         for k in ("resume", "steer", "interrupt", "usage", "structured_errors", "min_version"):
             self.assertIn(k, self.a.capabilities())
@@ -528,6 +533,22 @@ class PiEventTests(unittest.TestCase):
         proc = FakeProc(fixture("pi", "success.synthetic.jsonl"))
         self.assertIsNone(self.a.drive(proc, spec(), Emit(), ev))
         self.assertEqual(proc.stdin.writes, [])
+
+    def test_extension_ui_request_handled_while_awaiting_resume(self):
+        proc, em, res = drive_lines(self.a, [
+            {"type": "extension_ui_request", "id": "ui-resume-1", "method": "confirm", "title": "Allow?"},
+            {"type": "response", "id": pi.STATE_ID, "success": True, "data": {"sessionId": "native-9"}},
+            {"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
+                                                "content": [{"type": "text", "text": "resumed ok"}]}},
+            {"type": "agent_settled"},
+        ], sp=spec(resume_id="native-9"))
+        self.assertEqual(res, {"status": "completed", "result_text": "resumed ok", "native_session_id": "native-9"})
+        sent = proc.stdin.records()
+        types = [r["type"] for r in sent]
+        self.assertIn("extension_ui_response", types)
+        self.assertLess(types.index("extension_ui_response"), types.index("prompt"))
+        ui_resp = next(r for r in sent if r["type"] == "extension_ui_response")
+        self.assertEqual(ui_resp, {"type": "extension_ui_response", "id": "ui-resume-1", "cancelled": True})
 
 
 def lines(*records):

@@ -183,14 +183,26 @@ if [[ "$tui_mode" == on ]] || [[ "$tui_mode" == auto && "$explicit_args" == 0 ]]
 fi
 [[ "$scope" == global || "$scope" == project ]] || { echo 'Invalid scope' >&2; exit 2; }
 # A coordinator choice without --harness selects that harness alone.
-if [[ "$harness_set" == 0 && -n "$rt_h_main" ]]; then harness="$rt_h_main"; fi
+if ((!refresh)) && [[ "$harness_set" == 0 && -n "$rt_h_main" ]]; then harness="$rt_h_main"; fi
 IFS=',' read -r -a _harness_list <<< "$harness"
+if ((${#_harness_list[@]} == 0)) || [[ "$harness" == *, ]]; then
+  echo "Invalid harness: $harness" >&2
+  exit 2
+fi
 for _h in "${_harness_list[@]}"; do
   case "$_h" in
     pi|claude|antigravity|agy|codex) ;;
     *) echo "Invalid harness: $_h" >&2; exit 2 ;;
   esac
 done
+if [[ -n "${PI_CODING_AGENT_DIR-}" && "$PI_CODING_AGENT_DIR" =~ [[:cntrl:]] ]]; then
+  echo 'Invalid PI_CODING_AGENT_DIR: control characters are not allowed.' >&2
+  exit 2
+fi
+if [[ -n "${CODEX_HOME-}" && "$CODEX_HOME" =~ [[:cntrl:]] ]]; then
+  echo 'Invalid CODEX_HOME: control characters are not allowed.' >&2
+  exit 2
+fi
 if [[ "$scope" == global && -n "$target" ]]; then echo '--target only applies to project installs' >&2; exit 2; fi
 if [[ "$scope" == project ]]; then
   target="${target:-$PWD}"
@@ -225,6 +237,17 @@ rule_backup_saved=''
 pi_packages=('npm:@tintinweb/pi-subagents@0.26.3' 'npm:pi-web-access@0.48.0')
 pi_agent_dir=''
 pi_settings_backup=''
+cleanup_paths=()
+track_temp() {
+  cleanup_paths+=("$@")
+}
+cleanup_temps() {
+  if ((${#cleanup_paths[@]})); then
+    rm -rf -- "${cleanup_paths[@]}" 2>/dev/null || true
+    cleanup_paths=()
+  fi
+}
+trap 'cleanup_temps' EXIT
 note_rollback() {
   rb_op+=("$1")
   rb_a+=("$2")
@@ -253,7 +276,7 @@ mkparent() {
   fi
 }
 rollback_this_run() {
-  local i status=0
+  local i status=0 _rb_tmp=''
   ((${#rb_op[@]})) || return 0
   for ((i=${#rb_op[@]}-1; i>=0; i--)); do
     case "${rb_op[i]}" in
@@ -266,8 +289,16 @@ rollback_this_run() {
         fi
         ;;
       replace)
-        # cp -p keeps a symlink in place; mv would replace the link with a regular file.
-        cp -p -- "${rb_b[i]}" "${rb_a[i]}" && rm -f -- "${rb_b[i]}" || status=1
+        if [[ -L "${rb_a[i]}" ]]; then
+          status=1
+        elif _rb_tmp="$(mktemp "$(dirname -- "${rb_a[i]}")/.quintet-rb.XXXXXX")" &&
+             cp -p -- "${rb_b[i]}" "$_rb_tmp" &&
+             mv -f -- "$_rb_tmp" "${rb_a[i]}"; then
+          rm -f -- "${rb_b[i]}" || status=1
+        else
+          [[ -z "${_rb_tmp:-}" ]] || rm -f -- "$_rb_tmp"
+          status=1
+        fi
         ;;
       move)
         rename_only "${rb_b[i]}" "${rb_a[i]}" || status=1
@@ -285,13 +316,14 @@ rollback_this_run() {
 }
 abort_install() {
   local status="${1:-1}"
-  trap - ERR
+  trap - ERR INT TERM
   set +e
   [[ -z "$rt_json_file" ]] || rm -f -- "$rt_json_file"
   if ((rollback_armed)); then
     rollback_this_run
   fi
   if ((${#rt_transient[@]})); then rm -f -- "${rt_transient[@]}"; fi
+  cleanup_temps
   exit "$status"
 }
 
@@ -342,9 +374,17 @@ save_antigravity_rule() {
 # Never overwrite an existing nonidentical file silently.
 put_last_backup=''
 put() {
-  local src="$1" dst="$2" rule_backups="${3:-}" replaced_from='' backup stamp
+  local src="$1" dst="$2" rule_backups="${3:-}" replaced_from='' backup stamp tmp
   put_last_backup=''
+  if [[ -L "$dst" ]]; then
+    printf 'Refusing symlinked path: %s\n' "$dst" >&2
+    return 1
+  fi
   if [[ -f "$dst" ]] && cmp -s "$src" "$dst"; then return 0; fi
+  if [[ -e "$dst" && ! -f "$dst" ]]; then
+    printf 'Not a regular file: %s\n' "$dst" >&2
+    return 1
+  fi
   report "WRITE $dst"
   if [[ -n "$rule_backups" && -e "$dst" ]]; then
     save_antigravity_rule BACKUP "$dst" "$rule_backups" || return 1
@@ -355,17 +395,25 @@ put() {
   if [[ -z "$rule_backups" && -e "$dst" ]]; then
     # put runs under ||, so a failing date would otherwise leave an empty stamp.
     stamp="$(date +%Y%m%d%H%M%S)" || return 1
-    backup="$dst.quintet-backup-${stamp}-$$"
-    cp -p -- "$dst" "$backup" || return 1
+    backup="$(mktemp "$dst.quintet-backup-${stamp}-XXXXXX")" || return 1
+    if ! cp -p -- "$dst" "$backup"; then
+      rm -f -- "$backup"
+      return 1
+    fi
     replaced_from="$backup"
     put_last_backup="$backup"
   fi
   if [[ -n "$replaced_from" ]]; then
     note_rollback replace "$dst" "$replaced_from"
-  elif [[ ! -e "$dst" && ! -L "$dst" ]]; then
+  else
     note_rollback create_file "$dst"
   fi
-  cp -- "$src" "$dst" || return 1
+  tmp="$(mktemp "$(dirname -- "$dst")/.quintet-tmp.XXXXXX")" || return 1
+  track_temp "$tmp"
+  if ! { cp -p -- "$src" "$tmp" && mv -f -- "$tmp" "$dst"; }; then
+    rm -f -- "$tmp"
+    return 1
+  fi
 }
 
 # ---- Heterogeneous runtime (optional) --------------------------------------
@@ -433,6 +481,7 @@ rt_scope_record() {
 rt_launcher_display() {
   local p="$rt_qroot/runtime/quintet-rt" home="${HOME-}"
   [[ -n "$rt_qroot" ]] || return 0
+  rt_trim_slashes home
   if [[ -n "$home" && "$home" != / && "$p" == "$home"/* ]]; then printf '~/%s' "${p#"$home"/}"; else printf '%s' "$p"; fi
 }
 # The instruction file the coordinator harness reads; only it gets the runtime section.
@@ -499,14 +548,18 @@ rt_put_atomic() {
     note_rollback replace "$dst" "$backup"
   elif [[ -e "$dst" ]]; then
     stamp="$(date +%Y%m%d%H%M%S)" || return 1
-    backup="$dst.quintet-backup-${stamp}-$$"
-    cp -p -- "$dst" "$backup" || return 1
+    backup="$(mktemp "$dst.quintet-backup-${stamp}-XXXXXX")" || return 1
+    if ! cp -p -- "$dst" "$backup"; then
+      rm -f -- "$backup"
+      return 1
+    fi
     put_last_backup="$backup"
     note_rollback replace "$dst" "$backup"
   else
     note_rollback create_file "$dst"
   fi
   tmp="$(mktemp "$dst.quintet-tmp.XXXXXX")" || return 1
+  track_temp "$tmp"
   if ! { cp -- "$src" "$tmp" && chmod "$mode" -- "$tmp" && mv -f -- "$tmp" "$dst"; }; then
     rm -f -- "$tmp"
     return 1
@@ -584,6 +637,7 @@ rt_resolve() {
     for k in h m e a; do var="rt_${k}_$r"; args+=("${!var}"); done
   done
   rt_json_file="$(mktemp)" || exit 1
+  track_temp "$rt_json_file"
   rt_report="$(rt_py build "$source_dir" "$coord" "$rt_json_file" "$scope" "${target:-$PWD}" "${args[@]}")" || rc=$?
   if ((rc)); then rm -f -- "$rt_json_file"; rt_json_file=''; exit "$rc"; fi
   rt_coord="$coord"
@@ -639,7 +693,7 @@ install_runtime() {
   if [[ "$state" != absent && "$rt_cfg_given" == 0 ]]; then write_cfg=0; fi
   if ((write_cfg)); then
     # Our own earlier output needs no backup; anything else is saved before it is replaced.
-    rt_put_atomic "$rt_json_file" "$rt_cfg" 644 "$( [[ "$state" == ours ]] && printf transient || printf backup)" || return 1
+    rt_put_atomic "$rt_json_file" "$rt_cfg" 600 "$( [[ "$state" == ours ]] && printf transient || printf backup)" || return 1
     case "$state" in
       absent) ours=1; backup='-' ;;
       ours) ours=1; backup="$prior_backup" ;;
@@ -664,6 +718,7 @@ install_runtime() {
   fi
   ((dry)) && return 0
   tmp="$(mktemp)" || return 1
+  track_temp "$tmp"
   if ! rt_py manifest "$tmp" - - "${dsts[@]}"; then
     rm -f -- "$tmp"; return 1
   fi
@@ -678,8 +733,9 @@ install_runtime() {
 
 # Read-only doctor of the installed copy. A blocked doctor marks the install and exits 3.
 rt_run_doctor() {
-  local json status=0 summary marker="$rt_qroot/.quintet-runtime-blocked" launcher="$rt_qroot/runtime/quintet-rt" reason
+  local json status=0 summary marker="$rt_qroot/.quintet-runtime-blocked" launcher="$rt_qroot/runtime/quintet-rt" reason marker_tmp
   json="$(mktemp)" || return 1
+  track_temp "$json"
   PYTHONDONTWRITEBYTECODE=1 python3 -B "$launcher" --project "${target:-$PWD}" doctor --json > "$json" 2>/dev/null || status=$?
   summary="$(rt_py doctor "$json" "$rt_used" "$status")" || rt_blocked=1
   rm -f -- "$json"
@@ -687,7 +743,12 @@ rt_run_doctor() {
   if ((rt_blocked)); then
     reason="$(printf '%s\n' "$summary" | sed -n 's/^RUNTIME BLOCKED: //p' | head -n 1)"
     if [[ -L "$marker" ]]; then rm -f -- "$marker"; fi
-    printf 'blocked: %s\n' "${reason:-doctor failed}" > "$marker.tmp.$$" && mv -f -- "$marker.tmp.$$" "$marker"
+    marker_tmp="$(mktemp "$marker.tmp.XXXXXX")" || return 1
+    track_temp "$marker_tmp"
+    if ! { printf 'blocked: %s\n' "${reason:-doctor failed}" > "$marker_tmp" && mv -f -- "$marker_tmp" "$marker"; }; then
+      rm -f -- "$marker_tmp"
+      return 1
+    fi
   else
     rm -f -- "$marker"
   fi
@@ -866,7 +927,8 @@ install_role() {
     fi
   fi
   local temp
-  temp="$(mktemp)"
+  temp="$(mktemp)" || return 1
+  track_temp "$temp"
   {
     if [[ "$tool" == antigravity || "$tool" == agy ]]; then
       printf -- '---\nname: %s\ndescription: %s\n' "$role" "$desc"
@@ -911,13 +973,16 @@ carry_end='<!-- QUINTET LEGACY CARRY END -->'
 managed_outside_text() {
   local src="$1"
   [[ -e "$src" ]] || return 0
-  if ! grep -Fqx -e "$managed_begin" -e "$managed_end" -e "$old_managed_begin" -e "$old_managed_end" -- "$src"; then
+  if ! awk -v b="$managed_begin" -v e="$managed_end" -v ob="$old_managed_begin" -v oe="$old_managed_end" '
+    { line = $0; sub(/\r$/, "", line) }
+    line == b || line == e || line == ob || line == oe { found = 1; exit }
+    END { exit !found }
+  ' "$src"; then
     cat -- "$src"
   elif ! awk -v b="$managed_begin" -v e="$managed_end" -v ob="$old_managed_begin" -v oe="$old_managed_end" '
-    function is_begin() { return $0 == b || $0 == ob }
-    function is_end() { return $0 == e || $0 == oe }
-    is_begin() { if (state) { bad=1; exit }; state=1; next }
-    is_end() { if (state != 1) { bad=1; exit }; state=2; next }
+    { line = $0; sub(/\r$/, "", line) }
+    line == b || line == ob { if (state) { bad=1; exit }; state=1; next }
+    line == e || line == oe { if (state != 1) { bad=1; exit }; state=2; next }
     state != 1 { print }
     END { if (bad || state != 2) exit 1 }
   ' "$src"; then
@@ -926,11 +991,28 @@ managed_outside_text() {
   fi
 }
 
+# Validate that a file has one ordered current managed marker pair and no legacy markers.
+has_valid_managed_pair() {
+  local src="$1"
+  awk -v b="$managed_begin" -v e="$managed_end" -v ob="$old_managed_begin" -v oe="$old_managed_end" '
+    { line = $0; sub(/\r$/, "", line) }
+    line == ob || line == oe { bad = 1; exit }
+    line == b { if (state) { bad = 1; exit }; state = 1; next }
+    line == e { if (state != 1) { bad = 1; exit }; state = 2; next }
+    END { exit (bad || state != 2) }
+  ' "$src"
+}
+
 # Append text between the managed markers of a file, or nothing when it has none.
 # The same extraction feeds both the comparison and the shrink check below.
 managed_block_text() {
   local src="$1"
-  awk -v b="$managed_begin" -v e="$managed_end" '$0==b {inside=1; next} $0==e {exit} inside {print}' "$src"
+  awk -v b="$managed_begin" -v e="$managed_end" '
+    { line = $0; sub(/\r$/, "", line) }
+    line == b { inside = 1; next }
+    line == e { exit }
+    inside { print line }
+  ' "$src"
 }
 
 # Do not add another separator if the existing text already ends with a blank line.
@@ -997,7 +1079,7 @@ refuse_oversized() {
 # Preserve the installed bytes when the managed block already matches.
 render_instruction_update() {
   local dst="$1" rendered="$2" temp="$3"
-  if [[ -f "$dst" ]] && grep -Fqx -- "$managed_begin" "$dst" && grep -Fqx -- "$managed_end" "$dst" &&
+  if [[ -f "$dst" ]] && has_valid_managed_pair "$dst" &&
     managed_block_text "$dst" | cmp -s "$rendered" -; then
     cp -- "$dst" "$temp"
     return
@@ -1011,7 +1093,9 @@ render_instruction_update() {
 install_instructions() {
   local dst="$1" rule_backups="${2:-}" rendered temp result=0
   rendered="$(mktemp)" || return 1
+  track_temp "$rendered"
   if ! temp="$(mktemp)"; then rm -f -- "$rendered"; return 1; fi
+  track_temp "$temp"
   if ! render_instructions "$dst" > "$rendered" ||
     ! render_instruction_update "$dst" "$rendered" "$temp" ||
     ! refuse_oversized "$temp" "$dst" ||
@@ -1061,8 +1145,11 @@ write_carried_rules() {
 merge_carried_instructions() {
   local dst="$1" carried="$2" rule_backups="$3" rendered outside temp current="$1" result=0
   rendered="$(mktemp)" || return 2
+  track_temp "$rendered"
   if ! outside="$(mktemp)"; then rm -f -- "$rendered"; return 2; fi
+  track_temp "$outside"
   if ! temp="$(mktemp)"; then rm -f -- "$rendered" "$outside"; return 2; fi
+  track_temp "$temp"
   if ((dry)); then current="$temp"; fi
   if ! render_instructions "$dst" > "$rendered" ||
     { ((dry)) && ! render_instruction_update "$dst" "$rendered" "$temp"; } ||
@@ -1118,6 +1205,7 @@ put_relinked_markdown() {
   local src="$1" dst="$2" scratch rendered status=0
   shift 2
   scratch="$(mktemp -d)" || return 1
+  track_temp "$scratch"
   rendered="$scratch/${src##*/}"
   if ! sed "$@" "$src" > "$rendered" || ! put "$rendered" "$dst"; then
     status=1
@@ -1169,28 +1257,26 @@ legacy_antigravity_plugin() {
 # A path plus each ancestor, so a directory-only entry is recognised as generated.
 _generated_path() {
   local path="$1"
-  printf '%s\n' "$path"
+  printf '%s\0' "$path"
   while [[ "$path" == */* ]]; do
     path="${path%/*}"
-    printf '%s\n' "$path"
+    printf '%s\0' "$path"
   done
 }
 
 # Managed paths from legacy Antigravity installs. Other paths are treated as user content.
 generated_antigravity_paths() {
   local role skill file rel
-  {
-    _generated_path plugin.json
-    _generated_path rules/AGENTS.md
-    # plugins/albert installs include agents/albert.md, so recognize it during migration.
-    for role in albert nora felix vera iris; do _generated_path "agents/$role.md"; done
-    for skill in "${installable_skills[@]}"; do
-      while IFS= read -r -d '' file; do
-        rel="${file#"$source_dir"/skills/}"
-        _generated_path "skills/$rel"
-      done < <(find "$source_dir/skills/$skill" -type f -print0)
-    done
-  } | sort -u
+  _generated_path plugin.json
+  _generated_path rules/AGENTS.md
+  # plugins/albert installs include agents/albert.md, so recognize it during migration.
+  for role in albert nora felix vera iris; do _generated_path "agents/$role.md"; done
+  for skill in "${installable_skills[@]}"; do
+    while IFS= read -r -d '' file; do
+      rel="${file#"$source_dir"/skills/}"
+      _generated_path "skills/$rel"
+    done < <(find "$source_dir/skills/$skill" -type f -print0)
+  done
 }
 
 # Archive plugins/albert only after the replacement tree is complete. Generated files
@@ -1202,17 +1288,23 @@ migrate_legacy_antigravity_plugin() {
   check_antigravity_rule_backups "$legacy_rule" || return 1
   # Require a complete, non-empty walk before claiming the tree as ours.
   list="$(mktemp)" || return 1
+  track_temp "$list"
   if ! find "$legacy" -mindepth 1 -print0 > "$list"; then
     rm -f -- "$list"
     report "KEEP '$legacy': the legacy plugin directory could not be enumerated."
     relocate_antigravity_rule_backups "$legacy_rule" "$rule_backups"
     return
   fi
+  local -A gen_paths=()
+  local _gp
+  while IFS= read -r -d '' _gp; do
+    gen_paths["$_gp"]=1
+  done < <(generated_antigravity_paths)
   while IFS= read -r -d '' entry; do
     total=$((total + 1))
     rel="${entry#"$legacy"/}"
     # Preserve any symlink inside the legacy tree rather than unlinking it automatically.
-    if [[ -L "$entry" ]] || { ! grep -Fqx -- "$rel" <(generated_antigravity_paths) &&
+    if [[ -L "$entry" ]] || { [[ -z "${gen_paths["$rel"]+x}" ]] &&
       ! has_old_rule_backup_name "$legacy_rule" "$entry"; }; then
       extras+=("$rel")
       extra_count=$((extra_count + 1))
@@ -1226,6 +1318,7 @@ migrate_legacy_antigravity_plugin() {
   if [[ "$extra_count" -eq 0 ]]; then
     # Carry user text out of the managed block before the old tree goes away.
     carried="$(mktemp)" || return 1
+    track_temp "$carried"
     if ! managed_outside_text "$legacy_rule" | awk '{ print }' > "$carried"; then
       rm -f -- "$carried"
       report "KEEP '$legacy': '$legacy_rule' has managed markers that cannot be merged safely."
@@ -1292,6 +1385,7 @@ install_one() {
     if [[ "$scope" == global ]]; then
       local manifest="$root/plugin.json"
       local temp_manifest; temp_manifest="$(mktemp)" || return 1
+      track_temp "$temp_manifest"
       if ! cat > "$temp_manifest" <<EOF
 {
   "name": "quintet",
@@ -1363,6 +1457,7 @@ protect_pi_settings() {
   fi
   if [[ -f "$settings" ]]; then
     pi_settings_backup="$(mktemp)" || return 1
+    track_temp "$pi_settings_backup"
     if ! cp -p -- "$settings" "$pi_settings_backup"; then
       rm -f -- "$pi_settings_backup"
       return 1
@@ -1375,13 +1470,21 @@ protect_pi_settings() {
 
 resolve_pi_agent_dir() {
   pi_agent_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
-  if [[ "$pi_agent_dir" == '~/'* ]]; then pi_agent_dir="$HOME/${pi_agent_dir:2}"; fi
+  if [[ "$pi_agent_dir" == '~' ]]; then
+    pi_agent_dir="$HOME"
+  elif [[ "$pi_agent_dir" == '~/'* ]]; then
+    pi_agent_dir="$HOME/${pi_agent_dir:2}"
+  fi
+  if [[ "$pi_agent_dir" =~ [[:cntrl:]] ]]; then
+    echo 'Invalid PI_CODING_AGENT_DIR: control characters are not allowed.' >&2
+    return 1
+  fi
   if [[ "$pi_agent_dir" != /* ]]; then pi_agent_dir="$PWD/$pi_agent_dir"; fi
 }
 
 install_pi_runtime() {
   local spec missing version
-  resolve_pi_agent_dir
+  resolve_pi_agent_dir || return 1
   if ((dry)); then
     report 'CHECK Pi >=1.1.0 before install'
     for spec in "${pi_packages[@]}"; do report "INSTALL IF ABSENT: pi install $spec --no-approve"; done
@@ -1421,6 +1524,7 @@ install_pi_subagents_config() {
     return 0
   fi
   temp="$(mktemp)" || return 1
+  track_temp "$temp"
   cat > "$temp" <<'EOF'
 {
   "maxSubagentDepth": 1,
@@ -1470,6 +1574,7 @@ install_codex_role() {
   desc="$(role_description "$role")" || return 1
   body="$source_dir/agents/$role.md"
   temp="$(mktemp)" || return 1
+  track_temp "$temp"
   {
     printf 'name = %s\n' "$(toml_basic_string "$role")" || status=1
     printf 'description = %s\n' "$(toml_basic_string "$desc")" || status=1
@@ -1514,7 +1619,7 @@ refresh_personality() {
   local -a args=(--scratch "$scratch" --shipped "$source_dir/PERSONALITY.md")
   if [[ "$scope" == project ]]; then args+=(--project "$target/PERSONALITY.md"); fi
   if ((migrate_personality)); then args+=(--migrate); fi
-  if has_harness pi && [[ "$scope" == global ]]; then resolve_pi_agent_dir; fi
+  if has_harness pi && [[ "$scope" == global ]]; then resolve_pi_agent_dir || return 1; fi
   for harness_name in pi claude codex agy; do
     if ! has_harness "$harness_name"; then
       [[ "$harness_name" == agy ]] && has_harness antigravity || continue
@@ -1557,12 +1662,16 @@ refresh_personality() {
 if ((refresh)); then
   command -v python3 >/dev/null || { echo 'Python 3 is required to refresh the personality.' >&2; exit 2; }
   refresh_scratch="$(mktemp -d)" || exit 1
-  trap 'rm -rf -- "$refresh_scratch"' EXIT
+  track_temp "$refresh_scratch"
+  trap 'abort_install 130' INT
+  trap 'abort_install 143' TERM
   refresh_personality "$refresh_scratch" || abort_install $?
   report 'DONE'
   exit 0
 fi
 if ((rt_uninstall)); then rt_paths || exit 2; rt_uninstall_run; exit $?; fi
+trap 'abort_install 130' INT
+trap 'abort_install 143' TERM
 rt_resolve
 trap 'abort_install $?' ERR
 resolve_personality || abort_install $?

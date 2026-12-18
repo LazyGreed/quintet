@@ -6,9 +6,9 @@ import select
 import signal
 import time
 
-from . import events
+from . import events, notify
 from .policy import Blocked
-from .supervisor_leases import ACTIVE_GRACE, _age, _hold_write_leases
+from .supervisor_leases import ACTIVE_GRACE, _age, _hold_write_leases, claim_guard, release_claim
 from .supervisor_output import _terminate_locked
 from .supervisor_process import (_confirm_group_stopped, _linux, is_proc_token, proc_token,
                                  require_group_support, supervisor_alive)
@@ -83,32 +83,49 @@ def _reconcile_child(meta, grace, group_alive):
         _confirm_group_stopped(pid, meta["id"], grace, group_alive)
 
 
-def reconcile_one(store, sid, grace, group_alive):
+def reconcile_one(store, sid, grace, group_alive, force=False):
     """Mark a running/starting session crashed when its supervisor is gone. Returns True if changed."""
-    with store.locked(sid), contextlib.ExitStack() as leases:
+    meta0 = store.read(sid)
+    if meta0["status"] in events.TERMINAL or supervisor_alive(meta0):
+        return False
+    git = meta0.get("git")
+    guard = claim_guard(git["common"]) if git else contextlib.nullcontext()
+    with guard, store.locked(sid), contextlib.ExitStack() as leases:
         meta = store.read(sid)
         if meta["status"] in events.TERMINAL or supervisor_alive(meta):
             return False
         cancelled = os.path.exists(store.path(sid, "cancel"))
-        if not meta.get("supervisor"):
+        if not force and not meta.get("supervisor"):
             if meta.get("operation") and meta["status"] == "starting":
                 return False  # The task can replay a launch that never recorded a supervisor.
-            if time.time() - _age(meta["created_at"]) < ACTIVE_GRACE:
+            try:
+                fresh = time.time() - _age(meta["created_at"]) < ACTIVE_GRACE
+            except (KeyError, ValueError, TypeError):
+                fresh = True
+            if fresh:
                 return False  # Dispatch has not recorded the supervisor yet.
         if store.launch_busy(sid):
             return False
         _reconcile_child(meta, grace, group_alive)
         git = meta.get("git")
         if git:
-            _hold_write_leases(leases, store, sid, git["common"], meta["cwd"], meta["role"], meta["stream"])
+            _hold_write_leases(leases, store, sid, git["common"], meta["cwd"], meta["role"], meta["stream"],
+                               ignore_other_holder=True)
         evs = events.read_events(store.path(sid, "events.jsonl"))
         if evs and evs[-1]["type"] == "session.finished":  # died between journal and session.json
             store.write(sid, dict(meta, status=evs[-1]["status"], finished_at=events.now(),
                                   native_session_id=evs[-1]["native_session_id"]))
+            sock_path = meta.get("notify_sock") or notify.sock_path_for(store, sid)[0]
+            try:
+                os.unlink(sock_path)
+            except OSError:
+                pass
         elif cancelled:
             _terminate_locked(store, sid, "cancelled", "unknown", "cancel requested and the supervisor is gone")
         else:
             _terminate_locked(store, sid, "crashed", "crash", "supervisor process disappeared (pid/start-time token gone)")
+        if git:
+            release_claim(git["common"], sid)
         return True
 
 
