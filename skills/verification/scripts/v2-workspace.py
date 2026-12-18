@@ -10,6 +10,7 @@ Subcommands:
 """
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import json
 import os
@@ -17,14 +18,18 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Iterator, List, Optional, Sequence
 
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
+
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from _quintet_common import (  # noqa: E402
-    GIT_ENV_DROP as _GIT_ENV_DROP,
     atomic_write_json,
     clean_git_env as _clean_git_env,
     has_control_chars as _has_control_chars,
@@ -247,12 +252,37 @@ class WorkspaceRegistry:
                     code=2,
                 )
 
-    def save(self) -> None:
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.parent / f".{self.path.name}.lock"
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    def _reload_if_exists(self) -> None:
+        if self.path.exists():
+            fresh = self.load(self.path)
+            self._projects = fresh._projects
+
+    def _save_unlocked(self) -> None:
         payload = {
             "version": REGISTRY_VERSION,
             "projects": [ref.to_dict() for ref in self.list()],
         }
         atomic_write_json(self.path, payload, indent=2, sort_keys=True, mode=0o600)
+
+    def save(self) -> None:
+        with self._locked():
+            self._save_unlocked()
 
     def add(
         self,
@@ -274,9 +304,11 @@ class WorkspaceRegistry:
             common_dir=common_dir,
             default_branch=branch,
         )
-        self._validate_addition(ref)
-        self._projects[ref.project_id] = ref
-        self.save()
+        with self._locked():
+            self._reload_if_exists()
+            self._validate_addition(ref)
+            self._projects[ref.project_id] = ref
+            self._save_unlocked()
         return ref
 
     def list(self) -> List[ProjectRef]:
@@ -284,10 +316,12 @@ class WorkspaceRegistry:
 
     def remove(self, project_id: str) -> ProjectRef:
         validate_project_id(project_id)
-        if project_id not in self._projects:
-            raise WorkspaceError(f"unknown project_id: {project_id}", code=1)
-        removed = self._projects.pop(project_id)
-        self.save()
+        with self._locked():
+            self._reload_if_exists()
+            if project_id not in self._projects:
+                raise WorkspaceError(f"unknown project_id: {project_id}", code=1)
+            removed = self._projects.pop(project_id)
+            self._save_unlocked()
         return removed
 
     def resolve(self, pid_or_path: str) -> ProjectRef:

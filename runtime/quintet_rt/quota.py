@@ -7,10 +7,13 @@ enforcement on that dimension while still recording active slots for observabili
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import fcntl
+import logging
 import math
 import os
 import sqlite3
 import time
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_DB_PATH = os.path.join(
     os.path.expanduser("~"), ".local", "state", "quintet", "global", "quota.sqlite3"
@@ -46,6 +49,25 @@ class QuotaLimits:
     def __post_init__(self):
         for field in _LIMIT_FIELDS:
             _validate_nonneg_int(field, getattr(self, field))
+
+
+def limits_from_config(cfg):
+    """Build a QuotaLimits instance from a runtime config dict, limits dict, or QuotaLimits."""
+    if isinstance(cfg, QuotaLimits):
+        return cfg
+    if cfg is None:
+        return QuotaLimits()
+    raw = cfg.get("limits") if isinstance(cfg, dict) and "limits" in cfg else cfg
+    if not isinstance(raw, dict):
+        return QuotaLimits()
+    return QuotaLimits(**{k: raw.get(k, 0) for k in _LIMIT_FIELDS})
+
+
+def has_active_limits(limits):
+    """Return True if any admission dimension is non-zero (ADR 0009 unlimited-by-zero)."""
+    if limits is None:
+        return False
+    return any(getattr(limits, f) > 0 for f in _LIMIT_FIELDS)
 
 
 def _account_key(harness, account):
@@ -85,22 +107,79 @@ def _read_cgroup_int(cgroup_dir, filename):
         return None
 
 
-def _read_cgroup_cpu_quota(cgroup_dir):
-    """Read cgroup v2 cpu.max as effective CPU count (quota/period), or None if unlimited/unreadable."""
+def _cgroup_hierarchy(cgroup_dir, cgroup_root="/sys/fs/cgroup"):
+    """Yield cgroup_dir and its parent directories up to cgroup_root (inclusive)."""
     if not cgroup_dir:
-        return None
+        return
+    root_real = os.path.realpath(cgroup_root)
+    cur = os.path.realpath(cgroup_dir)
+    seen = set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        if cur != root_real and not cur.startswith(root_real + os.sep):
+            break
+        yield cur
+        if cur == root_real:
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+
+
+def _read_cgroup_stat(cgroup_dir, filename):
+    """Parse a cgroup v2 key-value stat file (e.g. memory.stat, cpu.stat) into {key: int}."""
+    out = {}
+    if not cgroup_dir:
+        return out
     try:
-        with open(os.path.join(cgroup_dir, "cpu.max"), "r", encoding="utf-8") as fh:
-            parts = fh.read().strip().split()
-        if len(parts) < 2 or parts[0] == "max":
-            return None
-        quota = int(parts[0])
-        period = int(parts[1])
-        if quota > 0 and period > 0:
-            return quota / float(period)
-    except (OSError, ValueError):
-        return None
-    return None
+        with open(os.path.join(cgroup_dir, filename), "r", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2:
+                    try:
+                        out[parts[0]] = int(parts[1])
+                    except ValueError:
+                        continue
+    except OSError:
+        return {}
+    return out
+
+
+def _read_cgroup_cpu_quota(cgroup_dir, cgroup_root="/sys/fs/cgroup"):
+    """Read effective cgroup v2 cpu.max across the hierarchy as CPU count, or None if unlimited."""
+    best = None
+    for d in _cgroup_hierarchy(cgroup_dir, cgroup_root):
+        try:
+            with open(os.path.join(d, "cpu.max"), "r", encoding="utf-8") as fh:
+                parts = fh.read().strip().split()
+            if len(parts) < 2 or parts[0] == "max":
+                continue
+            quota = int(parts[0])
+            period = int(parts[1])
+            if quota > 0 and period > 0:
+                val = quota / float(period)
+                best = val if best is None else min(best, val)
+        except (OSError, ValueError):
+            continue
+    return best
+
+
+def _read_cgroup_cpu_usage_usec(cgroup_dir):
+    """Read cgroup v2 cpu.stat usage_usec (microseconds), or None if unavailable."""
+    stat = _read_cgroup_stat(cgroup_dir, "cpu.stat")
+    val = stat.get("usage_usec")
+    return val if isinstance(val, int) and val >= 0 else None
+
+
+def _find_cgroup_memory_limit(cgroup_dir, cgroup_root="/sys/fs/cgroup"):
+    """Walk up cgroup v2 hierarchy to find the tightest finite memory.max limit in bytes, or None."""
+    best = None
+    for d in _cgroup_hierarchy(cgroup_dir, cgroup_root):
+        val = _read_cgroup_int(d, "memory.max")
+        if val is not None and val > 0:
+            best = val if best is None else min(best, val)
+    return best
 
 
 def _read_proc_stat_totals(proc_stat="/proc/stat"):
@@ -130,11 +209,35 @@ def read_cpu_usage_pct(
     prev_stat=None,
     loadavg_fn=None,
     cpu_count_fn=None,
+    prev_cgroup_cpu=None,
+    now_fn=None,
 ):
-    """Estimate current CPU utilization percentage using /proc/stat delta or loadavg + cgroup v2.
+    """Estimate current CPU utilization percentage using cgroup v2 cpu.stat, /proc/stat delta, or host loadavg.
 
+    Never mixes host loadavg with a cgroup CPU quota (unit mismatch); host loadavg is always
+    normalized by host CPU count, while cgroup CPU caps are measured via cgroup v2 cpu.stat usage_usec.
     Returns a non-negative float percentage, or None when metrics cannot be read.
     """
+    get_cpu_count = os.cpu_count if cpu_count_fn is None else cpu_count_fn
+    try:
+        raw_host_cpus = get_cpu_count()
+    except Exception:
+        raw_host_cpus = None
+    host_cpus = float(raw_host_cpus) if (isinstance(raw_host_cpus, int) and raw_host_cpus > 0) else 1.0
+
+    if prev_cgroup_cpu is not None:
+        cgroup_dir = _read_cgroup_v2_dir(cgroup_self, cgroup_root)
+        quota_cpus = _read_cgroup_cpu_quota(cgroup_dir, cgroup_root)
+        if cgroup_dir and quota_cpus is not None and quota_cpus > 0:
+            curr_usec = _read_cgroup_cpu_usage_usec(cgroup_dir)
+            now = (time.monotonic if now_fn is None else now_fn)()
+            prev_usec, prev_ts = prev_cgroup_cpu
+            dt = now - prev_ts
+            if curr_usec is not None and dt > 0:
+                effective_cg_cpus = min(host_cpus, quota_cpus)
+                used_cpus = max(0, curr_usec - prev_usec) / (dt * 1_000_000.0)
+                return max(0.0, min(100.0, (used_cpus / effective_cg_cpus) * 100.0))
+
     if prev_stat is not None:
         curr = _read_proc_stat_totals(proc_stat)
         if curr is not None:
@@ -144,7 +247,6 @@ def read_cpu_usage_pct(
                 return max(0.0, min(100.0, (busy_delta / float(total_delta)) * 100.0))
 
     get_loadavg = os.getloadavg if loadavg_fn is None else loadavg_fn
-    get_cpu_count = os.cpu_count if cpu_count_fn is None else cpu_count_fn
     try:
         load_1m = float(get_loadavg()[0])
     except (AttributeError, OSError, TypeError, ValueError, IndexError):
@@ -152,18 +254,7 @@ def read_cpu_usage_pct(
     if math.isnan(load_1m) or math.isinf(load_1m) or load_1m < 0:
         return None
 
-    try:
-        host_cpus = get_cpu_count()
-    except Exception:
-        host_cpus = None
-    effective_cpus = float(host_cpus) if (isinstance(host_cpus, int) and host_cpus > 0) else 1.0
-
-    cgroup_dir = _read_cgroup_v2_dir(cgroup_self, cgroup_root)
-    quota_cpus = _read_cgroup_cpu_quota(cgroup_dir)
-    if quota_cpus is not None and quota_cpus > 0:
-        effective_cpus = min(effective_cpus, quota_cpus)
-
-    return max(0.0, (load_1m / effective_cpus) * 100.0)
+    return max(0.0, (load_1m / host_cpus) * 100.0)
 
 
 def read_memory_usage_mb(
@@ -171,15 +262,18 @@ def read_memory_usage_mb(
     cgroup_self="/proc/self/cgroup",
     cgroup_root="/sys/fs/cgroup",
 ):
-    """Read current memory usage in MiB from cgroup v2 (when capped) or Linux /proc/meminfo.
+    """Read current memory usage in MiB from cgroup v2 (when capped in hierarchy) or Linux /proc/meminfo.
 
-    Returns a non-negative float in MiB, or None when metrics cannot be read.
+    Subtracts reclaimable page cache (inactive_file / file from memory.stat) from cgroup memory.current
+    when available. Returns a non-negative float in MiB, or None when metrics cannot be read.
     """
     cgroup_dir = _read_cgroup_v2_dir(cgroup_self, cgroup_root)
     cg_current = _read_cgroup_int(cgroup_dir, "memory.current")
-    cg_max = _read_cgroup_int(cgroup_dir, "memory.max")
+    cg_max = _find_cgroup_memory_limit(cgroup_dir, cgroup_root)
     if cg_current is not None and cg_max is not None and cg_max > 0:
-        return cg_current / (1024.0 * 1024.0)
+        mem_stat = _read_cgroup_stat(cgroup_dir, "memory.stat")
+        reclaimable = mem_stat.get("inactive_file", mem_stat.get("file", 0))
+        return max(0, cg_current - reclaimable) / (1024.0 * 1024.0)
 
     mem_kb = {}
     try:
@@ -207,7 +301,9 @@ def read_memory_usage_mb(
             return used_kb / 1024.0
 
     if cg_current is not None:
-        return cg_current / (1024.0 * 1024.0)
+        mem_stat = _read_cgroup_stat(cgroup_dir, "memory.stat")
+        reclaimable = mem_stat.get("inactive_file", mem_stat.get("file", 0))
+        return max(0, cg_current - reclaimable) / (1024.0 * 1024.0)
     return None
 
 
@@ -234,6 +330,7 @@ class GlobalResourcePool:
         self._cpu_probe = cpu_probe
         self._memory_probe = memory_probe
         self._last_cpu_stat = None
+        self._last_cgroup_cpu = None
         self._init_storage()
 
     def _sample_cpu_pct(self):
@@ -242,8 +339,31 @@ class GlobalResourcePool:
                 return _coerce_metric(self._cpu_probe())
             except (OSError, ValueError, TypeError, AttributeError):
                 return None
+
+        cgroup_dir = _read_cgroup_v2_dir()
+        quota_cpus = _read_cgroup_cpu_quota(cgroup_dir)
+        if cgroup_dir and quota_cpus is not None and quota_cpus > 0:
+            curr_usec = _read_cgroup_cpu_usage_usec(cgroup_dir)
+            if curr_usec is not None:
+                now = time.monotonic()
+                prev_cg = self._last_cgroup_cpu
+                if prev_cg is None:
+                    prev_cg = (curr_usec, now)
+                    time.sleep(0.05)
+                    curr_usec = _read_cgroup_cpu_usage_usec(cgroup_dir)
+                    now = time.monotonic()
+                if curr_usec is not None:
+                    self._last_cgroup_cpu = (curr_usec, now)
+                    pct = read_cpu_usage_pct(prev_cgroup_cpu=prev_cg, now_fn=lambda: now)
+                    if pct is not None:
+                        return _coerce_metric(pct)
+
         curr_stat = _read_proc_stat_totals()
         prev_stat = self._last_cpu_stat
+        if prev_stat is None and curr_stat is not None:
+            prev_stat = curr_stat
+            time.sleep(0.05)
+            curr_stat = _read_proc_stat_totals()
         if curr_stat is not None:
             self._last_cpu_stat = curr_stat
         if prev_stat is not None and curr_stat is not None:
@@ -380,9 +500,14 @@ class GlobalResourcePool:
                         "elapsed_ns": time.perf_counter_ns() - t0,
                     }
 
+            probe_warnings = []
             if limits.cpu_cap_pct > 0:
                 cpu_pct = self._sample_cpu_pct()
-                if cpu_pct is not None and cpu_pct >= limits.cpu_cap_pct:
+                if cpu_pct is None:
+                    msg = "cpu_cap_pct=%d configured but CPU usage probe is unavailable" % limits.cpu_cap_pct
+                    probe_warnings.append(msg)
+                    logger.warning(msg)
+                elif cpu_pct >= limits.cpu_cap_pct:
                     return {
                         "acquired": False,
                         "reason": "cpu_cap_pct",
@@ -393,7 +518,11 @@ class GlobalResourcePool:
 
             if limits.max_memory_mb > 0:
                 memory_mb = self._sample_memory_mb()
-                if memory_mb is not None and memory_mb >= limits.max_memory_mb:
+                if memory_mb is None:
+                    msg = "max_memory_mb=%d configured but memory usage probe is unavailable" % limits.max_memory_mb
+                    probe_warnings.append(msg)
+                    logger.warning(msg)
+                elif memory_mb >= limits.max_memory_mb:
                     return {
                         "acquired": False,
                         "reason": "max_memory_mb",
@@ -407,12 +536,25 @@ class GlobalResourcePool:
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (slot_id, project_id, harness, account, pid, now),
             )
-            return {
+            out = {
                 "acquired": True,
                 "reason": "ok",
                 "active": total_active + 1,
                 "elapsed_ns": time.perf_counter_ns() - t0,
             }
+            if probe_warnings:
+                out["probe_unavailable"] = True
+                out["warnings"] = probe_warnings
+            return out
+
+    def update_pid(self, slot_id, pid):
+        """Update the tracked PID for an active slot."""
+        if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0):
+            raise ValueError(f"pid must be a positive integer or None, got {pid!r}")
+        with self._locked() as db:
+            db.execute("BEGIN IMMEDIATE")
+            cur = db.execute("UPDATE active_slots SET pid = ? WHERE slot_id = ?", (pid, slot_id))
+            return cur.rowcount > 0
 
     def release(self, slot_id):
         """Release an active slot and record its account release timestamp."""
@@ -441,6 +583,7 @@ class GlobalResourcePool:
                 "FROM active_slots ORDER BY acquired_at, slot_id"
             ).fetchall()
             reclaimed = []
+            now = time.time()
             for slot_id, project_id, harness, account, pid, acquired_at in rows:
                 slot = {
                     "slot_id": slot_id,
@@ -452,6 +595,11 @@ class GlobalResourcePool:
                 }
                 if not alive_fn(slot):
                     db.execute("DELETE FROM active_slots WHERE slot_id = ?", (slot_id,))
+                    db.execute(
+                        "INSERT INTO account_releases (harness, account, released_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(harness, account) DO UPDATE SET released_at = excluded.released_at",
+                        (harness, account, now),
+                    )
                     reclaimed.append(slot_id)
             return reclaimed
 

@@ -150,6 +150,22 @@ class QuotaPoolTests(unittest.TestCase):
         self.assertEqual(snap["active"], 1)
         self.assertEqual([s["slot_id"] for s in snap["slots"]], ["alive-1"])
 
+    def test_reclaim_stale_respects_cooldown_sec(self):
+        self.pool.acquire("dead-cd", "repo-a", harness="codex", account="acct-cd", pid=999999)
+        reclaimed = self.pool.reclaim_stale(lambda slot: False)
+        self.assertEqual(reclaimed, ["dead-cd"])
+
+        blocked = self.pool.acquire(
+            "next-cd", "repo-a", harness="codex", account="acct-cd", limits=QuotaLimits(cooldown_sec=60)
+        )
+        self.assertFalse(blocked["acquired"])
+        self.assertEqual(blocked["reason"], "cooldown_sec")
+
+        bypass = self.pool.acquire(
+            "next-cd-zero", "repo-a", harness="codex", account="acct-cd", limits=QuotaLimits(cooldown_sec=0)
+        )
+        self.assertTrue(bypass["acquired"])
+
     def test_cooldown_sec_blocks_until_elapsed_and_zero_bypasses(self):
         self.pool.acquire("s1", "repo-a", harness="codex", account="acct-1")
         self.pool.release("s1")
@@ -318,6 +334,8 @@ class QuotaPoolTests(unittest.TestCase):
                 limits=QuotaLimits(cpu_cap_pct=50, max_memory_mb=512),
             )
             self.assertTrue(res["acquired"], (bad_val, res))
+            self.assertTrue(res.get("probe_unavailable"), res)
+            self.assertEqual(len(res.get("warnings") or []), 2, res)
 
         os_err_pool = GlobalResourcePool(
             self.db_path,
@@ -330,6 +348,8 @@ class QuotaPoolTests(unittest.TestCase):
             limits=QuotaLimits(cpu_cap_pct=10, max_memory_mb=128),
         )
         self.assertTrue(res_err["acquired"])
+        self.assertTrue(res_err.get("probe_unavailable"), res_err)
+        self.assertEqual(len(res_err.get("warnings") or []), 2, res_err)
 
     def test_proc_and_cgroup_v2_readers_deterministic(self):
         base = Path(self.tmpdir.name) / "fakefs"
@@ -349,7 +369,7 @@ class QuotaPoolTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # Capped cgroup v2 memory.max -> uses memory.current (512 MiB).
+        # Capped cgroup v2 memory.max -> uses memory.current (512 MiB) when no memory.stat exists.
         (cg_leaf / "memory.current").write_text(str(512 * 1024 * 1024) + "\n", encoding="utf-8")
         (cg_leaf / "memory.max").write_text(str(2048 * 1024 * 1024) + "\n", encoding="utf-8")
         self.assertAlmostEqual(
@@ -358,7 +378,35 @@ class QuotaPoolTests(unittest.TestCase):
             places=2,
         )
 
-        # Uncapped cgroup v2 (memory.max = max) -> uses /proc/meminfo (16384000 - 6144000) / 1024 = 10000 MiB.
+        # Cgroup v2 memory.stat subtracts reclaimable page cache (inactive_file preferred over file).
+        (cg_leaf / "memory.stat").write_text(
+            f"file {256 * 1024 * 1024}\ninactive_file {128 * 1024 * 1024}\n",
+            encoding="utf-8",
+        )
+        self.assertAlmostEqual(
+            read_memory_usage_mb(str(meminfo), str(cg_self), str(cg_root)),
+            384.0,
+            places=2,
+        )
+        (cg_leaf / "memory.stat").write_text(f"file {200 * 1024 * 1024}\n", encoding="utf-8")
+        self.assertAlmostEqual(
+            read_memory_usage_mb(str(meminfo), str(cg_self), str(cg_root)),
+            312.0,
+            places=2,
+        )
+        (cg_leaf / "memory.stat").unlink()
+
+        # Leaf memory.max = max, parent kubepods/memory.max finite -> inherits parent cgroup cap.
+        (cg_leaf / "memory.max").write_text("max\n", encoding="utf-8")
+        (cg_leaf.parent / "memory.max").write_text(str(1024 * 1024 * 1024) + "\n", encoding="utf-8")
+        self.assertAlmostEqual(
+            read_memory_usage_mb(str(meminfo), str(cg_self), str(cg_root)),
+            512.0,
+            places=2,
+        )
+        (cg_leaf.parent / "memory.max").unlink()
+
+        # Uncapped cgroup v2 (memory.max = max everywhere) -> uses /proc/meminfo (16384000 - 6144000) / 1024 = 10000 MiB.
         (cg_leaf / "memory.max").write_text("max\n", encoding="utf-8")
         self.assertAlmostEqual(
             read_memory_usage_mb(str(meminfo), str(cg_self), str(cg_root)),
@@ -395,7 +443,7 @@ class QuotaPoolTests(unittest.TestCase):
             places=2,
         )
 
-        # loadavg normalized by cgroup v2 cpu.max (200000/100000 = 2.0 CPUs on an 8-CPU host).
+        # Host loadavg is NEVER divided by cgroup cpu.max (no unit mismatch): 1.5 / 8 host CPUs = 18.75%.
         (cg_leaf / "cpu.max").write_text("200000 100000\n", encoding="utf-8")
         self.assertAlmostEqual(
             read_cpu_usage_pct(
@@ -403,6 +451,20 @@ class QuotaPoolTests(unittest.TestCase):
                 cgroup_root=str(cg_root),
                 loadavg_fn=lambda: (1.5, 1.0, 0.8),
                 cpu_count_fn=lambda: 8,
+            ),
+            18.75,
+            places=2,
+        )
+
+        # Cgroup v2 cpu.stat usage_usec delta normalized by cpu.max (1.5s CPU used in 1.0s on 2-CPU cgroup = 75.0%).
+        (cg_leaf / "cpu.stat").write_text("usage_usec 2500000\nuser_usec 2000000\n", encoding="utf-8")
+        self.assertAlmostEqual(
+            read_cpu_usage_pct(
+                cgroup_self=str(cg_self),
+                cgroup_root=str(cg_root),
+                cpu_count_fn=lambda: 8,
+                prev_cgroup_cpu=(1000000, 10.0),
+                now_fn=lambda: 11.0,
             ),
             75.0,
             places=2,

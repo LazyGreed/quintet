@@ -242,3 +242,54 @@ class RecoveryTests(orch.core.Base):
         finally:
             os.close(active_fd)
         self.assertFalse(os.path.exists(claim_path))
+
+    def test_strategy_and_replan_do_not_brick_task_sqlite(self):
+        repo, base, task = self._fast('strategy-replan')
+        tid = task['task_id']
+        tstore = self._task_store(task)
+
+        # Calling strategy prematurely must fail cleanly without poisoning task.sqlite3.
+        rc, bad_strat = self.rt('task', 'strategy', tid, 'a', '--evidence', 'too early')
+        self.assertEqual(rc, 3, bad_strat)
+        rc, st_ok = self.rt('task', 'status', tid)
+        self.assertEqual(rc, 0, st_ok)
+
+        # Pre-commit outbox validation rejects disallowed methods before SQLite commit.
+        doc = tstore.load_task(tid)
+        with self.assertRaises(recovery.RecoveryBlocked):
+            with tstore.publish(doc):
+                doc['recovery_outbox'] = {'id': 'bad-id', 'effects': [('evil_method', ['a'], {})]}
+        self.assertNotIn('recovery_outbox', tstore.load_task(tid))
+        rc, st_ok2 = self.rt('task', 'status', tid)
+        self.assertEqual(rc, 0, st_ok2)
+
+        # Drive stream 'a' into stagnation (change_strategy) and verify `task strategy` succeeds
+        # and subsequent commands on the same task.sqlite3 keep working.
+        tstore.record_failure('a', 'initial fail', ['test:fail'])
+        for i in (1, 2):
+            att, _ = tstore.begin_recovery_attempt('a', 'edit', 'try %d' % i, None, 'felix', 'felix', None, base)
+            tstore.record_failure('a', 'still failing %d' % i, ['test:fail'])
+            tstore.update_attempt('a', att, 'failed', detail='still failing')
+        self.assertEqual(tstore.recovery_status()['scopes']['a']['state'], 'change_strategy')
+
+        rc, strat_res = self.rt('task', 'strategy', tid, 'a', '--evidence', 'switched approach per Nora')
+        self.assertEqual(rc, 0, strat_res)
+        self.assertEqual(strat_res['recovery']['scopes']['a']['state'], 'ready')
+        # Subsequent command on the same task.sqlite3 must NOT be bricked.
+        rc, after_strat = self.rt('task', 'status', tid)
+        self.assertEqual(rc, 0, after_strat)
+        self.assertEqual(after_strat['recovery']['scopes']['a']['state'], 'ready')
+
+        # Drive scope into replan state (assumption invalidated) and verify `task replan` succeeds
+        # and subsequent commands on the same task.sqlite3 keep working.
+        att, _ = tstore.begin_recovery_attempt('a', 'edit', 'try 3', None, 'felix', 'felix', None, base)
+        tstore.record_failure('a', 'assumption broken', ['arch:mismatch'], assumption=True)
+        tstore.update_attempt('a', att, 'failed', detail='assumption broken')
+        self.assertEqual(tstore.recovery_status()['scopes']['a']['state'], 'replan')
+
+        rc, replan_res = self.rt('task', 'replan', tid, 'a', '--evidence', 'updated architecture plan')
+        self.assertEqual(rc, 0, replan_res)
+        self.assertEqual(replan_res['recovery']['scopes']['a']['state'], 'ready')
+        rc, after_replan = self.rt('task', 'status', tid)
+        self.assertEqual(rc, 0, after_replan)
+        self.assertEqual(after_replan['recovery']['scopes']['a']['state'], 'ready')

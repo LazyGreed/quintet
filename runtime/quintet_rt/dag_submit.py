@@ -66,9 +66,10 @@ def _submit_task(store, cfg, spec, project, quintet_root, tid, force_dag, stream
     verify_default = spec.get("verify", True)
     if not isinstance(verify_default, bool):
         raise ValueError("verify must be a boolean")
-    timeout = float(spec.get("timeout", 3600))
-    if timeout <= 0 or not math.isfinite(timeout):
-        raise ValueError("timeout must be positive and finite")
+    raw_timeout = spec.get("timeout")
+    timeout = float(config.default_timeout_sec(cfg) if raw_timeout is None else raw_timeout)
+    if timeout < 0 or not math.isfinite(timeout):
+        raise ValueError("timeout must be non-negative and finite (0 = unlimited)")
     retry_limit = int(spec.get("retry_limit", recovery.DEFAULT_LIMIT))
     if retry_limit < 1:
         raise ValueError("retry_limit must be positive")

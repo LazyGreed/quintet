@@ -6,12 +6,14 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 from pathlib import Path
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 def _locate_ledger_script() -> Path:
@@ -597,6 +599,77 @@ for i in range(count):
         self.assertIsNone(cleared["recovery_hint"])
         self.assertIsNone(cleared["error_hash"])
 
+
+    def test_append_jsonl_lines_short_writes_and_mid_write_ftruncate_rollback(self) -> None:
+        state_dir = Path(tempfile.mkdtemp(prefix="v4-ledger-short-"))
+        self.addCleanup(lambda: shutil.rmtree(state_dir, ignore_errors=True))
+        ledger = v4_ledger.NetLedger(state_dir)
+        ledger.init(self._write_net({"tokens": ["P_pending:s1"], "streams": {"s1": {"project": "p1"}}}))
+
+        # 1. Verify _append_jsonl_lines handles short os.write calls
+        test_file = state_dir / "short_write.jsonl"
+        orig_os_write = os.write
+        write_calls = []
+
+        def _short_write(fd: int, data: bytes) -> int:
+            chunk = bytes(data[:5])
+            write_calls.append(len(chunk))
+            return orig_os_write(fd, chunk)
+
+        payload_records = [{"seq": 1, "msg": "hello world short write test"}]
+        with mock.patch.object(os, "write", side_effect=_short_write):
+            v4_ledger._append_jsonl_lines(test_file, payload_records)
+        self.assertGreater(len(write_calls), 1)
+        self.assertEqual(json.loads(test_file.read_text(encoding="utf-8").strip())["seq"], 1)
+
+        # 2. Verify append_batch and run_locked_transaction ftruncate journal on mid-write failure
+        orig_size = ledger.events_path.stat().st_size
+
+        def _partial_fail_append(path: Path, records: list[dict]) -> None:
+            fd = os.open(str(path), os.O_WRONLY | os.O_APPEND, 0o600)
+            try:
+                orig_os_write(fd, b'{"corrupt_partial": ')
+            finally:
+                os.close(fd)
+            raise OSError("simulated disk full mid-write")
+
+        with mock.patch.object(v4_ledger, "_append_jsonl_lines", side_effect=_partial_fail_append):
+            with self.assertRaises(OSError):
+                ledger.append_batch(
+                    [
+                        {
+                            "tx": "T_spawn",
+                            "stream": "s1",
+                            "project": "p1",
+                            "consumed": ["P_pending:s1"],
+                            "produced": ["P_active:s1"],
+                            "meta": {},
+                        }
+                    ]
+                )
+        self.assertEqual(ledger.events_path.stat().st_size, orig_size)
+        self.assertEqual(ledger.replay()["seq"], 1)
+
+        with mock.patch.object(v4_ledger, "_append_jsonl_lines", side_effect=_partial_fail_append):
+            with self.assertRaises(OSError):
+                def _txn(ctx):
+                    ctx.emit(
+                        tx="T_spawn",
+                        stream="s1",
+                        project="p1",
+                        consumed=["P_pending:s1"],
+                        produced=["P_active:s1"],
+                        meta={},
+                    )
+                    return {}
+                ledger.run_locked_transaction(_txn)
+        self.assertEqual(ledger.events_path.stat().st_size, orig_size)
+        self.assertEqual(ledger.replay()["seq"], 1)
+
+        # 3. Verify re-entrant _locked() + locked status()
+        with ledger._locked():
+            st = ledger.status()
+            self.assertEqual(st["seq"], 1)
 
 if __name__ == "__main__":
     unittest.main()

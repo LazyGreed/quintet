@@ -3,7 +3,7 @@ import os
 import time
 
 from . import dag_completion, dag_handoff, dag_integration, dag_reconcile, dag_schedule, dag_state
-from . import events, notify, policy, state, supervisor
+from . import events, notify, policy, recovery, state, supervisor
 from .dag_handoff import supervisor_prompt as supervisor_prompt
 from .dag_integration import check_integration_checkout as _check_integration_checkout
 from .dag_spec import validate_spec as validate_spec
@@ -26,8 +26,9 @@ def _reconcile_task(store, doc, tstore, cfg=None, continue_dispatch=False):
 def step_task(store, cfg, tid, wait=False, timeout=None, auto_retry=True):
     """Serialize advance, then wait without holding the task lock."""
     with dag_state.locked_task(store, tid) as (doc, tstore, tdir):
-        dispatched = _reconcile_task(store, doc, tstore, cfg=cfg, continue_dispatch=True)
-        dispatched.extend(dag_schedule.dispatch_ready_streams(store, cfg, doc, tstore, tdir, auto_retry))
+        with supervisor.scoped_limits(cfg, project_id=doc.get("project")):
+            dispatched = _reconcile_task(store, doc, tstore, cfg=cfg, continue_dispatch=True)
+            dispatched.extend(dag_schedule.dispatch_ready_streams(store, cfg, doc, tstore, tdir, auto_retry))
         out = dag_state.save_summary(doc, tstore, auto_retry=auto_retry)
         active_ids = [act["session_id"] for s in doc["streams"].values()
                       for act in [s.get("active_session")] if act and act["session_id"] and not act.get("dispatch_pending")]
@@ -44,7 +45,7 @@ def step_task(store, cfg, tid, wait=False, timeout=None, auto_retry=True):
 
 def run_task(store, cfg, tid, timeout=None, land=False, auto_retry=True, cleanup=False):
     """Drive a task until all runtime work completes, blocks, or awaits native handoff."""
-    end = time.monotonic() + timeout if timeout is not None else None
+    end = time.monotonic() + timeout if timeout else None
     while True:
         left = (end - time.monotonic()) if end is not None else None
         if left is not None and left <= 0:
@@ -80,15 +81,16 @@ def land_task(store, cfg, tid, integration_branch=None, combined_verdict_text=No
     wait_timeout = None
     with dag_state.locked_task(store, tid) as (doc, tstore, tdir):
         _reconcile_task(store, doc, tstore)
-        out = dag_integration.land_locked(
-            store, cfg, doc, tstore, tdir, integration_branch, combined_verdict_text,
-            combined_verify, cleanup, check_checkout=_check_integration_checkout,
-        )
+        with supervisor.scoped_limits(cfg, project_id=doc.get("project")):
+            out = dag_integration.land_locked(
+                store, cfg, doc, tstore, tdir, integration_branch, combined_verdict_text,
+                combined_verify, cleanup, check_checkout=_check_integration_checkout,
+            )
         integration = doc.get("integration") or {}
         if (combined_verify and integration.get("status") == "prepared"
                 and integration.get("session_id") and not integration.get("dispatch_pending")):
             wait_sess = integration["session_id"]
-            wait_timeout = doc["timeout"]
+            wait_timeout = doc["timeout"] or None
     if not wait_sess:
         return out
     done, _ = notify.wait_sessions(store, [wait_sess], timeout=wait_timeout, reconcile_fn=supervisor.reconcile_one)
@@ -126,12 +128,13 @@ def cancel_task(store, tid):
 def resume_task(store, cfg, tid, run=False, timeout=None):
     """Reconcile live sessions and finish durable dispatch or assembly intents."""
     with dag_state.locked_task(store, tid) as (doc, tstore, tdir):
-        _reconcile_task(store, doc, tstore, cfg=cfg, continue_dispatch=True)
-        integration = doc.get("integration") or {}
-        if integration.get("status") == "assembling" and (integration.get("assembly") or "assembly_inputs" in integration):
-            out = dag_integration.land_locked(store, cfg, doc, tstore, tdir, check_checkout=_check_integration_checkout)
-        else:
-            out = dag_state.save_summary(doc, tstore)
+        with supervisor.scoped_limits(cfg, project_id=doc.get("project")):
+            _reconcile_task(store, doc, tstore, cfg=cfg, continue_dispatch=True)
+            integration = doc.get("integration") or {}
+            if integration.get("status") == "assembling" and (integration.get("assembly") or "assembly_inputs" in integration):
+                out = dag_integration.land_locked(store, cfg, doc, tstore, tdir, check_checkout=_check_integration_checkout)
+            else:
+                out = dag_state.save_summary(doc, tstore)
     return run_task(store, cfg, tid, timeout=timeout) if run else out
 
 
@@ -152,9 +155,17 @@ def retry_task(store, tid, sid, evidence, brief=None, action="retry"):
                 raise policy.Blocked("combined integration reviewer still active: %s" % int_sess)
         if sid == "integration":
             if action in ("strategy", "replan"):
-                method = "record_strategy_change" if action == "strategy" else "record_replan"
-                with tstore.publish(doc):
-                    doc["recovery_outbox"] = {"id": state.new_id(), "effects": [(method, [sid, evidence], {})]}
+                expected = "change_strategy" if action == "strategy" else "replan"
+                sc = tstore.recovery_status()["scopes"].get(sid)
+                if not sc or sc["state"] != expected:
+                    raise recovery.RecoveryBlocked(
+                        "%s requires scope %s to be in %s state" % (action, sid, expected)
+                    )
+                with tstore.publish(doc) as outcome:
+                    if action == "strategy":
+                        outcome.record_strategy_change(sid, evidence)
+                    else:
+                        outcome.record_replan(sid, evidence)
                 return dag_state.save_summary(doc, tstore)
             if not doc.get("integration") or doc["integration"]["status"] != "FAIL":
                 raise ValueError("integration retry requires a recorded integration failure")
@@ -172,12 +183,20 @@ def retry_task(store, tid, sid, evidence, brief=None, action="retry"):
         for other in doc["streams"].values():
             if other.get("active_session") and sid in dag_state.upstream_ids(doc, other):
                 raise policy.Blocked("dependent stream %s still has a registered stage" % other["id"])
+        if action in ("strategy", "replan"):
+            expected = "change_strategy" if action == "strategy" else "replan"
+            sc = tstore.recovery_status()["scopes"].get(sid)
+            if not sc or sc["state"] != expected:
+                raise recovery.RecoveryBlocked(
+                    "%s requires scope %s to be in %s state" % (action, sid, expected)
+                )
         with tstore.publish(doc) as outcome:
             if action == "retry":
                 outcome.record_failure(sid, evidence, ["coordinator_retry"], ref=s["ref"], base_sha=doc["base"]["sha"])
-            elif action in ("strategy", "replan"):
-                method = "record_strategy_change" if action == "strategy" else "record_replan"
-                doc["recovery_outbox"] = {"id": state.new_id(), "effects": [(method, [sid, evidence], {})]}
+            elif action == "strategy":
+                outcome.record_strategy_change(sid, evidence)
+            elif action == "replan":
+                outcome.record_replan(sid, evidence)
             if brief is not None:
                 s["brief"] = brief
             s.update(state="ready", evidence_status=None, last_error=evidence)

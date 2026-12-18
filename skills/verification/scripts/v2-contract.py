@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -19,9 +20,10 @@ import re
 import stat
 import subprocess
 import sys
+import tokenize
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
@@ -133,13 +135,35 @@ def _check_within_worktree(wt_real: str, full_path: str, relpath: str) -> None:
         raise ContractError(f"symlink escapes worktree root: {relpath} -> {resolved}", code=2)
 
 
+_TYPE_COMMENT_RE = re.compile(r"^#\s*type\s*:")
+_TRIPLE_SLASH_DIRECTIVE_RE = re.compile(
+    r"^///\s*<(?:reference|amd-[a-z0-9-]+)\b[^>]*/>\s*$",
+    re.IGNORECASE,
+)
+_MERGEABLE_PUNCT_PAIRS = frozenset({
+    "--", "++", "==", "!=", "<=", ">=", "<<", ">>",
+    "&&", "||", "=>", "??", "?.", "..", "**",
+    "//", "/*", "*/",
+    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "::",
+})
+
+
 def _normalize_python(raw: bytes) -> bytes:
-    """Normalize Python source via AST dump; fall back to raw bytes on error."""
+    """Normalize Python source via AST dump plus # type: comments; fall back to raw bytes on error."""
     try:
         src = raw.decode("utf-8")
         tree = ast.parse(src)
-        return ast.dump(tree, include_attributes=False).encode("utf-8")
-    except (UnicodeDecodeError, SyntaxError, ValueError, TypeError):
+        type_comments: List[str] = []
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type == tokenize.COMMENT:
+                stripped = tok.string.strip()
+                if _TYPE_COMMENT_RE.match(stripped):
+                    type_comments.append(" ".join(stripped.split()))
+        dumped = ast.dump(tree, include_attributes=False)
+        if type_comments:
+            dumped = dumped + "\n" + "\n".join(type_comments)
+        return dumped.encode("utf-8")
+    except (UnicodeDecodeError, SyntaxError, ValueError, TypeError, tokenize.TokenError):
         return raw
 
 
@@ -147,30 +171,45 @@ def _is_word_char(ch: str) -> bool:
     return ch.isalnum() or ch in ("_", "$")
 
 
-def _tokenize_c_like(src: str) -> Optional[List[Tuple[str, str]]]:
+def _tokenize_c_like(
+    src: str,
+    *,
+    preserve_triple_slash: bool = False,
+) -> Optional[List[Tuple[str, str, bool]]]:
     """Tokenize .proto / .d.ts source, stripping comments and outside-string whitespace.
 
     Preserves single-quoted, double-quoted, and backtick string literals verbatim
     (with backslash escapes) so comment markers inside strings are never stripped.
+    When ``preserve_triple_slash`` is True (.d.ts), preserves TypeScript triple-slash
+    directives (``/// <reference .../>`` and ``/// <amd-.../>``).
     Returns None on unterminated string literals or unterminated block comments.
     """
-    tokens: List[Tuple[str, str]] = []
+    tokens: List[Tuple[str, str, bool]] = []
     i = 0
     n = len(src)
+    had_sep = False
 
     while i < n:
         ch = src[i]
 
         # Skip outside-string whitespace.
         if ch.isspace():
+            had_sep = True
             i += 1
             continue
 
         # Line comment: //...
         if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            start = i
             i += 2
             while i < n and src[i] != "\n":
                 i += 1
+            comment_text = src[start:i].rstrip("\r").strip()
+            if preserve_triple_slash and _TRIPLE_SLASH_DIRECTIVE_RE.match(comment_text):
+                tokens.append(("DIRECTIVE", comment_text, had_sep))
+                had_sep = True
+            else:
+                had_sep = True
             continue
 
         # Block comment: /*...*/
@@ -185,6 +224,7 @@ def _tokenize_c_like(src: str) -> Optional[List[Tuple[str, str]]]:
                 i += 1
             if not closed:
                 return None
+            had_sep = True
             continue
 
         # String literal: '...', "...", or `...`
@@ -209,7 +249,8 @@ def _tokenize_c_like(src: str) -> Optional[List[Tuple[str, str]]]:
                 i += 1
             if not closed:
                 return None
-            tokens.append(("STR", src[start:i]))
+            tokens.append(("STR", src[start:i], had_sep))
+            had_sep = False
             continue
 
         # Word token (identifier, keyword, or number).
@@ -218,32 +259,45 @@ def _tokenize_c_like(src: str) -> Optional[List[Tuple[str, str]]]:
             i += 1
             while i < n and _is_word_char(src[i]):
                 i += 1
-            tokens.append(("WORD", src[start:i]))
+            tokens.append(("WORD", src[start:i], had_sep))
+            had_sep = False
             continue
 
         # Single punctuation / operator character.
-        tokens.append(("PUNCT", ch))
+        tokens.append(("PUNCT", ch, had_sep))
+        had_sep = False
         i += 1
 
     return tokens
 
 
-def _normalize_c_like(raw: bytes) -> bytes:
+def _normalize_c_like(raw: bytes, *, preserve_triple_slash: bool = False) -> bytes:
     """Normalize .proto / .d.ts source; fall back to raw bytes on decode/lexer error."""
     try:
         src = raw.decode("utf-8")
     except UnicodeDecodeError:
         return raw
-    tokens = _tokenize_c_like(src)
+    tokens = _tokenize_c_like(src, preserve_triple_slash=preserve_triple_slash)
     if tokens is None:
         return raw
     parts: List[str] = []
     prev_kind = ""
-    for kind, text in tokens:
+    prev_text = ""
+    for kind, text, had_sep in tokens:
         if prev_kind == "WORD" and kind == "WORD":
+            parts.append(" ")
+        elif parts and (prev_kind == "DIRECTIVE" or kind == "DIRECTIVE"):
+            parts.append("\n")
+        elif (
+            prev_kind == "PUNCT"
+            and kind == "PUNCT"
+            and had_sep
+            and (prev_text + text) in _MERGEABLE_PUNCT_PAIRS
+        ):
             parts.append(" ")
         parts.append(text)
         prev_kind = kind
+        prev_text = text
     return "".join(parts).encode("utf-8")
 
 
@@ -261,8 +315,10 @@ def normalize_contract_bytes(relpath: str, raw: bytes, hash_mode: str = "semanti
     lower = relpath.lower()
     if lower.endswith(".py"):
         return _normalize_python(raw)
-    if lower.endswith(".proto") or lower.endswith(".d.ts"):
-        return _normalize_c_like(raw)
+    if lower.endswith(".proto"):
+        return _normalize_c_like(raw, preserve_triple_slash=False)
+    if lower.endswith(".d.ts"):
+        return _normalize_c_like(raw, preserve_triple_slash=True)
     return raw
 
 

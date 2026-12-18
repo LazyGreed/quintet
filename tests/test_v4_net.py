@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import copy
 import json
 import subprocess
 import sys
@@ -477,7 +478,7 @@ class TestV4Net(unittest.TestCase):
         self.assertEqual(updated["federation_meta"], {"owner": "ops"})
         self.assertEqual(updated["streams"]["b2"]["repo"], "/tmp/repos/beta")
         self.assertEqual(updated["streams"]["b2"]["base"], "develop")
-        self.assertEqual(report["newly_constrained_streams"], ["b1"])
+        self.assertEqual(report["newly_constrained_streams"], ["b1", "b2"])
 
         # Re-adding an already-present edge should not report newly constrained streams
         updated2, report2 = v4_net.extend_net(updated, add_edges=["a1:b1"])
@@ -583,6 +584,72 @@ class TestV4Net(unittest.TestCase):
             rep_comp_permit["errors"],
         )
 
+
+    def test_dead_end_place_and_missing_t_invalidate_rejected(self) -> None:
+        base_plan = {
+            "streams": [
+                {"id": "s1", "project": "p1", "write": ["a/**"], "contract_exports": ["a/api.py"]},
+                {"id": "s2", "project": "p2", "write": ["b/**"], "depends": ["s1"]},
+            ]
+        }
+        net = v4_net.compile_net(base_plan)
+        self.assertTrue(v4_net.verify_net(net)["ok"])
+
+        # Inject a dead-end intermediate place that has no path to any terminal sink
+        bad_dead = copy.deepcopy(net)
+        bad_dead["places"]["P_dead_end"] = {"kind": "stream_state"}
+        bad_dead["transitions"].append(
+            {
+                "id": "T_to_dead:s1",
+                "kind": "verify",
+                "stream": "s1",
+                "inputs": {"P_active": 1},
+                "outputs": {"P_dead_end": 1},
+            }
+        )
+        rep_dead = v4_net.verify_net(bad_dead)
+        self.assertFalse(rep_dead["ok"])
+        self.assertTrue(
+            any(e["code"] == "dead_end_place" and e.get("place") == "P_dead_end" for e in rep_dead["errors"]),
+            rep_dead["errors"],
+        )
+
+        # Remove global T_invalidate transition
+        bad_inv = copy.deepcopy(net)
+        bad_inv["transitions"] = [
+            t for t in bad_inv["transitions"] if t.get("id") != "T_invalidate"
+        ]
+        rep_inv = v4_net.verify_net(bad_inv)
+        self.assertFalse(rep_inv["ok"])
+        self.assertTrue(
+            any(e["code"] == "invalid_t_invalidate" for e in rep_inv["errors"]),
+            rep_inv["errors"],
+        )
+
+    def test_extend_net_newly_constrained_includes_add_locks_and_parse_plan_workspaces(self) -> None:
+        plan_path = self._write_file(
+            "p.json",
+            json.dumps(
+                {
+                    "streams": [
+                        {"id": "s1", "project": "alpha", "write": ["src/a.py"]},
+                        {"id": "s2", "project": "beta", "write": ["src/b.py"]},
+                    ]
+                }
+            ),
+        )
+        ws_dict = {
+            "alpha": {"repo_root": "/tmp/repos/alpha", "default_branch": "main", "account": "acct-a"},
+            "beta": {"repo_root": "/tmp/repos/beta", "default_branch": "dev", "account": "acct-b"},
+        }
+        parsed = v4_net.parse_plan(plan_path, workspaces=ws_dict)
+        net = v4_net.compile_net(parsed)
+        self.assertEqual(net["streams"]["s1"]["repo"], "/tmp/repos/alpha")
+        self.assertEqual(net["streams"]["s2"]["base"], "dev")
+
+        updated, report = v4_net.extend_net(net, add_locks=["s2:beta:src/extra.py"])
+        self.assertTrue(report["ok"])
+        self.assertIn("s2", report["newly_constrained_streams"])
 
 if __name__ == "__main__":
     unittest.main()

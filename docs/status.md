@@ -67,12 +67,15 @@ five commits. Earlier project installs from the intermediate installer commit
 - ADR 0009 (`9591d4d`) adds multi-project V2 federation and unlimited-by-zero limits;
   ADR 0010 (`5f17fe1`, `7bed483`) adds the experimental V4 Colored Workflow Net kernel
   (`v4-net.py`, `v4-ledger.py`, `v4-driver.py`), bridged to real V2/Git execution with
-  `bench/compare_v2_v4.py` in `319f8b8` and hardened with multi-stream per-repo
-  integration landing, Vera JOIN verdict and contract manifest verification in
-  `preflight-all --exec`, atomic ledger locking, and real-execution V2 vs V4 benchmarking.
-  Both have offline unit/E2E and benchmark coverage in CI (`tests/test_v2_*.py`,
-  `tests/test_v4_*.py`, `tests/install-e2e/v4-workflow.sh`); live V4/V2 comparisons
-  are `NOT RUN`.
+  `bench/compare_v2_v4.py` in `319f8b8` and hardened in `fb4f2f1` with
+  `_quintet_common.py`, 2-stage `T_verify` and typed failure classes, the `brief`
+  compiler, semantic contract hashing (`v2-contract.py`), multi-stream per-repo
+  integration landing (`land --exec`), Vera `JOIN` verdict and contract manifest
+  verification in `preflight-all --exec`, atomic ledger locking, quota/limits
+  coverage, and real-execution V2 vs V4 benchmarking. Both have offline unit/E2E
+  and benchmark coverage in CI (`tests/test_v2_*.py`, `tests/test_rt_quota.py`,
+  `tests/test_v4_*.py`, `tests/test_v2_v4_bench.py`,
+  `tests/install-e2e/v4-workflow.sh`); live V4/V2 comparisons are `NOT RUN`.
 
 ## Remote CI
 
@@ -198,10 +201,10 @@ This is the only full list. Other pages summarize it in one line.
 | Live direct continuation | `NOT RUN` | All four adapters have source and offline evidence for [direct continuation](../runtime/README.md#direct-session-continuation). |
 | Python 3.8 interpreter | `NOT RUN` | None installed. Only the `feature_version=(3, 8)` syntax parse ran. |
 | macOS | `NOT RUN` | Historical observations were on Linux. |
-| Historical sandbox-enabled CI | `NOT RUN` | No runner observation was recorded for the earlier revision. CI does not run the live scripts, self-test or benchmark. |
+| Historical sandbox-enabled CI | `NOT RUN` | No runner observation was recorded for the earlier sandbox-era revision. Current `.github/workflows/ci.yml` runs the runtime unit tests, offline self-tests (`tests/live-rt-selftest.py`, `tests/live-graph.py --self-test`), installer/TUI E2E, V2/V4 E2E, and `tests/test_v2_v4_bench.py`, while skipping live provider runs and `bench/run.py`. |
 | Byte-for-byte compatibility of native-only Pi installs with the pre-runtime installer | `NOT RUN` | No comparison was made on the s3 installer. |
 | Live comparison of workflow `v1` and `v2` | `NOT RUN` | The benchmark has offline fixtures and a trial plan only. See [Workflow evaluation](evaluation.md). |
-| Live comparison of workflow `v4` and `v2` | `NOT RUN` | Experimental V4 (`5f17fe1`, `7bed483`, bridged to real V2/Git execution in `319f8b8` and hardened with multi-stream per-repo integration landing, Vera JOIN verdict and contract manifest verification in `preflight-all --exec`, atomic ledger locking, and real-execution [`bench/compare_v2_v4.py`](../bench/compare_v2_v4.py)) has offline unit/E2E and benchmark coverage only; no live model trial has run. |
+| Live comparison of workflow `v4` and `v2` | `NOT RUN` | Experimental V4 (`5f17fe1`, `7bed483`, bridged to real V2/Git execution in `319f8b8`, hardened in `fb4f2f1` with 2-stage `T_verify`, `brief` compiler, semantic contracts, multi-stream per-repo landing, Vera `JOIN` + contract manifest verification in `preflight-all --exec`, atomic ledger locking, and real-execution [`bench/compare_v2_v4.py`](../bench/compare_v2_v4.py)) has offline unit/E2E and benchmark coverage in CI only; no live model trial has run. |
 | Historical Codex live write-denial | `NOT RUN` | The historical judge missed the Codex result shape. Earlier denial evidence was specific to the harness and test setup. |
 | Pi result shapes against the real stream | `unverified` | The Pi adapter and fixtures are synthetic. |
 | Codex policy in a live trusted-host turn | `NOT RUN` | Offline fixtures check the policy request and echo. |

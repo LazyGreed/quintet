@@ -520,9 +520,9 @@ PY
 assert_codex_skills() {
   local skills_dir="$1" skill tool
   for skill in architecture domain-modeling documentation research alien-science-ideation weight-space-network-audit; do
-    diff -r -- "$root/skills/$skill" "$skills_dir/$skill"
+    diff -r -x __pycache__ -x '*.pyc' -- "$root/skills/$skill" "$skills_dir/$skill"
   done
-  diff -r -- "$root/skills/verification/scripts" "$skills_dir/verification/scripts"
+  diff -r -x __pycache__ -x '*.pyc' -- "$root/skills/verification/scripts" "$skills_dir/verification/scripts"
   for tool in check-graph.sh check-ownership.sh check-readonly.sh; do
     [[ -x "$skills_dir/verification/scripts/$tool" ]] || return 1
   done
@@ -688,4 +688,28 @@ for skills in installations:
         assert bundled.read_bytes() == (root / f'workflows/{edition}.md').read_bytes(), bundled
 print(f'installed workflow links PASS: {len(installations)} layouts')
 PY
+
+  # Verify install_skills() skips repo __pycache__ / *.pyc and --uninstall-runtime sweeps
+  # skills/verification/scripts/__pycache__ without leaving orphan directories behind.
+  local pycache_src="$tmp/pycache-src" pycache_proj="$tmp/pycache-proj" pycache_rt_proj="$tmp/pycache-rt-proj"
+  local pycache_data="$tmp/pycache-data" pycache_cfg="$tmp/pycache-cfg"
+  mkdir -p "$pycache_src" "$pycache_proj" "$pycache_rt_proj" "$pycache_data" "$pycache_cfg"
+  tar -C "$root" --exclude='.git' -cf - . | tar -C "$pycache_src" -xf -
+  mkdir -p "$pycache_src/skills/verification/scripts/__pycache__"
+  printf 'fake-pyc' > "$pycache_src/skills/verification/scripts/__pycache__/leaked.cpython-312.pyc"
+  printf 'stray-pyc' > "$pycache_src/skills/verification/scripts/stray.pyc"
+  "$pycache_src/install.sh" --harness claude --scope project --target "$pycache_proj" --no-tui --no-web > "$tmp/pycache-install"
+  [[ -z "$(find "$pycache_proj" \( -name '__pycache__' -o -name '*.pyc' \) -print -quit)" ]]
+  QUINTET_RT_TESTING=1 QUINTET_RT_FAKE_ADAPTER=1 XDG_DATA_HOME="$pycache_data" XDG_CONFIG_HOME="$pycache_cfg" \
+    "$pycache_src/install.sh" --harness claude --scope project --target "$pycache_rt_proj" --felix codex --no-tui --no-web \
+    > "$tmp/pycache-rt-install"
+  [[ -z "$(find "$pycache_data/quintet" \( -name '__pycache__' -o -name '*.pyc' \) -print -quit)" ]]
+  python3 -c "import sys; sys.path.insert(0, sys.argv[1]); import _quintet_common" \
+    "$pycache_data/quintet/skills/verification/scripts"
+  [[ -d "$pycache_data/quintet/skills/verification/scripts/__pycache__" ]]
+  QUINTET_RT_TESTING=1 QUINTET_RT_FAKE_ADAPTER=1 XDG_DATA_HOME="$pycache_data" XDG_CONFIG_HOME="$pycache_cfg" \
+    "$pycache_src/install.sh" --scope project --target "$pycache_rt_proj" --uninstall-runtime --no-tui --no-web \
+    > "$tmp/pycache-rt-uninstall"
+  [[ ! -e "$pycache_data/quintet/skills/verification/scripts/__pycache__" ]]
+  [[ ! -e "$pycache_data/quintet" ]]
 }

@@ -15,9 +15,11 @@ _STDERR_TRUNC_MARK = b"\n[truncated: stderr size cap reached]\n"
 class Emitter:
     """Callable handed to adapters. Injects session.started first, tracks the native id, rejects bad events."""
 
-    def __init__(self, store, sid, harness, writer, on_write=None):
+    def __init__(self, store, sid, harness, writer, on_write=None, raw_cap=None, texts_cap=None):
         self.store, self.sid, self.harness, self.writer = store, sid, harness, writer
         self.on_write = on_write
+        self._raw_cap = raw_cap
+        self._texts_cap = texts_cap
         self.native = store.read(sid).get("native_session_id")
         self.started, self.texts, self.lock = False, [], threading.Lock()
         self.text_len, self.text_cut = 0, False
@@ -26,7 +28,10 @@ class Emitter:
         self.rawfd = os.open(store.path(sid, "raw.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
 
     def _limits(self):
-        return RAW_CAP, TEXTS_CAP
+        return (
+            self._raw_cap if self._raw_cap is not None else RAW_CAP,
+            self._texts_cap if self._texts_cap is not None else TEXTS_CAP,
+        )
 
     def raw(self, line):
         data = (self.redactor.text(line) + "\n").encode("utf-8", "replace")
@@ -236,14 +241,15 @@ def _unsplice_stderr(saved, thread):
         thread.join(2)
 
 
-def _spawn_file_redactor(read_fd, path, redactor):
+def _spawn_file_redactor(read_fd, path, redactor, max_bytes=None):
     out = None
+    cap = STDERR_CAP if max_bytes is None else max_bytes
     try:
         out = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         thread = threading.Thread(
             target=_redact_fd,
             args=(read_fd, out, redactor),
-            kwargs={"max_bytes": STDERR_CAP, "close_write": True},
+            kwargs={"max_bytes": cap, "close_write": True},
             name="qrt-harness-err",
             daemon=True,
         )

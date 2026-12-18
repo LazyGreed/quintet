@@ -131,9 +131,11 @@ class TestV2V4Bench(unittest.TestCase):
         spec.loader.exec_module(mod)
 
         v4_src = inspect.getsource(mod.run_v4_scenario)
-        # No synthetic ledger-only verdict shortcut
-        self.assertNotIn('"--verdict"', v4_src)
-        self.assertNotIn("'--verdict'", v4_src)
+        v4_verify_src = inspect.getsource(mod._v4_verify)
+        # Fail-closed real verify must pass --worktree, --exec, and explicit verdict/verdict-file
+        self.assertIn('"--worktree"', v4_verify_src)
+        self.assertIn('"--exec"', v4_verify_src)
+        self.assertTrue('"--verdict"' in v4_verify_src or '"--verdict-file"' in v4_verify_src)
         # No raw merge or reset bypasses on repo_core/repo_app outside v4-driver.py
         self.assertNotIn('_git(core, "merge"', v4_src)
         self.assertNotIn('_git(app, "merge"', v4_src)
@@ -210,7 +212,10 @@ class TestV2V4Bench(unittest.TestCase):
                     for c in verifies:
                         self.assertIn("--worktree", c, f"{scenario}: verify missing --worktree: {c}")
                         self.assertIn("--exec", c, f"{scenario}: verify missing --exec: {c}")
-                        self.assertNotIn("--verdict", c, f"{scenario}: synthetic --verdict found: {c}")
+                        self.assertTrue(
+                            "--verdict" in c or "--verdict-file" in c,
+                            f"{scenario}: fail-closed verify missing --verdict/--verdict-file: {c}",
+                        )
 
                     self.assertEqual(len(preflights), 1, f"{scenario}: expected 1 preflight-all")
                     self.assertIn("--exec", preflights[0], f"{scenario}: preflight-all missing --exec")
@@ -236,6 +241,96 @@ class TestV2V4Bench(unittest.TestCase):
                                 ("merge", "reset"),
                                 f"{scenario}: raw git {git_args} bypass on {resolved}",
                             )
+
+    def test_v2_arm_parity_lands_targets_and_exercises_real_fault_injection(self) -> None:
+        spec = importlib.util.spec_from_file_location("compare_v2_v4_v2_parity", BENCH_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        orig_coord_cmd = mod.ArmContext.coord_cmd
+        recorded: dict[str, list[tuple[list[str], int]]] = {s: [] for s in EXPECTED_SCENARIOS}
+
+        def spy_coord_cmd(self_ctx, argv, cwd=None, check=True):
+            proc = orig_coord_cmd(self_ctx, argv, cwd=cwd, check=check)
+            if self_ctx.arm == "v2":
+                recorded[self_ctx.scenario].append((list(argv), proc.returncode))
+            return proc
+
+        with tempfile.TemporaryDirectory(prefix="test-v2-parity-audit-") as tmp:
+            tmp_path = Path(tmp)
+            fixture_root = tmp_path / "fixture"
+            base_shas = mod.build_frozen_fixture(fixture_root)
+
+            with mock.patch.object(mod.ArmContext, "coord_cmd", spy_coord_cmd):
+                for scenario in EXPECTED_SCENARIOS:
+                    work_root = tmp_path / f"v2_{scenario}"
+                    work_root.mkdir(parents=True, exist_ok=True)
+                    row = mod.run_v2_scenario(scenario, fixture_root, base_shas, work_root)
+                    self.assertTrue(row["passed"], f"V2 scenario {scenario} failed: {row}")
+                    self.assertTrue(row["rollback_ok"], f"V2 scenario {scenario} rollback_ok=False")
+
+                    core_repo = work_root / "repos" / "repo_core"
+                    app_repo = work_root / "repos" / "repo_app"
+                    core_head = mod._git(core_repo, "rev-parse", "HEAD").stdout.strip()
+                    app_head = mod._git(app_repo, "rev-parse", "HEAD").stdout.strip()
+
+                    if scenario in (
+                        "S1_single_stream",
+                        "S2_parallel_4",
+                        "S3_contract_cutoff",
+                        "S4_failure_recovery",
+                        "S5_dynamic_extend",
+                    ):
+                        self.assertNotEqual(
+                            core_head,
+                            base_shas["repo_core"],
+                            f"V2 {scenario} did not land onto repo_core target branch",
+                        )
+                    if scenario == "S3_contract_cutoff":
+                        self.assertNotEqual(
+                            app_head,
+                            base_shas["repo_app"],
+                            "V2 S3 did not land onto repo_app target branch",
+                        )
+                        jf_ok = [
+                            cmd
+                            for cmd, rc in recorded[scenario]
+                            if len(cmd) >= 4 and cmd[2].endswith("v2-gate.py") and cmd[3] == "join-federated" and rc == 0
+                        ]
+                        self.assertEqual(len(jf_ok), 1, "V2 S3 must land via v2-gate.py join-federated")
+                    if scenario == "S4_failure_recovery":
+                        failed_verify = [
+                            cmd
+                            for cmd, rc in recorded[scenario]
+                            if len(cmd) >= 4 and cmd[2].endswith("v2-gate.py") and cmd[3] == "verify-stream" and rc != 0
+                        ]
+                        self.assertEqual(
+                            len(failed_verify),
+                            2,
+                            "V2 S4 must trigger 2 real verify-stream ownership failures",
+                        )
+                    if scenario == "S6_saga_rollback":
+                        self.assertEqual(core_head, base_shas["repo_core"], "V2 S6 failed to restore repo_core")
+                        self.assertEqual(app_head, base_shas["repo_app"], "V2 S6 left repo_app modified")
+                        jf_fail = [
+                            cmd
+                            for cmd, rc in recorded[scenario]
+                            if len(cmd) >= 4 and cmd[2].endswith("v2-gate.py") and cmd[3] == "join-federated" and rc == 1
+                        ]
+                        self.assertEqual(len(jf_fail), 1, "V2 S6 must trigger real join-federated Phase-2 failure")
+                        fed_plans = [
+                            cmd
+                            for cmd, rc in recorded[scenario]
+                            if "federation-plan" in cmd and rc == 0
+                        ]
+                        self.assertGreaterEqual(len(fed_plans), 2, "V2 S6 must query check-recovery.py federation-plan")
+                        fed_reverts = [
+                            cmd
+                            for cmd, rc in recorded[scenario]
+                            if "federation-record" in cmd and "reverted" in cmd and rc == 0
+                        ]
+                        self.assertEqual(len(fed_reverts), 1, "V2 S6 must record Saga revert in check-recovery.py")
 
 
 if __name__ == "__main__":

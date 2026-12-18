@@ -263,12 +263,22 @@ def act_uninstall(a):
     marker = os.path.join(qroot, ".quintet-runtime-blocked")
     if os.path.isfile(marker) and not os.path.islink(marker):
         drop(marker)
+    bundled_dirs = [os.path.join(qroot, rel) for rel in
+                    ("skills", "skills/verification", "skills/verification/scripts",
+                     "skills/verification/scripts/__pycache__")]
+    bundled_safe = not any(os.path.islink(d) for d in bundled_dirs)
     if not dry:
-        for root, dirs, files in os.walk(os.path.join(qroot, "runtime"), topdown=False):
-            if os.path.basename(root) == "__pycache__":
-                for f in files:
-                    if f.endswith(".pyc"):
-                        os.remove(os.path.join(root, f))
+        walk_roots = [os.path.join(qroot, "runtime")]
+        if bundled_safe:
+            walk_roots.append(os.path.join(qroot, "skills", "verification", "scripts"))
+        for walk_root in walk_roots:
+            for root, dirs, files in os.walk(walk_root, topdown=False):
+                if os.path.basename(root) == "__pycache__" and not os.path.islink(root):
+                    for f in files:
+                        if f.endswith(".pyc"):
+                            fp = os.path.join(root, f)
+                            if not os.path.islink(fp):
+                                os.remove(fp)
     if kept == 0 and os.path.isfile(manifest) and not os.path.islink(manifest):
         drop(manifest)
     drop(record)
@@ -278,9 +288,7 @@ def act_uninstall(a):
                  os.path.join(qroot, "runtime", "quintet_rt", "adapters"),
                  os.path.join(qroot, "runtime", "quintet_rt"), os.path.join(qroot, "runtime"),
                  os.path.join(qroot, "agents")]
-        bundled_dirs = [os.path.join(qroot, rel) for rel in
-                        ("skills", "skills/verification", "skills/verification/scripts")]
-        if not any(os.path.islink(d) for d in bundled_dirs):
+        if bundled_safe:
             cands.extend(reversed(bundled_dirs))
         cands.append(qroot)
         for d in cands:

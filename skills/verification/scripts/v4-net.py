@@ -33,7 +33,6 @@ from _quintet_common import (  # noqa: E402
 )
 
 EXIT_OK = 0
-EXIT_GATE_FAIL = 1
 EXIT_VIOLATION = 2
 
 ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -444,7 +443,7 @@ def _normalize_stream(
 
     canonical_locks = sorted({(project, p) for p in writes})
 
-    return {
+    result: dict[str, Any] = {
         "id": sid,
         "project": project,
         "repo": repo,
@@ -460,10 +459,35 @@ def _normalize_stream(
         "locks": [[proj, path] for proj, path in canonical_locks],
     }
 
+    goal = str(raw.get("goal") or "").strip()
+    if goal:
+        result["goal"] = goal
+
+    raw_dne = raw.get("do_not_edit") if raw.get("do_not_edit") is not None else raw.get("do-not-edit")
+    do_not_edit = [_normalize_path(p) for p in _dedupe_preserve(_split_list_value(raw_dne))]
+    if do_not_edit:
+        result["do_not_edit"] = do_not_edit
+
+    raw_reads = raw.get("reads") if raw.get("reads") is not None else raw.get("read")
+    reads = [_normalize_path(p) for p in _dedupe_preserve(_split_list_value(raw_reads))]
+    if reads:
+        result["reads"] = reads
+
+    raw_accept = raw.get("accept")
+    if isinstance(raw_accept, list):
+        accept_list = [str(item).strip() for item in raw_accept if str(item).strip()]
+        if accept_list:
+            result["accept"] = accept_list
+    elif isinstance(raw_accept, str) and raw_accept.strip():
+        result["accept"] = raw_accept.strip()
+
+    return result
+
 
 def parse_plan(
     plan_path: str | Path,
     workspaces_path: str | Path | None = None,
+    workspaces: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Parse a blank-line-separated `key: value` plan file or JSON manifest."""
     p = Path(plan_path)
@@ -477,7 +501,10 @@ def parse_plan(
     if not stripped:
         raise ValidationError("malformed_plan", f"Plan file is empty: {p}")
 
-    workspaces = parse_workspaces(workspaces_path) if workspaces_path else {}
+    ws_map: dict[str, dict[str, str]] = copy.deepcopy(workspaces) if isinstance(workspaces, dict) else {}
+    if workspaces_path:
+        ws_map.update(parse_workspaces(workspaces_path))
+    workspaces = ws_map
     embedded_limits: dict[str, Any] | None = None
 
     if p.suffix.lower() == ".json" or stripped[0] in "{[":
@@ -1328,6 +1355,37 @@ def _check_sink_reachability_and_invariants(
 
     streams = net.get("streams", {})
     transitions = net.get("transitions", [])
+    invalidate_ts = [
+        t for t in transitions if t.get("id") == "T_invalidate" or t.get("kind") == "contract_invalidate"
+    ]
+    if not invalidate_ts:
+        errors.append(
+            {
+                "check": "sink_reachability_and_t_invariant",
+                "code": "invalid_t_invalidate",
+                "message": "Net is missing required T_invalidate transition",
+            }
+        )
+    else:
+        for inv_t in invalidate_ts:
+            inv_in = inv_t.get("inputs") or {}
+            inv_out = inv_t.get("outputs") or {}
+            if (
+                "P_contract" not in inv_in
+                or "P_contract" not in inv_out
+                or inv_t.get("guard") != "G_invalidate"
+            ):
+                errors.append(
+                    {
+                        "check": "sink_reachability_and_t_invariant",
+                        "code": "invalid_t_invalidate",
+                        "message": (
+                            f"T_invalidate transition {inv_t.get('id')!r} must consume/produce P_contract "
+                            "and enforce guard G_invalidate"
+                        ),
+                        "transition": inv_t.get("id"),
+                    }
+                )
     by_stream: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     for t in transitions:
         sid = t.get("stream")
@@ -1437,8 +1495,34 @@ def _check_sink_reachability_and_invariants(
                 }
             )
 
+        # Detect dead-end intermediate places: every reachable place must be able to reach a terminal sink
+        terminal_sinks = ("P_landed", "P_failed", "P_compensated")
+        rev_adj: dict[str, list[str]] = collections.defaultdict(list)
+        for src_p, edges in place_adj.items():
+            for dst_p, _ in edges:
+                rev_adj[dst_p].append(src_p)
+        can_reach_sink: set[str] = {s for s in terminal_sinks if s in visited_places}
+        rq = collections.deque(can_reach_sink)
+        while rq:
+            cur_p = rq.popleft()
+            for prev_p in rev_adj.get(cur_p, ()):
+                if prev_p in visited_places and prev_p not in can_reach_sink:
+                    can_reach_sink.add(prev_p)
+                    rq.append(prev_p)
+        for p in sorted(visited_places):
+            if p not in can_reach_sink:
+                errors.append(
+                    {
+                        "check": "sink_reachability_and_t_invariant",
+                        "code": "dead_end_place",
+                        "message": f"Stream {sid!r} reachable place {p!r} cannot reach any terminal sink",
+                        "stream": sid,
+                        "place": p,
+                    }
+                )
+
         # Verify T-invariant conservation (net_delta == 0) on every reachable terminal sink
-        for sink in ("P_landed", "P_failed", "P_compensated"):
+        for sink in terminal_sinks:
             if sink not in visited_places:
                 continue
             net_locks, net_permits = visited_places[sink]
@@ -1552,6 +1636,7 @@ def extend_net(
         if sid in streams:
             raise ValidationError("duplicate_stream", f"Stream {sid!r} already exists in net", {"id": sid})
         streams[sid] = norm
+        newly_constrained.add(sid)
 
     for edge in add_edges or []:
         if isinstance(edge, str):
@@ -1594,6 +1679,8 @@ def extend_net(
         _validate_identifier(proj, "project")
         norm_path = _normalize_path(raw_path)
         lock_set = {(lk[0], lk[1]) for lk in streams[sid].get("locks", [])}
+        if (proj, norm_path) not in lock_set:
+            newly_constrained.add(sid)
         lock_set.add((proj, norm_path))
         streams[sid]["locks"] = [[p, path] for p, path in sorted(lock_set)]
         if proj == streams[sid]["project"] and norm_path not in streams[sid]["write"]:
@@ -1708,7 +1795,7 @@ def _cmd_extend(args: argparse.Namespace) -> int:
         else:
             raise ValidationError("invalid_stream", "--add-stream-json must decode to a JSON object or array")
     if args.add_plan:
-        plan_data = parse_plan(args.add_plan)
+        plan_data = parse_plan(args.add_plan, workspaces=net.get("workspaces") or None)
         add_streams.extend(plan_data["streams"])
 
     try:

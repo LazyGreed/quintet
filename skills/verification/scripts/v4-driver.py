@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -28,13 +29,13 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from _quintet_common import (  # noqa: E402
-    GIT_ENV_DROP as _GIT_ENV_DROP,
     atomic_write_json as _common_atomic_write_json,
     clean_git_env as _clean_git_env,
 )
 
 NET_FILENAME = "net.json"
 LEDGER_NET_FILENAME = "ledger-net.json"
+DEFAULT_MECH_TIMEOUT_SEC = 300
 
 _V2_WORKSPACE_SCRIPT = _SCRIPTS_DIR / "v2-workspace.py"
 _WORKTREE_PLACEMENT_SCRIPT = _SCRIPTS_DIR / "worktree-placement.py"
@@ -560,6 +561,17 @@ def _integrate_streams_in_temp_worktree(
     tmp_parent = tempfile.mkdtemp(prefix="quintet-v4-integrate-")
     tmp_wt = os.path.join(tmp_parent, "wt")
     try:
+        for sid, ref_sha in stream_refs:
+            if (
+                _run_git(
+                    repo_root, "merge-base", "--is-ancestor", base_sha, ref_sha, check=False
+                ).returncode
+                != 0
+            ):
+                raise DriverError(
+                    f"stream {sid!r} ref {ref_sha} is not a descendant of {target_branch}@{base_sha}",
+                    code=1,
+                )
         _run_git(repo_root, "worktree", "add", "--detach", tmp_wt, base_sha)
         for sid, ref_sha in stream_refs:
             cur_head = _run_git(tmp_wt, "rev-parse", "--verify", "HEAD").stdout.strip()
@@ -862,6 +874,7 @@ def _cmd_init(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "repo_root": (ws.get("repo_root") or "").strip(),
                 "default_branch": (ws.get("default_branch") or "").strip(),
                 "common_dir": (ws.get("common_dir") or "").strip(),
+                "account": (ws.get("account") or "").strip(),
             }
             for pid, ws in sorted(plan_workspaces.items())
         }
@@ -1052,11 +1065,25 @@ def _classify_failure(
             return validated
     text = (detail or "").lower()
     if text:
+        if any(kw in text for kw in ("flake", "flaky", "timeout", "timed out")):
+            return "flake"
+        if any(
+            kw in text
+            for kw in (
+                "test command failed",
+                "lint command failed",
+                "mech command failed",
+                "pytest",
+                "unittest",
+                "assertionerror",
+                "traceback (most recent call last)",
+            )
+        ):
+            return "test_fail"
         if any(
             kw in text
             for kw in (
                 "merge conflict",
-                "conflict",
                 "non-fast-forward",
                 "not fast-forward",
                 "not a descendant",
@@ -1079,24 +1106,60 @@ def _classify_failure(
             )
         ):
             return "ownership"
-        if any(kw in text for kw in ("flake", "flaky", "timeout", "timed out")):
-            return "flake"
-        if any(kw in text for kw in ("test", "lint", "pytest", "unittest", "assert")):
+        if "conflict" in text:
+            return "merge_conflict"
+        if any(kw in text for kw in ("test", "lint", "assert")):
             return "test_fail"
     validated_default = v4_ledger.validate_failure_class(default)
     return validated_default or "unknown"
 
 
-def _run_shell_gate_cmd(cmd: str, cwd: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        cmd,
-        shell=True,
-        cwd=cwd,
-        env=_clean_git_env(),
-        capture_output=True,
-        text=True,
-        errors="surrogateescape",
-    )
+def _run_shell_gate_cmd(
+    cmd: str,
+    cwd: str,
+    timeout: int = DEFAULT_MECH_TIMEOUT_SEC,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        argv = shlex.split(cmd)
+    except ValueError as exc:
+        return subprocess.CompletedProcess(
+            args=[cmd],
+            returncode=2,
+            stdout="",
+            stderr=f"invalid mechanical command syntax: {exc}",
+        )
+    if not argv:
+        return subprocess.CompletedProcess(
+            args=[],
+            returncode=2,
+            stdout="",
+            stderr="empty mechanical command",
+        )
+    try:
+        return subprocess.run(
+            argv,
+            shell=False,
+            cwd=cwd,
+            env=_clean_git_env(),
+            capture_output=True,
+            text=True,
+            errors="surrogateescape",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return subprocess.CompletedProcess(
+            args=argv,
+            returncode=124,
+            stdout=exc.stdout if isinstance(exc.stdout, str) else "",
+            stderr=f"mechanical command timed out after {timeout}s: {cmd}",
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(
+            args=argv,
+            returncode=127,
+            stdout="",
+            stderr=f"failed to execute mechanical command {argv[0]!r}: {exc}",
+        )
 
 
 def _run_mechanical_gates(
@@ -1111,6 +1174,7 @@ def _run_mechanical_gates(
     lint_cmds: list[str],
     test_cmds: list[str],
     mech_cmds: list[str],
+    mech_timeout: int = DEFAULT_MECH_TIMEOUT_SEC,
 ) -> dict[str, Any]:
     """Stage 1 deterministic mechanical gates (always run before Vera)."""
     checks: list[dict[str, Any]] = []
@@ -1229,24 +1293,25 @@ def _run_mechanical_gates(
         + [("mech", c) for c in mech_cmds]
     )
     for kind, cmd_str in cmd_queue:
-        proc = _run_shell_gate_cmd(cmd_str, worktree)
+        proc = _run_shell_gate_cmd(cmd_str, worktree, timeout=mech_timeout)
         if proc.returncode != 0:
             out = (proc.stderr or proc.stdout or f"exit:{proc.returncode}").strip()
             detail = f"{kind} command failed (exit {proc.returncode}): {cmd_str}\n{out}".strip()
+            fc_cmd = "flake" if proc.returncode == 124 else "test_fail"
             checks.append(
                 {
                     "name": f"cmd:{kind}",
                     "cmd": cmd_str,
                     "ok": False,
                     "returncode": proc.returncode,
-                    "failure_class": "test_fail",
+                    "failure_class": fc_cmd,
                     "detail": out,
                 }
             )
             return {
                 "ok": False,
                 "checks": checks,
-                "failure_class": "test_fail",
+                "failure_class": fc_cmd,
                 "detail": detail,
                 "error_hash": hashlib.sha256(detail.encode("utf-8", errors="replace")).hexdigest(),
                 "computed_digest": computed_digest,
@@ -1310,6 +1375,11 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     resolved_failure_class: str | None = None
 
     if real_mode:
+        if not mechanical_only and not args.verdict_file and not args.verdict:
+            raise DriverError(
+                "real verify (--exec / --worktree) requires --verdict-file, --verdict, or --mechanical-only",
+                code=2,
+            )
         raw_wt = args.worktree or smeta.get("worktree_path")
         if not raw_wt:
             raise DriverError(
@@ -1373,6 +1443,7 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         )
 
         # Stage 1: Deterministic mechanical gates (ALWAYS before Vera)
+        mech_timeout = int(getattr(args, "mech_timeout", DEFAULT_MECH_TIMEOUT_SEC) or DEFAULT_MECH_TIMEOUT_SEC)
         stage1_result = _run_mechanical_gates(
             sid=sid,
             project=stream.get("project"),
@@ -1384,6 +1455,7 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             lint_cmds=lint_cmds,
             test_cmds=test_cmds,
             mech_cmds=mech_cmds,
+            mech_timeout=mech_timeout,
         )
 
         if mechanical_only:
@@ -1466,8 +1538,10 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         default="unknown",
                     )
             else:
-                verify_stage = "mechanical"
-                verdict = "PASS"
+                raise DriverError(
+                    "real verify (--exec / --worktree) requires --verdict-file, --verdict, or --mechanical-only",
+                    code=2,
+                )
     else:
         if not args.verdict:
             raise DriverError(
@@ -1782,37 +1856,45 @@ def _cmd_recover(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     sid = stream["id"]
 
     ledger = v4_ledger.NetLedger(state_dir)
-    marking = _require_initialized_marking(ledger)
-    tokens = marking.get("tokens") or []
+    _require_initialized_marking(ledger)
 
-    recovering_tok = f"P_recovering:{sid}"
-    if recovering_tok not in tokens:
-        raise DriverError(f"stream {sid!r} is not in P_recovering", code=1)
+    def _txn(ctx: Any) -> dict[str, Any]:
+        marking = ctx.marking
+        tokens = marking.get("tokens") or []
 
-    smeta = (marking.get("streams") or {}).get(sid, {})
-    held_counts = Counter(smeta.get("held_tokens") or [])
-    required_counts = Counter(_stream_lock_tokens(stream) + _stream_permit_tokens(stream, net["limits"]))
-    missing_counts = required_counts - held_counts
-    to_reacquire: list[str] = []
-    for tok in sorted(missing_counts):
-        to_reacquire.extend([tok] * missing_counts[tok])
+        recovering_tok = f"P_recovering:{sid}"
+        if recovering_tok not in tokens:
+            raise DriverError(f"stream {sid!r} is not in P_recovering", code=1)
 
-    evt = ledger.append(
-        tx="T_retry",
-        stream=sid,
-        project=stream["project"],
-        consumed=[recovering_tok] + to_reacquire,
-        produced=[f"P_active:{sid}"],
-        meta={"pid": args.pid},
-    )
+        smeta = (marking.get("streams") or {}).get(sid, {})
+        held_counts = Counter(smeta.get("held_tokens") or [])
+        required_counts = Counter(
+            _stream_lock_tokens(stream) + _stream_permit_tokens(stream, net["limits"])
+        )
+        missing_counts = required_counts - held_counts
+        to_reacquire: list[str] = []
+        for tok in sorted(missing_counts):
+            to_reacquire.extend([tok] * missing_counts[tok])
+
+        evt = ctx.emit(
+            tx="T_retry",
+            stream=sid,
+            project=stream["project"],
+            consumed=[recovering_tok] + to_reacquire,
+            produced=[f"P_active:{sid}"],
+            meta={"pid": args.pid},
+        )
+        return {"to_reacquire": to_reacquire, "event": evt}
+
+    _, tx_res = ledger.run_locked_transaction(_txn)
     return 0, {
         "ok": True,
         "stream": sid,
         "transition": "T_retry",
         "state": f"P_active:{sid}",
         "pid": args.pid,
-        "reacquired": to_reacquire,
-        "event": evt,
+        "reacquired": tx_res["to_reacquire"],
+        "event": tx_res["event"],
     }
 
 
@@ -1820,6 +1902,17 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     state_dir = Path(args.state_dir)
     net = _load_net(state_dir)
     ledger = v4_ledger.NetLedger(state_dir)
+    _require_initialized_marking(ledger)
+    with ledger._locked():
+        return _cmd_preflight_all_locked(args, state_dir, net, ledger)
+
+
+def _cmd_preflight_all_locked(
+    args: argparse.Namespace,
+    state_dir: Path,
+    net: dict[str, Any],
+    ledger: Any,
+) -> tuple[int, dict[str, Any]]:
     marking = _require_initialized_marking(ledger)
     tokens = marking.get("tokens") or []
     streams_meta = marking.get("streams") or {}
@@ -1863,12 +1956,21 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         real_groups: dict[tuple[str, str], list[str]] = {}
         group_tips: dict[tuple[str, str], str] = {}
         live_digests: dict[str, str] = {}
+        verified_groups_meta: list[dict[str, Any]] = []
 
         for sid in order:
             smeta = streams_meta.get(sid) or {}
             repo_root = smeta.get("repo_root")
             ref_sha = smeta.get("ref")
             if not (repo_root and ref_sha):
+                if args.exec:
+                    conflicts.append(
+                        {
+                            "stream": sid,
+                            "reason": "missing_real_binding",
+                            "detail": f"stream {sid!r} is missing repo_root or ref under --exec",
+                        }
+                    )
                 continue
             repo_real = os.path.realpath(repo_root)
             if not os.path.isdir(repo_real):
@@ -1978,6 +2080,12 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         conflicts.extend(verdict_errors)
 
         if not real_groups:
+            conflicts.append(
+                {
+                    "reason": "no_real_streams",
+                    "detail": "preflight-all --exec found no real-bound streams to verify",
+                }
+            )
             if not verdicts:
                 conflicts.append(
                     {
@@ -1985,11 +2093,11 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         "detail": "preflight-all --exec requires Vera JOIN verdict(s)",
                     }
                 )
-            elif not any(v["verdict"] == "PASS" for v in verdicts):
+            elif not all(v["verdict"] == "PASS" for v in verdicts):
                 conflicts.append(
                     {
                         "reason": "join_verdict_not_pass",
-                        "detail": "no JOIN verdict with VERDICT PASS found",
+                        "detail": "all JOIN verdicts must have VERDICT PASS",
                     }
                 )
         else:
@@ -2103,7 +2211,16 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         f"refs/heads/{int_branch}",
                         check=False,
                     )
-                    if branch_chk.returncode == 0 and branch_chk.stdout.strip() != resolved_int:
+                    if branch_chk.returncode != 0:
+                        conflicts.append(
+                            {
+                                "reason": "join_verdict_integration_ref_missing",
+                                "repo_root": repo_real,
+                                "target_branch": target_branch,
+                                "detail": f"INTEGRATION_REF branch refs/heads/{int_branch} not found",
+                            }
+                        )
+                    elif branch_chk.stdout.strip() != resolved_int:
                         conflicts.append(
                             {
                                 "reason": "join_verdict_integration_ref_stale",
@@ -2212,7 +2329,7 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                             (streams_meta.get(sid) or {}).get("digests") or {}
                         ).get("export")
                         actual_dig = cd_map.get(sid)
-                        if not actual_dig or (expected_dig and actual_dig != expected_dig):
+                        if not actual_dig or not expected_dig or actual_dig != expected_dig:
                             conflicts.append(
                                 {
                                     "reason": "join_verdict_contract_digest_mismatch",
@@ -2231,8 +2348,10 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                                 }
                             )
                             continue
-                        rec_dig = ((streams_meta.get(cd_sid) or {}).get("digests") or {}).get("export")
-                        if rec_dig and cd_val != rec_dig:
+                        rec_dig = live_digests.get(cd_sid) or (
+                            (streams_meta.get(cd_sid) or {}).get("digests") or {}
+                        ).get("export")
+                        if not rec_dig or cd_val != rec_dig:
                             conflicts.append(
                                 {
                                     "reason": "join_verdict_contract_digest_mismatch",
@@ -2241,6 +2360,18 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                                     "actual": cd_val,
                                 }
                             )
+
+                if target_tip and resolved_int:
+                    verified_groups_meta.append(
+                        {
+                            "repo_root": repo_real,
+                            "target_branch": target_branch,
+                            "base_sha": target_tip,
+                            "integration_sha": resolved_int,
+                            "integration_ref": jv["integration_ref"],
+                            "streams": list(group_sids),
+                        }
+                    )
 
         # 7. Contract manifest verification (fail-closed for all exporting streams + explicit manifests)
         explicit_manifests = list(getattr(args, "contract_manifest", None) or [])
@@ -2362,6 +2493,9 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     anchor = order[0]
     anchor_proj = net["streams"][anchor]["project"]
+    commit_meta: dict[str, Any] = {}
+    if run_real and verified_groups_meta:
+        commit_meta["preflight_verified_groups"] = verified_groups_meta
     ledger.append_batch(
         [
             {
@@ -2378,7 +2512,7 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "project": anchor_proj,
                 "consumed": ["P_saga_prepare"],
                 "produced": ["P_saga_commit"],
-                "meta": {},
+                "meta": commit_meta,
             },
         ]
     )
@@ -2389,6 +2523,79 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     }
 
 
+def _safe_rollback_target_branch(
+    repo_root: str,
+    target_branch: str,
+    base_sha: str,
+    expected_landed_sha: str | None,
+) -> None:
+    """Safely roll back target_branch to base_sha using CAS + cleanliness checks.
+
+    Never destroys uncommitted user work or concurrent commits that moved
+    target_branch past expected_landed_sha; raises DriverError with manual
+    recovery instructions instead.
+    """
+    cur_tip_proc = _run_git(
+        repo_root, "rev-parse", "--verify", f"refs/heads/{target_branch}", check=False
+    )
+    if cur_tip_proc.returncode != 0 or not cur_tip_proc.stdout.strip():
+        raise DriverError(
+            f"cannot rollback {target_branch!r} in {repo_root}: target branch ref not found; "
+            f"manual recovery required (expected base {base_sha})",
+            code=1,
+        )
+    cur_tip = cur_tip_proc.stdout.strip()
+    if cur_tip == base_sha:
+        return
+    if not expected_landed_sha:
+        raise DriverError(
+            f"refusing blind rollback of {target_branch!r} in {repo_root}: missing expected "
+            f"landed SHA (current tip {cur_tip}, base {base_sha}); manual recovery required",
+            code=1,
+        )
+    if cur_tip != expected_landed_sha:
+        raise DriverError(
+            f"refusing destructive rollback of {target_branch!r} in {repo_root}: branch moved "
+            f"concurrently to {cur_tip} (expected landed SHA {expected_landed_sha}); "
+            f"manual recovery required: inspect commits in {base_sha}..{cur_tip} and revert manually",
+            code=1,
+        )
+
+    primary_on_target, other_wt = _worktree_checked_out_branch(repo_root, target_branch)
+    if primary_on_target:
+        status_proc = _run_git(repo_root, "status", "--porcelain", check=False)
+        if status_proc.returncode != 0 or status_proc.stdout.strip() != "":
+            raise DriverError(
+                f"refusing destructive git reset --hard on {target_branch!r} in {repo_root}: "
+                f"worktree has uncommitted changes; manual recovery required: stash/commit local "
+                f"changes, then reset or revert {expected_landed_sha} back to {base_sha}",
+                code=1,
+            )
+        head_proc = _run_git(repo_root, "rev-parse", "--verify", "HEAD", check=False)
+        head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+        if head_sha != expected_landed_sha:
+            raise DriverError(
+                f"refusing destructive git reset --hard on {target_branch!r} in {repo_root}: "
+                f"HEAD is {head_sha} (expected {expected_landed_sha}); manual recovery required",
+                code=1,
+            )
+        _run_git(repo_root, "reset", "--hard", base_sha, "--")
+    elif other_wt is None:
+        _run_git(
+            repo_root,
+            "update-ref",
+            f"refs/heads/{target_branch}",
+            base_sha,
+            expected_landed_sha,
+        )
+    else:
+        raise DriverError(
+            f"cannot rollback {target_branch!r} in {repo_root}: checked out in {other_wt}; "
+            f"manual recovery required",
+            code=1,
+        )
+
+
 def _execute_compensation(
     net: dict[str, Any],
     ledger: Any,
@@ -2397,87 +2604,100 @@ def _execute_compensation(
 ) -> tuple[list[str], list[str]]:
     compensated: list[str] = []
     released_locks: list[str] = []
-    rolled_back_targets: set[tuple[str, str]] = set()
+    rolled_back_targets: set[tuple[str, str, str | None]] = set()
 
-    # 1. Reverse-topological compensation over already-landed streams
-    for sid in reversed(order):
-        cur_marking = ledger.status()
-        cur_toks = cur_marking.get("tokens") or []
-        landed_tok = f"P_landed:{sid}"
-        if landed_tok in cur_toks:
-            smeta = (cur_marking.get("streams") or {}).get(sid, {})
-            repo_root = smeta.get("repo_root")
-            base_sha = smeta.get("base_sha")
-            target_branch = smeta.get("target_branch") or smeta.get("base_branch")
-            rollback_meta: dict[str, Any] = {"landed_sha": None}
-            if repo_root and base_sha and target_branch and os.path.isdir(repo_root):
-                target_key = (os.path.realpath(repo_root), target_branch)
-                if target_key not in rolled_back_targets:
-                    primary_on_target, other_wt = _worktree_checked_out_branch(
-                        target_key[0], target_branch
-                    )
-                    if primary_on_target:
-                        _run_git(target_key[0], "reset", "--hard", base_sha)
-                    elif other_wt is None:
-                        _run_git(target_key[0], "update-ref", f"refs/heads/{target_branch}", base_sha)
-                    else:
-                        raise DriverError(
-                            f"cannot rollback {target_branch!r} in {repo_root}: checked out in {other_wt}",
-                            code=1,
+    with ledger._locked():
+        # 1. Reverse-topological compensation over already-landed streams
+        for sid in reversed(order):
+            cur_marking = ledger.status()
+            cur_toks = cur_marking.get("tokens") or []
+            landed_tok = f"P_landed:{sid}"
+            if landed_tok in cur_toks:
+                smeta = (cur_marking.get("streams") or {}).get(sid, {})
+                repo_root = smeta.get("repo_root")
+                base_sha = smeta.get("base_sha")
+                target_branch = smeta.get("target_branch") or smeta.get("base_branch")
+                expected_landed_sha = smeta.get("landed_sha")
+                rollback_meta: dict[str, Any] = {"landed_sha": None, "pending_land": None}
+                if repo_root and base_sha and target_branch and os.path.isdir(repo_root):
+                    repo_real = os.path.realpath(repo_root)
+                    target_key = (repo_real, target_branch, expected_landed_sha)
+                    if target_key not in rolled_back_targets:
+                        _safe_rollback_target_branch(
+                            repo_real, target_branch, base_sha, expected_landed_sha
                         )
-                    rolled_back_targets.add(target_key)
-                rollback_meta["rolled_back_to"] = base_sha
-            ledger.append(
-                tx="T_compensate",
-                stream=sid,
-                project=net["streams"][sid]["project"],
-                consumed=[landed_tok],
-                produced=[f"P_compensated:{sid}"],
-                meta=rollback_meta,
-            )
-            compensated.append(sid)
+                        rolled_back_targets.add(target_key)
+                    rollback_meta["rolled_back_to"] = base_sha
+                ledger.append(
+                    tx="T_compensate",
+                    stream=sid,
+                    project=net["streams"][sid]["project"],
+                    consumed=[landed_tok],
+                    produced=[f"P_compensated:{sid}"],
+                    meta=rollback_meta,
+                )
+                compensated.append(sid)
 
-    # 2. Release all remaining locks and permits on unlanded streams
-    unlanded_states = ("P_ready_to_land", "P_active", "P_verifying", "P_recovering")
-    for sid in order:
+        # 2. Release all remaining locks and permits on unlanded streams
+        #    (and roll back any pending_land recorded before a crash between git move and T_land)
+        unlanded_states = ("P_ready_to_land", "P_active", "P_verifying", "P_recovering")
+        for sid in reversed(order):
+            cur_marking = ledger.status()
+            smeta = (cur_marking.get("streams") or {}).get(sid, {})
+            pending_land = smeta.get("pending_land")
+            if isinstance(pending_land, dict):
+                p_repo = pending_land.get("repo_root")
+                p_branch = pending_land.get("target_branch")
+                p_base = pending_land.get("base_sha")
+                p_target = pending_land.get("target_commit")
+                if p_repo and p_branch and p_base and p_target and os.path.isdir(str(p_repo)):
+                    p_repo_real = os.path.realpath(str(p_repo))
+                    p_key = (p_repo_real, str(p_branch), str(p_target))
+                    if p_key not in rolled_back_targets:
+                        _safe_rollback_target_branch(
+                            p_repo_real, str(p_branch), str(p_base), str(p_target)
+                        )
+                        rolled_back_targets.add(p_key)
+
+        for sid in order:
+            cur_marking = ledger.status()
+            cur_toks = cur_marking.get("tokens") or []
+            smeta = (cur_marking.get("streams") or {}).get(sid, {})
+            held_reclaimable = [
+                tok
+                for tok in (smeta.get("held_tokens") or [])
+                if tok.startswith(("P_lock:", "P_permit:"))
+            ]
+            held_locks = [tok for tok in held_reclaimable if tok.startswith("P_lock:")]
+            state_tok = _stream_state_token(cur_toks, sid, unlanded_states)
+            if not held_reclaimable and state_tok is None:
+                continue
+            consumed = [state_tok] if state_tok is not None else []
+            target_place = f"P_failed:{sid}" if sid == failed_stream else f"P_compensated:{sid}"
+            produced = ([target_place] if consumed else []) + held_reclaimable
+            if consumed or produced:
+                ledger.append(
+                    tx="T_compensate",
+                    stream=sid,
+                    project=net["streams"][sid]["project"],
+                    consumed=consumed,
+                    produced=produced,
+                    meta={"landed_sha": None, "pid": None, "pending_land": None},
+                )
+                released_locks.extend(held_locks)
+
+        # 3. Consume P_saga_compensate token on completion so it never leaks
         cur_marking = ledger.status()
-        cur_toks = cur_marking.get("tokens") or []
-        smeta = (cur_marking.get("streams") or {}).get(sid, {})
-        held_reclaimable = [
-            tok
-            for tok in (smeta.get("held_tokens") or [])
-            if tok.startswith(("P_lock:", "P_permit:"))
-        ]
-        held_locks = [tok for tok in held_reclaimable if tok.startswith("P_lock:")]
-        state_tok = _stream_state_token(cur_toks, sid, unlanded_states)
-        if not held_reclaimable and state_tok is None:
-            continue
-        consumed = [state_tok] if state_tok is not None else []
-        target_place = f"P_failed:{sid}" if sid == failed_stream else f"P_compensated:{sid}"
-        produced = ([target_place] if consumed else []) + held_reclaimable
-        if consumed or produced:
+        if "P_saga_compensate" in (cur_marking.get("tokens") or []) and order:
+            anchor = failed_stream if failed_stream in net["streams"] else order[0]
             ledger.append(
-                tx="T_compensate",
-                stream=sid,
-                project=net["streams"][sid]["project"],
-                consumed=consumed,
-                produced=produced,
-                meta={"landed_sha": None, "pid": None},
+                tx="T_saga_compensate_done",
+                stream=anchor,
+                project=net["streams"][anchor]["project"],
+                consumed=["P_saga_compensate"],
+                produced=[],
+                meta={},
             )
-            released_locks.extend(held_locks)
-
-    # 3. Consume P_saga_compensate token on completion so it never leaks
-    cur_marking = ledger.status()
-    if "P_saga_compensate" in (cur_marking.get("tokens") or []) and order:
-        anchor = failed_stream if failed_stream in net["streams"] else order[0]
-        ledger.append(
-            tx="T_saga_compensate_done",
-            stream=anchor,
-            project=net["streams"][anchor]["project"],
-            consumed=["P_saga_compensate"],
-            produced=[],
-            meta={},
-        )
 
     return compensated, sorted(released_locks)
 
@@ -2486,13 +2706,24 @@ def _cmd_land(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     state_dir = Path(args.state_dir)
     net = _load_net(state_dir)
     ledger = v4_ledger.NetLedger(state_dir)
+    _require_initialized_marking(ledger)
+    with ledger._locked():
+        return _cmd_land_locked(args, state_dir, net, ledger)
+
+
+def _cmd_land_locked(
+    args: argparse.Namespace,
+    state_dir: Path,
+    net: dict[str, Any],
+    ledger: Any,
+) -> tuple[int, dict[str, Any]]:
     marking = _require_initialized_marking(ledger)
     tokens = marking.get("tokens") or []
 
     if "P_saga_commit" not in tokens:
         raise DriverError("cannot land without P_saga_commit; run preflight-all first", code=1)
 
-    _, _, order = _dependency_maps(net)
+    _, parents, order = _dependency_maps(net)
     streams_meta_init = marking.get("streams") or {}
     for sid in order:
         if f"P_ready_to_land:{sid}" not in tokens:
@@ -2506,8 +2737,26 @@ def _cmd_land(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         for sid in order
     )
     run_real = bool(args.exec or has_real_bindings)
+    if args.exec:
+        for sid in order:
+            smeta = streams_meta_init.get(sid) or {}
+            if not (smeta.get("repo_root") and smeta.get("ref")):
+                raise DriverError(
+                    f"stream {sid!r} is missing repo_root or ref under --exec", code=1
+                )
+
     workspaces = net.get("workspaces") or {}
     landed: list[dict[str, Any]] = []
+
+    # Load verified preflight group bindings (Vera's INTEGRATION_REF + verified BASE)
+    verified_groups_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for smeta_val in streams_meta_init.values():
+        if not isinstance(smeta_val, dict):
+            continue
+        for vg in smeta_val.get("preflight_verified_groups") or []:
+            if isinstance(vg, dict) and vg.get("repo_root") and vg.get("target_branch"):
+                vg_key = (os.path.realpath(str(vg["repo_root"])), str(vg["target_branch"]))
+                verified_groups_by_key[vg_key] = vg
 
     def _fail_and_compensate(failed_sid: str, detail: str | None = None) -> tuple[int, dict[str, Any]]:
         fc = _classify_failure(detail, default="merge_conflict" if detail else "unknown")
@@ -2550,14 +2799,24 @@ def _cmd_land(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             payload["error"] = detail
         return 1, payload
 
-    # Group real-bound streams by (repo_root, target_branch) preserving topological order.
-    # Synthetic/dry-run streams remain single-stream units in topological order.
+    # Compute transitive ancestors so we only fold same-repo streams into the same landing wave
+    # when doing so does not violate any cross-repo topological dependency (e.g. A(r1)->B(r2)->C(r1)).
+    ancestors: dict[str, set[str]] = {}
+    for sid in order:
+        anc: set[str] = set()
+        for p in parents.get(sid, []):
+            anc.add(p)
+            anc.update(ancestors.get(p, set()))
+        ancestors[sid] = anc
+
     units: list[dict[str, Any]] = []
-    real_unit_index: dict[tuple[str, str], int] = {}
+    last_unit_for_gkey: dict[tuple[str, str], int] = {}
+    unit_idx_of: dict[str, int] = {}
     for sid in order:
         smeta = streams_meta_init.get(sid) or {}
         repo_root = smeta.get("repo_root")
         ref_sha = smeta.get("ref")
+        max_anc_unit = max((unit_idx_of[a] for a in ancestors[sid]), default=-1)
         if run_real and repo_root and ref_sha:
             repo_real = os.path.realpath(repo_root)
             proj = net["streams"][sid]["project"]
@@ -2568,33 +2827,31 @@ def _cmd_land(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 or "main"
             )
             gkey = (repo_real, target_branch)
-            if gkey not in real_unit_index:
-                real_unit_index[gkey] = len(units)
+            prev_idx = last_unit_for_gkey.get(gkey)
+            if prev_idx is not None and prev_idx >= max_anc_unit:
+                units[prev_idx]["streams"].append((sid, ref_sha))
+                unit_idx_of[sid] = prev_idx
+            else:
+                new_idx = len(units)
+                last_unit_for_gkey[gkey] = new_idx
+                unit_idx_of[sid] = new_idx
                 units.append(
                     {
                         "real": True,
                         "repo_root": repo_real,
                         "target_branch": target_branch,
-                        "streams": [],
+                        "streams": [(sid, ref_sha)],
                     }
                 )
-            units[real_unit_index[gkey]]["streams"].append((sid, ref_sha))
         else:
+            new_idx = len(units)
+            unit_idx_of[sid] = new_idx
             units.append({"real": False, "streams": [(sid, None)]})
 
-    # Record each unique (repo_root, target_branch) original pre_land_base_sha ONCE before any mutations.
-    original_base_shas: dict[tuple[str, str], str] = {}
-    for unit in units:
-        if not unit["real"]:
-            continue
-        gkey = (unit["repo_root"], unit["target_branch"])
-        if gkey not in original_base_shas:
-            try:
-                original_base_shas[gkey] = _run_git(
-                    gkey[0], "rev-parse", "--verify", f"refs/heads/{gkey[1]}"
-                ).stdout.strip()
-            except DriverError as exc:
-                return _fail_and_compensate(unit["streams"][0][0], detail=str(exc))
+    seen_real_gkeys: set[tuple[str, str]] = set()
+    remaining_waves_for_gkey: Counter[tuple[str, str]] = Counter(
+        (u["repo_root"], u["target_branch"]) for u in units if u["real"]
+    )
 
     for unit_idx, unit in enumerate(units):
         unit_sids = [sid for sid, _ in unit["streams"]]
@@ -2610,9 +2867,27 @@ def _cmd_land(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         if unit["real"]:
             repo_real = unit["repo_root"]
             target_branch = unit["target_branch"]
-            pre_land_base_sha = original_base_shas[(repo_real, target_branch)]
+            gkey = (repo_real, target_branch)
+            is_first_wave_for_gkey = gkey not in seen_real_gkeys
+            seen_real_gkeys.add(gkey)
+            is_final_wave_for_gkey = remaining_waves_for_gkey[gkey] == 1
+            remaining_waves_for_gkey[gkey] -= 1
             stream_refs = unit["streams"]
             try:
+                pre_land_base_sha = _run_git(
+                    repo_real, "rev-parse", "--verify", f"refs/heads/{target_branch}"
+                ).stdout.strip()
+
+                verified_group = verified_groups_by_key.get(gkey)
+                if verified_group and is_first_wave_for_gkey:
+                    verified_base = verified_group.get("base_sha")
+                    if verified_base and pre_land_base_sha != verified_base:
+                        raise DriverError(
+                            f"target branch {target_branch!r} drifted ahead of verified BASE "
+                            f"(expected {verified_base}, actual {pre_land_base_sha})",
+                            code=1,
+                        )
+
                 primary_on_target, other_wt = _worktree_checked_out_branch(repo_real, target_branch)
                 if not primary_on_target and other_wt is not None:
                     raise DriverError(
@@ -2620,7 +2895,52 @@ def _cmd_land(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         code=1,
                     )
 
-                if len(stream_refs) == 1:
+                if (
+                    verified_group
+                    and verified_group.get("integration_sha")
+                    and (
+                        set(unit_sids) == set(verified_group.get("streams") or [])
+                        or (
+                            is_final_wave_for_gkey
+                            and set(unit_sids).issubset(set(verified_group.get("streams") or []))
+                        )
+                    )
+                ):
+                    target_commit = str(verified_group["integration_sha"])
+                    if (
+                        _run_git(
+                            repo_real,
+                            "merge-base",
+                            "--is-ancestor",
+                            pre_land_base_sha,
+                            target_commit,
+                            check=False,
+                        ).returncode
+                        != 0
+                    ):
+                        raise DriverError(
+                            f"verified INTEGRATION_REF {target_commit} is not a descendant of "
+                            f"{target_branch}@{pre_land_base_sha}",
+                            code=1,
+                        )
+                    for sid, ref_sha in stream_refs:
+                        if (
+                            _run_git(
+                                repo_real,
+                                "merge-base",
+                                "--is-ancestor",
+                                ref_sha,
+                                target_commit,
+                                check=False,
+                            ).returncode
+                            != 0
+                        ):
+                            raise DriverError(
+                                f"verified INTEGRATION_REF {target_commit} does not include "
+                                f"stream {sid!r} ref {ref_sha}",
+                                code=1,
+                            )
+                elif len(stream_refs) == 1:
                     single_sid, single_ref = stream_refs[0]
                     if (
                         _run_git(
@@ -2647,8 +2967,55 @@ def _cmd_land(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         stream_refs,
                     )
 
+                # Re-verify worktree cleanliness and CAS right before mutating git
+                cur_ref_before_move = _run_git(
+                    repo_real, "rev-parse", "--verify", f"refs/heads/{target_branch}"
+                ).stdout.strip()
+                if cur_ref_before_move != pre_land_base_sha:
+                    raise DriverError(
+                        f"target branch {target_branch!r} moved concurrently before landing "
+                        f"(expected {pre_land_base_sha}, actual {cur_ref_before_move})",
+                        code=1,
+                    )
                 if primary_on_target:
-                    _run_git(repo_real, "merge", "--ff-only", target_commit)
+                    st_proc = _run_git(repo_real, "status", "--porcelain", check=False)
+                    if st_proc.returncode != 0 or st_proc.stdout.strip() != "":
+                        raise DriverError(
+                            f"target repo {repo_real} is dirty before landing {target_branch!r}",
+                            code=1,
+                        )
+                    head_before_move = _run_git(
+                        repo_real, "rev-parse", "--verify", "HEAD"
+                    ).stdout.strip()
+                    if head_before_move != pre_land_base_sha:
+                        raise DriverError(
+                            f"HEAD in {repo_real} moved concurrently before landing "
+                            f"(expected {pre_land_base_sha}, actual {head_before_move})",
+                            code=1,
+                        )
+
+                # Persist pre-mutation landing intent so a crash between git ref move and
+                # T_land still leaves a deterministic rollback target for compensation.
+                intent_sid = stream_refs[0][0]
+                ledger.append(
+                    tx="T_land_intent",
+                    stream=intent_sid,
+                    project=net["streams"][intent_sid]["project"],
+                    consumed=[],
+                    produced=[],
+                    meta={
+                        "pending_land": {
+                            "repo_root": repo_real,
+                            "target_branch": target_branch,
+                            "base_sha": pre_land_base_sha,
+                            "target_commit": target_commit,
+                            "streams": list(unit_sids),
+                        }
+                    },
+                )
+
+                if primary_on_target:
+                    _run_git(repo_real, "merge", "--ff-only", "--", target_commit)
                 else:
                     _run_git(
                         repo_real,
@@ -2677,6 +3044,7 @@ def _cmd_land(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     "base_sha": pre_land_base_sha,
                     "repo_root": repo_real,
                     "target_branch": target_branch,
+                    "pending_land": None,
                 }
                 batch_specs.append(
                     {
@@ -2697,7 +3065,16 @@ def _cmd_land(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         "target_branch": target_branch,
                     }
                 )
-            ledger.append_batch(batch_specs)
+            try:
+                ledger.append_batch(batch_specs)
+            except BaseException:
+                try:
+                    _safe_rollback_target_branch(
+                        repo_real, target_branch, pre_land_base_sha, landed_sha
+                    )
+                except BaseException:
+                    pass
+                raise
         else:
             sid = unit_sids[0]
             smeta = (cur_marking.get("streams") or {}).get(sid, {})
@@ -2730,22 +3107,24 @@ def _cmd_compensate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     state_dir = Path(args.state_dir)
     net = _load_net(state_dir)
     ledger = v4_ledger.NetLedger(state_dir)
-    marking = _require_initialized_marking(ledger)
-    tokens = marking.get("tokens") or []
+    _require_initialized_marking(ledger)
+    with ledger._locked():
+        marking = _require_initialized_marking(ledger)
+        tokens = marking.get("tokens") or []
 
-    _, _, order = _dependency_maps(net)
-    if "P_saga_commit" in tokens:
-        anchor = order[0]
-        ledger.append(
-            tx="T_saga_compensate",
-            stream=anchor,
-            project=net["streams"][anchor]["project"],
-            consumed=["P_saga_commit"],
-            produced=["P_saga_compensate"],
-            meta={},
-        )
+        _, _, order = _dependency_maps(net)
+        if "P_saga_commit" in tokens:
+            anchor = order[0]
+            ledger.append(
+                tx="T_saga_compensate",
+                stream=anchor,
+                project=net["streams"][anchor]["project"],
+                consumed=["P_saga_commit"],
+                produced=["P_saga_compensate"],
+                meta={},
+            )
 
-    compensated, released_locks = _execute_compensation(net, ledger, order, failed_stream=None)
+        compensated, released_locks = _execute_compensation(net, ledger, order, failed_stream=None)
     return 0, {
         "ok": True,
         "phase": "compensated",
@@ -2772,8 +3151,11 @@ def _cmd_extend(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         else:
             raise DriverError("--add-stream-json must decode to a JSON object or array", code=2)
     if args.add_plan:
+        existing_net = _load_net(state_dir)
         try:
-            plan_data = v4_net.parse_plan(args.add_plan)
+            plan_data = v4_net.parse_plan(
+                args.add_plan, workspaces=existing_net.get("workspaces") or None
+            )
         except v4_net.V4NetError as exc:
             raise DriverError(str(exc), code=2, payload={"ok": False, "error": str(exc)}) from exc
         add_streams.extend(plan_data["streams"])
@@ -2816,7 +3198,7 @@ def _cmd_extend(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         new_stream_ids = [sid for sid in updated["streams"] if sid not in net["streams"]]
 
         old_adj, _, _ = _dependency_maps(net)
-        new_adj, new_parents, _ = _dependency_maps(updated)
+        new_adj, _, _ = _dependency_maps(updated)
 
         old_edges: set[tuple[str, str]] = {
             (u, v) for u, targets in old_adj.items() for v in targets
@@ -2984,10 +3366,12 @@ def _collect_upstream_diff(
 ) -> dict[str, Any] | None:
     if not (repo_root and base_sha and tip_sha and os.path.isdir(repo_root)):
         return None
-    stat_proc = _run_git(repo_root, "diff", "--stat", f"{base_sha}..{tip_sha}", check=False)
+    stat_proc = _run_git(repo_root, "diff", "--stat", f"{base_sha}..{tip_sha}", "--", check=False)
     if stat_proc.returncode != 0:
         return None
-    names_proc = _run_git(repo_root, "diff", "--name-only", f"{base_sha}..{tip_sha}", check=False)
+    names_proc = _run_git(
+        repo_root, "diff", "--name-only", f"{base_sha}..{tip_sha}", "--", check=False
+    )
     if names_proc.returncode != 0:
         return None
     changed_files = [ln.strip() for ln in names_proc.stdout.splitlines() if ln.strip()]
@@ -3024,8 +3408,22 @@ def _format_brief_markdown(brief: dict[str, Any]) -> str:
     if brief.get("base_sha"):
         lines.append(f"BASE: {brief['base_sha']}")
 
+    if brief.get("goal"):
+        lines.append(f"GOAL: {brief['goal']}")
+
     writes = brief.get("write_ownership") or []
     lines.append(f"WRITE OWNERSHIP: {', '.join(writes) if writes else 'none'}")
+
+    reads = brief.get("reads") or []
+    if reads:
+        lines.append(f"READS: {', '.join(reads)}")
+
+    do_not_edit = brief.get("do_not_edit") or []
+    if do_not_edit:
+        lines.append(f"DO NOT EDIT: {', '.join(do_not_edit)}")
+
+    if brief.get("accept"):
+        lines.append(f"ACCEPT: {brief['accept']}")
 
     exports = brief.get("contract_exports") or []
     if exports:
@@ -3168,7 +3566,11 @@ def _cmd_brief(args: argparse.Namespace) -> tuple[int, Any]:
         "target_branch": target_branch,
         "base_sha": smeta.get("base_sha"),
         "ref": smeta.get("ref"),
+        "goal": stream.get("goal") or None,
         "write_ownership": list(stream.get("write") or []),
+        "reads": list(stream.get("reads") or stream.get("read") or []),
+        "do_not_edit": list(stream.get("do_not_edit") or []),
+        "accept": stream.get("accept") or None,
         "contract_exports": list(stream.get("contract_exports") or []),
         "contract_bindings": contract_bindings,
         "upstream_diffs": upstream_diffs,
@@ -3235,6 +3637,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--mech-cmd", action="append", default=[], help="Repeatable mechanical gate command in worktree.")
     p_verify.add_argument("--lint-cmd", action="append", default=[], help="Repeatable lint gate command in worktree.")
     p_verify.add_argument("--test-cmd", action="append", default=[], help="Repeatable test gate command in worktree.")
+    p_verify.add_argument(
+        "--mech-timeout",
+        type=int,
+        default=DEFAULT_MECH_TIMEOUT_SEC,
+        help=f"Timeout in seconds per mechanical gate command (default: {DEFAULT_MECH_TIMEOUT_SEC}).",
+    )
     p_verify.add_argument("--exec", action="store_true", help="Execute real v2-gate.py and v2-contract.py checks.")
 
     p_recover = sub.add_parser("recover", help="Retry a recovering stream (T_retry).")

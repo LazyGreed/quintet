@@ -1,5 +1,6 @@
 """Session entry points and detached-supervisor orchestration."""
 import contextlib
+import contextvars
 import os
 import signal
 import socket
@@ -7,7 +8,7 @@ import subprocess
 import sys
 import threading
 
-from . import adapters, config, events, notify, policy, state
+from . import adapters, config, events, notify, policy, quota, state
 from . import supervisor_cancel, supervisor_output, supervisor_process, supervisor_recovery
 from .adapters.base import RunSpec
 from .policy import Blocked
@@ -25,11 +26,40 @@ BOOT = ("import sys; sys.path.insert(0, sys.argv[1]); "
         "supervisor.main(sys.argv[2], sys.argv[3], *map(int, sys.argv[4:]))")
 RT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 time = supervisor_process.time  # shared clock used by claim age checks
+_SCOPED_LIMITS = contextvars.ContextVar("quintet_rt_scoped_limits", default=None)
+
+
+@contextlib.contextmanager
+def scoped_limits(cfg, project_id=None, quota_pool=None):
+    """Bind config limits and project context for downstream start_session calls."""
+    token = _SCOPED_LIMITS.set((cfg, project_id, quota_pool))
+    try:
+        yield
+    finally:
+        _SCOPED_LIMITS.reset(token)
+
+
+def _pid_alive(slot):
+    pid = slot.get("pid")
+    if pid is None:
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 class Emitter(supervisor_output.Emitter):
     def _limits(self):
-        return RAW_CAP, TEXTS_CAP
+        return (
+            self._raw_cap if self._raw_cap is not None else RAW_CAP,
+            self._texts_cap if self._texts_cap is not None else TEXTS_CAP,
+        )
 
 
 def _owned_conflict(store, sid, owned, common):
@@ -37,8 +67,18 @@ def _owned_conflict(store, sid, owned, common):
 
 
 def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, owned=(),
-                  resume_of=None, resume_id=None, session_id=None, operation=None):
+                  resume_of=None, resume_id=None, session_id=None, operation=None,
+                  limits=None, project_id=None, quota_pool=None):
     """Start a session or adopt the supervisor already launched for a task operation."""
+    scoped = _SCOPED_LIMITS.get()
+    if scoped is not None:
+        s_cfg, s_proj, s_pool = scoped
+        if limits is None and s_cfg is not None:
+            limits = config.limits(s_cfg)
+        if project_id is None:
+            project_id = s_proj
+        if quota_pool is None:
+            quota_pool = s_pool
     sid = session_id or state.new_id()
     store.sdir(sid)
     with store.guard("start-" + sid):
@@ -54,7 +94,8 @@ def start_session(store, role, binding, cwd, prompt, stream=None, timeout=None, 
                         or _read(store.path(sid, "prompt.txt")) != prompt):
                     raise Blocked("pending session %s no longer matches its launch configuration" % sid)
         return _start_session(store, role, binding, cwd, prompt, stream, timeout, owned, resume_of,
-                              resume_id, sid, operation)
+                              resume_id, sid, operation, limits=limits, project_id=project_id,
+                              quota_pool=quota_pool)
 
 
 def adopt_session(store, sid, operation, role, cwd, stream):
@@ -72,7 +113,7 @@ def adopt_session(store, sid, operation, role, cwd, stream):
 
 
 def _start_session(store, role, binding, cwd, prompt, stream, timeout, owned, resume_of,
-                   resume_id, sid, operation):
+                   resume_id, sid, operation, limits=None, project_id=None, quota_pool=None):
     supervisor_process.require_launch_support()
     access = config.ACCESS[role]
     owned = list(owned or ())
@@ -121,6 +162,24 @@ def _start_session(store, role, binding, cwd, prompt, stream, timeout, owned, re
         if "config_dir" in pending and pending["config_dir"] != config_dir:
             raise Blocked("pending session %s no longer matches its effective harness config directory" % sid)
         store.update(sid, validated_executable=executable, config_dir=config_dir)
+    raw_limits = (limits.get("limits") if isinstance(limits, dict) and "limits" in limits else limits) or {}
+    if not isinstance(raw_limits, dict):
+        raw_limits = {}
+    max_output_bytes = int(raw_limits.get("max_output_bytes") or 0)
+    max_stderr_bytes = int(raw_limits.get("max_stderr_bytes") or 0)
+    q_limits = quota.limits_from_config(limits)
+    pool = None
+    quota_acquired = False
+    if quota.has_active_limits(q_limits):
+        pool = quota_pool or quota.GlobalResourcePool(db_path=os.environ.get("QUINTET_QUOTA_DB") or None)
+        proj_id = project_id or os.path.realpath(store.root)
+        pool.reclaim_stale(_pid_alive)
+        qres = pool.acquire(
+            sid, proj_id, harness=binding["harness"], account=acct or "", pid=os.getpid(), limits=q_limits,
+        )
+        if not qres["acquired"]:
+            raise Blocked("quota limit reached (%s): active=%d" % (qres["reason"], qres["active"]))
+        quota_acquired = True
     guard = claim_guard(git["common"]) if git else contextlib.nullcontext()
     # Close the dispatcher's copies before a fast supervisor can acquire the guard and finish.
     with guard, contextlib.ExitStack() as launch:
@@ -128,9 +187,14 @@ def _start_session(store, role, binding, cwd, prompt, stream, timeout, owned, re
         launch_fd = store.lease("launch-" + sid, sid)
         launch.callback(os.close, launch_fd)
         if git:
-            _owned_conflict(store, sid, owned, git["common"])
-            lease_fds = _hold_write_leases(launch, store, sid, git["common"], cwd, role, stream)
-            claim_owned(git["common"], sid, store.root, owned, cwd)
+            try:
+                _owned_conflict(store, sid, owned, git["common"])
+                lease_fds = _hold_write_leases(launch, store, sid, git["common"], cwd, role, stream)
+                claim_owned(git["common"], sid, store.root, owned, cwd)
+            except BaseException:
+                if quota_acquired and pool is not None:
+                    pool.release(sid)
+                raise
         sock_path, _ = notify.sock_path_for(store, sid)
         created = False
         try:
@@ -142,6 +206,12 @@ def _start_session(store, role, binding, cwd, prompt, stream, timeout, owned, re
                     "child_pid": None, "child_token": None, "status": "starting", "git": git, "notify_sock": sock_path,
                     "created_at": events.now(), "started_at": None, "finished_at": None,
                     "operation": operation}
+            if max_output_bytes > 0:
+                meta["max_output_bytes"] = max_output_bytes
+            if max_stderr_bytes > 0:
+                meta["max_stderr_bytes"] = max_stderr_bytes
+            if quota_acquired and pool is not None:
+                meta["quota_db"] = pool.db_path
             if not operation or not os.path.isfile(store.path(sid, "session.json")):
                 store.create(sid, meta, prompt)
             created = True
@@ -149,16 +219,22 @@ def _start_session(store, role, binding, cwd, prompt, stream, timeout, owned, re
             pass_fds = [srv_sock.fileno(), launch_fd, *lease_fds]
             log = launch.enter_context(open(store.path(sid, "supervisor.log"), "ab"))
             proc = supervisor_process.launch_supervisor(BOOT, RT_DIR, store, sid, log, pass_fds)
+            if quota_acquired and pool is not None:
+                pool.update_pid(sid, proc.pid)
         except OSError as e:
             launch.close()
             if created:
                 _terminate(store, sid, "failed", "unavailable", "cannot start supervisor: %s" % e)
             if git:
                 release_claim(git["common"], sid)
+            if quota_acquired and pool is not None:
+                pool.release(sid)
             raise
         except BaseException:
             if git:
                 release_claim(git["common"], sid)
+            if quota_acquired and pool is not None:
+                pool.release(sid)
             raise
     identity_error = None
     try:
@@ -179,6 +255,8 @@ def _start_session(store, role, binding, cwd, prompt, stream, timeout, owned, re
     else:
         # Once running, the supervisor may have launched a harness in its own group.
         reconcile_one(store, sid, force=True)
+    if quota_acquired and pool is not None:
+        pool.release(sid)
     if identity_error is not None:
         raise identity_error
     raise Blocked("supervisor for session %s exited or could not be identified at startup" % sid)
@@ -193,8 +271,10 @@ def run(store, sid, notify_fd=None, lease_fds=()):
         srv = notify.Server(srv_sock, sock_path)
     except OSError:
         srv = None
+    raw_cap = meta.get("max_output_bytes") or None
+    stderr_cap = meta.get("max_stderr_bytes") or None
     writer = events.EventWriter(store.path(sid, "events.jsonl"))
-    emit = Emitter(store, sid, meta["harness"], writer, on_write=(srv.notify if srv else None))
+    emit = Emitter(store, sid, meta["harness"], writer, on_write=(srv.notify if srv else None), raw_cap=raw_cap)
     stop = threading.Event()
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, lambda *_: stop.set())
@@ -229,7 +309,9 @@ def run(store, sid, notify_fd=None, lease_fds=()):
                              supervisor={"pid": os.getpid(), "token": token})
                 err_r, err_w = os.pipe()
                 try:
-                    err_thread = _spawn_file_redactor(err_r, store.path(sid, "harness.stderr"), red)
+                    err_thread = _spawn_file_redactor(
+                        err_r, store.path(sid, "harness.stderr"), red, max_bytes=stderr_cap,
+                    )
                     proc = supervisor_process.launch_harness(argv, env, meta["cwd"], err_w, lease_fds)
                 finally:
                     os.close(err_w)
@@ -275,6 +357,12 @@ def run(store, sid, notify_fd=None, lease_fds=()):
             except OSError:
                 pass
             emit.close()
+            quota_db = meta.get("quota_db")
+            if quota_db:
+                try:
+                    quota.GlobalResourcePool(db_path=quota_db).release(sid)
+                except Exception:
+                    pass
 
 
 def _publish_finish(store, meta, lease_fds, emit, writer, result, reason, failure, proc):

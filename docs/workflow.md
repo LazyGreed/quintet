@@ -386,9 +386,15 @@ execution kernel with zero extra manifest authoring tax:
 - `skills/verification/scripts/v4-driver.py`: drives net transitions (`T_spawn`,
   `T_verify`, `T_accept`, `T_early_cutoff`, `T_invalidate`, `T_recover`, `T_halt`,
   `T_preflight_all`, `T_land`, `T_compensate`) with Salsa-style early-cutoff contract
-  tokens and reverse-topological Saga compensation as a ledger/state-machine kernel
-  (caller supplies `--verdict`/`--digest`; coordinator still runs V2 Git/worktree/gate
-  scripts).
+  tokens and reverse-topological Saga compensation. Supports both real V2/Git
+  execution—bridging to `v2-workspace.py`, `worktree-placement.py`, `v2-gate.py`,
+  `v2-contract.py`, and Git via `--exec`, `--worktree`, and `--repo-root`/`--base`—and
+  synthetic dry-run flags (`--verdict`, `--digest`) for offline simulation. Includes
+  2-stage `T_verify` (Stage 1 mechanical gates + `--mechanical-only` before Stage 2
+  Vera verdict), typed failure classes (`ownership`, `test_fail`, `contract_drift`,
+  `merge_conflict`, `flake`, `unknown`), the `brief` compiler (`T_spawn`, `T_retry`,
+  `T_verify`), Vera `JOIN` verdict and contract manifest checks in `preflight-all --exec`,
+  and multi-stream per-repo integration landing in `land --exec`.
 
 ## Specialized skills
 

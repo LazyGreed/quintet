@@ -74,7 +74,7 @@ def test_dual_project(root: Path):
     session.expect(b'Project directory [')
     session.send(str(project).encode() + ENTER)
     # Select v1 and leave the default web access enabled, then review.
-    session.send(ARROW_DOWN + ENTER + ARROW_DOWN * 3 + ENTER)
+    session.send(ARROW_DOWN + ENTER + ARROW_DOWN * 4 + ENTER)
     session.expect(b'QUINTET  /  REVIEW')
     session.expect(b'Workflow  v1')
     session.expect(b'Web       enabled')
@@ -107,8 +107,8 @@ def test_antigravity_project(root: Path):
     session.send(SPACE + ARROW_DOWN * 2 + SPACE + ARROW_DOWN * 3 + ENTER + ARROW_DOWN + ENTER)
     session.expect(b'Project directory [')
     session.send(str(project).encode() + ENTER)
-    # Walk to Review (focus 10) with the default workflow.
-    session.send(ARROW_DOWN * 4 + ENTER)
+    # Walk to Review (focus 11) with the default workflow.
+    session.send(ARROW_DOWN * 5 + ENTER)
     session.expect(b'QUINTET  /  REVIEW')
     session.expect(b'Harness   antigravity')
     session.expect(b'Scope     project')
@@ -131,7 +131,7 @@ def test_global_full(root: Path):
         root, '--tui', '--harness', 'pi', '--scope', 'global', '--workflow', 'v1', '--no-web'
     )
     session.expect(b'(*) v1  Coordinator-sequenced handoffs')
-    session.send(ARROW_DOWN * 10 + ENTER)
+    session.send(ARROW_DOWN * 11 + ENTER)
     session.expect(b'QUINTET  /  REVIEW')
     session.expect(b'Scope     global')
     session.expect(b'Workflow  v1')
@@ -161,8 +161,8 @@ def test_web_disabled(root: Path, *, explicit: bool):
     initial = b'[ ]' if explicit else b'[x]'
     assert initial + b' Web search and fetch' in session.read_buffer
     if not explicit:
-        session.send(ARROW_DOWN * 9 + SPACE)
-    session.send(b'j' * (10 if explicit else 1) + ENTER)
+        session.send(ARROW_DOWN * 10 + SPACE)
+    session.send(b'j' * (11 if explicit else 1) + ENTER)
     session.expect(b'QUINTET  /  REVIEW')
     session.expect(b'Web       disabled')
     session.send(ENTER)
@@ -186,7 +186,7 @@ def test_legacy_archive_review(root: Path):
     )
     session = Session(root, '--tui', '--harness', 'antigravity', '--scope', 'global', '--no-web')
     session.expect(b'Cancel')
-    session.send(ARROW_DOWN * 10 + ENTER)
+    session.send(ARROW_DOWN * 11 + ENTER)
     session.expect(b'QUINTET  /  REVIEW')
     session.expect(b'Archive the previous Antigravity plugin under ~/.gemini/config/quintet-backups.')
     session.expect(b'Carry user rules into the new plugin before archiving.')
@@ -216,7 +216,7 @@ def test_rule_relocation_review(root: Path):
     backups = project / '.quintet-rule-backups'
     session = Session(project, '--tui', *args)
     session.expect(b'Cancel')
-    session.send(ARROW_DOWN * 10 + ENTER)
+    session.send(ARROW_DOWN * 11 + ENTER)
     session.expect(b'QUINTET  /  REVIEW')
     session.expect(b'Planned   0 file writes')
     session.expect(b'Old rule backups to relocate: 1 (outside rule discovery).')
@@ -260,7 +260,7 @@ def test_runtime_routing(root: Path):
     session.send(ESC)
     session.expect(b'Runtime routing: configured')
     assert not (project / '.quintet').exists()  # the preview writes nothing
-    session.send(ARROW_DOWN * 10 + ENTER)
+    session.send(ARROW_DOWN * 11 + ENTER)
     session.expect(b'QUINTET  /  REVIEW')
     session.expect(b'Routing')
     session.expect(b'ROUTING felix harness=claude model=opus effort=high route=runtime access=write')
@@ -291,7 +291,7 @@ def test_codex_project(root: Path):
     session.send(SPACE + ARROW_DOWN * 3 + SPACE + ARROW_DOWN * 2 + ENTER + ARROW_DOWN + ENTER)
     session.expect(b'Project directory [')
     session.send(str(project).encode() + ENTER)
-    session.send(ARROW_DOWN * 4 + ENTER)
+    session.send(ARROW_DOWN * 5 + ENTER)
     session.expect(b'QUINTET  /  REVIEW')
     session.expect(b'Harness   codex')
     session.expect(b'Scope     project')
@@ -328,7 +328,7 @@ def test_runtime_all_native_default(root: Path):
     session.read_buffer = b''  # drop the first draw so only the redraw after Esc can match
     session.send(ESC)
     session.expect(b'Runtime routing: all native')
-    session.send(ARROW_DOWN * 10 + ENTER)
+    session.send(ARROW_DOWN * 11 + ENTER)
     session.expect(b'QUINTET  /  REVIEW')
     session.send(ENTER)
     session.expect(b'DONE')
@@ -337,6 +337,26 @@ def test_runtime_all_native_default(root: Path):
     for path in project.rglob('*'):
         if path.is_file():
             assert 'quintet-rt' not in path.read_text(errors='replace'), path
+
+
+def test_v4_keyboard_focus(root: Path):
+    """The v4 workflow row is keyboard-focusable and selectable via arrow keys + Space/Enter."""
+    project = root / 'v4-focus-tui'
+    project.mkdir()
+    session = Session(project, '--tui', '--harness', 'claude', '--scope', 'project', '--no-web')
+    session.expect(b'(*) v2  Dependency graph')
+    # Focus 9 is v4; select with SPACE, then walk to Review (focus 11).
+    session.send(ARROW_DOWN * 9 + SPACE)
+    session.expect(b'(*) v4  Colored Workflow Net kernel [experimental]')
+    session.send(ARROW_DOWN * 2 + ENTER)
+    session.expect(b'QUINTET  /  REVIEW')
+    session.expect(b'Workflow  v4')
+    session.send(ENTER)
+    session.expect(b'DONE')
+    session.finish()
+    text = (project / 'CLAUDE.md').read_text()
+    assert '## Workflow v4 (Experimental)\n' in text
+    assert '## Workflow v2\n' not in text
 
 
 if __name__ == '__main__':
@@ -405,6 +425,7 @@ else:
         test_runtime_routing(root)
         test_runtime_all_native_default(root)
         test_runtime_only_flags_refused(root)
+        test_v4_keyboard_focus(root)
         installs = (root / 'pi-installs').read_text().splitlines()
         assert installs == [
             'install npm:@tintinweb/pi-subagents@0.26.3 --no-approve',

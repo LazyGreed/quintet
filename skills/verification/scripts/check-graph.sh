@@ -147,9 +147,21 @@ parse_record() {
         normalize_pattern "$value"
         value="$pattern"
         ;;
-      plan:depends|plan:read_depends|plan:contract_depends|evidence:worktree|evidence:verified_against|evidence:verified_contracts|evidence:input_ref) ;;
+      plan:hash_mode)
+        case "$value" in
+          semantic|raw) ;;
+          *) die_record "invalid hash_mode: $value" ;;
+        esac
+        ;;
+      plan:depends|plan:read_depends|plan:contract_depends|evidence:worktree|evidence:integration_worktree|evidence:verified_against|evidence:verified_contracts|evidence:input_ref) ;;
       evidence:contract_digest)
-        valid_sha256 "$value" || die_record "invalid contract_digest: $value"
+        if valid_sha256 "$value"; then
+          :
+        elif [[ "$value" == *=* && "${value%%=*}" =~ ^[[:alnum:]_.-]+$ ]] && valid_sha256 "${value#*=}"; then
+          :
+        else
+          die_record "invalid contract_digest: $value"
+        fi
         ;;
       evidence:status)
         case "$value" in
@@ -166,7 +178,7 @@ parse_record() {
       *) die_record "unknown $source field: $key" ;;
     esac
     case "$key" in
-      write|read|depends|read_depends|contract_depends|contract_exports|verified_against|verified_contracts|input_ref)
+      write|read|depends|read_depends|contract_depends|contract_exports|verified_against|verified_contracts|input_ref|contract_digest)
         attribute="$key:$value"
         ;;
       *) attribute="$key" ;;
@@ -182,7 +194,7 @@ parse_record() {
     [[ -z "${planned[$id]+x}" ]] || die_record "duplicate planned stream: $id"
     ids+=("$id")
     planned[$id]=1
-    for key in write read depends read_depends project repo base contract_depends contract_exports; do
+    for key in write read depends read_depends project repo base contract_depends contract_exports hash_mode; do
       plan[$id:$key]="${fields[$key]:-}"
     done
     if [[ -n "${fields[project]:-}${fields[repo]:-}${fields[base]:-}${fields[contract_depends]:-}${fields[contract_exports]:-}" ]]; then
@@ -191,8 +203,11 @@ parse_record() {
   elif [[ -n "$id" ]]; then
     [[ -n "${planned[$id]+x}" ]] || die_record "evidence for unplanned stream: $id"
     [[ -z "${observed[$id]+x}" ]] || die_record "duplicate stream evidence: $id"
-    [[ -z "${fields[integration_ref]+x}${fields[input_ref]+x}" ]] ||
+    [[ -z "${fields[integration_ref]+x}${fields[integration_worktree]+x}${fields[input_ref]+x}" ]] ||
       die_record "combined evidence fields on stream: $id"
+    if [[ -n "${fields[contract_digest]:-}" ]]; then
+      valid_sha256 "${fields[contract_digest]}" || die_record "invalid contract_digest on stream $id: ${fields[contract_digest]}"
+    fi
     if [[ -n "${fields[project]:-}" && -n "${plan[$id:project]:-}" && "${fields[project]}" != "${plan[$id:project]}" ]]; then
       die_record "evidence project mismatch on $id: expected ${plan[$id:project]} got ${fields[project]}"
     fi
@@ -202,13 +217,13 @@ parse_record() {
     done
   else
     [[ -n "${fields[integration_ref]+x}" ]] || die_record "evidence record missing id or integration_ref"
-    [[ -z "${fields[ref]+x}${fields[worktree]+x}${fields[verdict_ref]+x}${fields[verified_against]+x}${fields[contract_digest]+x}${fields[verified_contracts]+x}" ]] ||
+    [[ -z "${fields[ref]+x}${fields[worktree]+x}${fields[verdict_ref]+x}${fields[verified_against]+x}" ]] ||
       die_record "stream evidence fields on combined record"
     local cproj="${fields[project]:-}" ckey="${fields[project]:-__default__}"
     [[ -z "${combined_by_project[$ckey]+x}" ]] || die_record "duplicate combined evidence${cproj:+ for project $cproj}"
     combined_by_project[$ckey]=1
     if [[ -z "${combined[integration_ref]+x}" ]]; then
-      for key in status integration_ref verdict_base input_ref project; do
+      for key in status integration_ref integration_worktree verdict_base input_ref project contract_digest verified_contracts; do
         combined[$key]="${fields[$key]:-}"
       done
     fi
@@ -528,6 +543,9 @@ compute_live_contract_digest() {
   for g in "${exports[@]}"; do
     export_args+=(--export "$g")
   done
+  if (( raw_bytes )) || [[ "${plan[$upstream:hash_mode]:-}" == "raw" ]]; then
+    export_args+=(--raw-bytes)
+  fi
   if ! out="$(python3 "$contract_checker" digest --worktree "$up_wt" --allow-empty "${export_args[@]}" 2>/dev/null)"; then
     return 1
   fi
@@ -987,6 +1005,7 @@ case "${1:-}" in
 esac
 
 declare -A options=()
+raw_bytes=0
 while (( $# )); do
   case "$1" in
     --plan|--repo|--base-ref|--stream|--integration-ref|--integration-worktree)
@@ -994,6 +1013,10 @@ while (( $# )); do
       [[ -z "${options[$1]+x}" ]] || die_usage "duplicate option: $1"
       options[$1]="$2"
       shift 2
+      ;;
+    --raw-bytes)
+      raw_bytes=1
+      shift
       ;;
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;

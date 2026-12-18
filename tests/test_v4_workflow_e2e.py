@@ -917,5 +917,106 @@ class TestV4WorkflowE2E(unittest.TestCase):
         self.assertIn("schema digest mismatch", p_b_retry_md.stdout)
 
 
+    def test_16_classify_failure_precedence_brief_fields_workspace_account_and_preflight_exec(self) -> None:
+        # Load driver module directly to test _classify_failure precedence
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("v4_driver_test_mod", str(DRIVER_PATH))
+        assert spec and spec.loader
+        drv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(drv)
+
+        # Test failure containing "conflict" or "contract" must still classify as test_fail
+        self.assertEqual(
+            drv._classify_failure(
+                "pytest failed: AssertionError: contract conflict in unit test",
+                default="test_fail",
+            ),
+            "test_fail",
+        )
+        self.assertEqual(
+            drv._classify_failure(
+                "AssertionError: merge conflict handler test failed",
+                default="unknown",
+            ),
+            "test_fail",
+        )
+
+        # Plan with GOAL, READS, DO NOT EDIT, ACCEPT + workspaces with account
+        plan = self._write_json(
+            "rich_plan.json",
+            {
+                "streams": [
+                    {
+                        "id": "s1",
+                        "project": "alpha",
+                        "write": ["src/a.py"],
+                        "reads": ["docs/spec.md"],
+                        "goal": "Implement parser",
+                        "do_not_edit": ["src/frozen.py"],
+                        "accept": "pytest -q tests/test_a.py",
+                    }
+                ]
+            },
+        )
+        ws = self._write_json(
+            "ws.json",
+            {
+                "projects": {
+                    "alpha": {
+                        "repo_root": str(self.root / "alpha"),
+                        "default_branch": "main",
+                        "account": "acct-alpha",
+                    }
+                }
+            },
+        )
+        sd = self.root / "rich_state"
+        p_init = _run_driver("init", "--plan", str(plan), "--workspaces", str(ws), "--state-dir", str(sd))
+        self.assertEqual(p_init.returncode, 0, p_init.stderr)
+
+        net_data = json.loads((sd / "net.json").read_text(encoding="utf-8"))
+        self.assertEqual(net_data["workspaces"]["alpha"]["account"], "acct-alpha")
+
+        # Extend via --add-plan should inherit workspaces from existing net
+        add_plan = self._write_json(
+            "add_plan.json",
+            {
+                "streams": [
+                    {"id": "s2", "project": "alpha", "write": ["src/b.py"], "depends": ["s1"]}
+                ]
+            },
+        )
+        p_ext = _run_driver("extend", "--state-dir", str(sd), "--add-plan", str(add_plan))
+        self.assertEqual(p_ext.returncode, 0, p_ext.stderr)
+        net_data2 = json.loads((sd / "net.json").read_text(encoding="utf-8"))
+        self.assertEqual(net_data2["streams"]["s2"]["repo"], str(self.root / "alpha"))
+
+        # Brief should render GOAL, READS, DO NOT EDIT, ACCEPT
+        p_brief = _run_driver("brief", "--state-dir", str(sd), "--stream", "s1")
+        self.assertEqual(p_brief.returncode, 0, p_brief.stderr)
+        self.assertIn("GOAL: Implement parser", p_brief.stdout)
+        self.assertIn("READS: docs/spec.md", p_brief.stdout)
+        self.assertIn("DO NOT EDIT: src/frozen.py", p_brief.stdout)
+        self.assertIn("ACCEPT: pytest -q tests/test_a.py", p_brief.stdout)
+
+        # preflight-all --exec must fail closed when streams have no real repo_root/ref bindings
+        self.assertEqual(_run_driver("spawn", "--state-dir", str(sd), "--stream", "s1").returncode, 0)
+        self.assertEqual(
+            _run_driver("verify", "--state-dir", str(sd), "--stream", "s1", "--verdict", "PASS").returncode,
+            0,
+        )
+        self.assertEqual(_run_driver("spawn", "--state-dir", str(sd), "--stream", "s2").returncode, 0)
+        self.assertEqual(
+            _run_driver("verify", "--state-dir", str(sd), "--stream", "s2", "--verdict", "PASS").returncode,
+            0,
+        )
+        p_pre = _run_driver("preflight-all", "--state-dir", str(sd), "--exec")
+        self.assertEqual(p_pre.returncode, 1)
+        pre_out = json.loads(p_pre.stdout)
+        reasons = {c["reason"] for c in pre_out["conflicts"]}
+        self.assertIn("missing_real_binding", reasons)
+        self.assertIn("no_real_streams", reasons)
+
 if __name__ == "__main__":
     unittest.main()

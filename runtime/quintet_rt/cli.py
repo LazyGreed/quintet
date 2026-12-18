@@ -35,7 +35,7 @@ def _parser():
         else:
             s.add_argument("id")
         s.add_argument("--brief", required=True, help="file with the brief ('-' = stdin); never passed via argv")
-        s.add_argument("--timeout", type=float, default=3600)
+        s.add_argument("--timeout", type=float, default=None)
     w = sub.add_parser("wait"); w.add_argument("ids", nargs="+"); w.add_argument("--timeout", type=float)
     g = w.add_mutually_exclusive_group(); g.add_argument("--any", action="store_true"); g.add_argument("--all", action="store_true")
     wm = sub.add_parser("wait-multi")
@@ -68,7 +68,7 @@ def _parser():
     ts.add_argument("--tid", help="explicit task id")
     ts.add_argument("--no-verify", action="store_true")
     ts.add_argument("--force-dag", action="store_true")
-    ts.add_argument("--timeout", type=float, default=3600)
+    ts.add_argument("--timeout", type=float, default=None)
 
     tst = tsub.add_parser("step")
     tst.add_argument("tid")
@@ -78,7 +78,7 @@ def _parser():
 
     tr = tsub.add_parser("run")
     tr.add_argument("tid")
-    tr.add_argument("--timeout", type=float, default=3600)
+    tr.add_argument("--timeout", type=float, default=None)
     tr.add_argument("--land", action="store_true")
     tr.add_argument("--no-auto-retry", action="store_true")
     tr.add_argument("--cleanup", action="store_true")
@@ -111,7 +111,7 @@ def _parser():
     tres = tsub.add_parser("resume")
     tres.add_argument("tid")
     tres.add_argument("--run", action="store_true")
-    tres.add_argument("--timeout", type=float, default=3600)
+    tres.add_argument("--timeout", type=float, default=None)
 
     trtry = tsub.add_parser("retry")
     trtry.add_argument("tid")
@@ -170,12 +170,13 @@ def _summary(store, sid):
     return out
 
 
-def _timeout(a):
-    """--timeout must be a positive, finite number of seconds (0 or negative used to mean 'no timeout' or expire
-    instantly; neither is a deliberate request)."""
+def _timeout(a, cfg=None):
+    """--timeout must be a non-negative finite number of seconds (0 = unlimited per ADR 0009)."""
     t = a.timeout
-    if t is None or not (t > 0) or t == float("inf"):
-        raise UsageError("--timeout must be a positive number of seconds, got %r" % (t,))
+    if t is None:
+        return config.default_timeout_sec(cfg)
+    if not (t >= 0) or t == float("inf"):
+        raise UsageError("--timeout must be a non-negative finite number of seconds (0 = unlimited), got %r" % (t,))
     return t
 
 
@@ -206,6 +207,7 @@ def _parse_project_session(raw):
 
 
 def _run_wait_multi(a):
+    _guard_worker()
     timeout = _wait_timeout(a)
     stores_by_proj = {}
     entries = []
@@ -238,6 +240,7 @@ def _run_wait_multi(a):
 
 
 def _run_status_multi(a):
+    _guard_worker()
     seen = set()
     projects_out = []
     all_sessions = []
@@ -383,7 +386,10 @@ def _launch(a, store, cfg, project, role, cwd, prompt, **kw):
     config.guard_cwd(project, cwd, config.ACCESS[role])
     if policy.inside(store.root, cwd):
         raise Blocked("runtime state is inside the worker checkout: %s" % cwd)
-    meta = supervisor.start_session(store, role, cfg["agents"][role], cwd, prompt, timeout=_timeout(a), **kw)
+    meta = supervisor.start_session(
+        store, role, cfg["agents"][role], cwd, prompt, timeout=_timeout(a, cfg),
+        limits=config.limits(cfg), project_id=project, **kw,
+    )
     return {"session": meta["id"], "status": meta["status"], "role": role, "harness": meta["harness"],
             "route": "runtime"}
 
@@ -418,7 +424,7 @@ def run(a, out):
     store = state.Store(state.state_dir(project))
     if a.cmd == "dispatch":
         _guard_worker()
-        _timeout(a)
+        _timeout(a, cfg)
         cwd = _cwd(a.cwd)
         owned = []
         for o in a.owned:
@@ -433,7 +439,7 @@ def run(a, out):
         return _launch(a, store, cfg, project, a.role, cwd, prompt, stream=a.stream, owned=owned), 0
     if a.cmd == "resume":
         _guard_worker()
-        _timeout(a)
+        _timeout(a, cfg)
         supervisor.reconcile_one(store, a.id)
         old = store.read(a.id)
         if old["status"] not in events.TERMINAL:
@@ -451,6 +457,7 @@ def run(a, out):
                       owned=old["owned_paths"], resume_of=a.id, resume_id=old["native_session_id"])
         return res, 0
     if a.cmd == "wait":
+        _guard_worker()
         timeout = _wait_timeout(a)
         done, pending = supervisor.wait(store, a.ids, a.any, timeout)
         sessions = [_summary(store, s) for s in a.ids]
@@ -459,6 +466,7 @@ def run(a, out):
         return {"done": done, "pending": pending, "timed_out": not met, "sessions": sessions}, \
             124 if not met else (1 if bad else 0)
     if a.cmd == "status":
+        _guard_worker()
         ids = a.ids or store.ids()
         blocked = {}
         supervisor.reconcile(store, ids, blocked=blocked)
@@ -468,8 +476,11 @@ def run(a, out):
                 session["recovery_blocked"] = blocked[session["id"]]
         return {"sessions": sessions}, 0
     if a.cmd == "events":
+        if a.follow:
+            _guard_worker()
         return None, _events(store, a, out)
     if a.cmd == "result":
+        _guard_worker()
         supervisor.reconcile_one(store, a.id)
         m = store.read(a.id)
         if m["status"] not in events.TERMINAL:
@@ -502,7 +513,7 @@ def _run_task_cmd(a, store, cfg, project, root):
     tc = a.task_cmd
     if tc == "submit":
         _guard_worker()
-        _timeout(a)
+        resolved_timeout = _timeout(a, cfg)
         if a.spec:
             spec = json.loads(_brief(a.spec))
             if not isinstance(spec, dict):
@@ -528,18 +539,20 @@ def _run_task_cmd(a, store, cfg, project, root):
         if a.no_verify:
             spec["verify"] = False
         if "timeout" not in spec:
-            spec["timeout"] = a.timeout
+            spec["timeout"] = resolved_timeout
         return dag.submit_task(store, cfg, spec, project, root, tid=a.tid, force_dag=a.force_dag), 0
     if tc == "step":
         _guard_worker()
+        timeout = None
         if a.timeout is not None:
-            _timeout(a)
-        res = dag.step_task(store, cfg, a.tid, wait=a.wait, timeout=a.timeout, auto_retry=not a.no_auto_retry)
+            t = _timeout(a, cfg)
+            timeout = None if t == 0 else t
+        res = dag.step_task(store, cfg, a.tid, wait=a.wait, timeout=timeout, auto_retry=not a.no_auto_retry)
         return res, 1 if res["status"] == "failed" else (3 if res["status"] == "blocked" else 0)
     if tc == "run":
         _guard_worker()
-        _timeout(a)
-        res = dag.run_task(store, cfg, a.tid, timeout=a.timeout, land=a.land,
+        t = _timeout(a, cfg)
+        res = dag.run_task(store, cfg, a.tid, timeout=(None if t == 0 else t), land=a.land,
                            auto_retry=not a.no_auto_retry, cleanup=a.cleanup)
         if res.get("timed_out"):
             return res, 124
@@ -549,6 +562,7 @@ def _run_task_cmd(a, store, cfg, project, root):
             return res, 1
         return res, 0
     if tc == "status":
+        _guard_worker()
         return dag.status_task(store, a.tid), 0
     if tc == "handoff":
         text = dag.build_handoff(store, a.tid, a.stream, stage=a.stage)
@@ -572,9 +586,11 @@ def _run_task_cmd(a, store, cfg, project, root):
         return res, 1 if res["status"] == "failed" else (3 if res["status"] == "blocked" else 0)
     if tc == "resume":
         _guard_worker()
+        timeout = None
         if a.run:
-            _timeout(a)
-        res = dag.resume_task(store, cfg, a.tid, run=a.run, timeout=a.timeout)
+            t = _timeout(a, cfg)
+            timeout = None if t == 0 else t
+        res = dag.resume_task(store, cfg, a.tid, run=a.run, timeout=timeout)
         if res.get("timed_out"):
             return res, 124
         return res, 1 if res["status"] == "failed" else (3 if res["status"] == "blocked" else 0)

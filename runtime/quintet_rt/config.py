@@ -22,6 +22,7 @@ LIMIT_KEYS = (
     "max_stderr_bytes",
 )
 DEFAULT_LIMITS = {k: 0 for k in LIMIT_KEYS}
+DEFAULT_TIMEOUT_SEC = 3600
 
 
 class ConfigError(ValueError):
@@ -143,6 +144,12 @@ def limits(cfg):
     if cfg and isinstance(cfg.get("limits"), dict):
         out.update(cfg["limits"])
     return out
+
+
+def default_timeout_sec(cfg):
+    """Return configured default timeout in seconds, falling back to DEFAULT_TIMEOUT_SEC when 0/unset."""
+    val = limits(cfg).get("timeout_sec", 0)
+    return val if val > 0 else DEFAULT_TIMEOUT_SEC
 
 
 def _allowed_accounts(part):

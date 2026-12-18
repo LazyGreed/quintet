@@ -419,5 +419,73 @@ os._exit(73)
         self.assertEqual(self.scope("status"), exhausted)
 
 
+    def test_federation_events_run_id_scoping_and_base_normalization(self):
+        sha1 = "a" * 40
+        sha2 = "b" * 40
+        sha3 = "c" * 40
+        sha4 = "d" * 40
+
+        # Run 1: projA landed (base stored as branch@sha), projB failed -> needs compensation.
+        self.call("federation-record", "--run-id", "run-1", "--project", "projA",
+                  "--ref", f"main@{sha2}", "--base-sha", f"main@{sha1}", "--status", "landed")
+        self.call("federation-record", "--run-id", "run-1", "--project", "projB",
+                  "--ref", f"main@{sha4}", "--base-sha", sha3, "--status", "failed",
+                  "--detail", "non-ff")
+        plan1 = self.call("federation-plan", "--run-id", "run-1")
+        self.assertEqual(plan1["run_id"], "run-1")
+        self.assertEqual(len(plan1["landed"]), 1)
+        self.assertEqual(plan1["landed"][0]["base_sha"], sha1)
+        self.assertEqual(len(plan1["failed"]), 1)
+        self.assertEqual(plan1["failed"][0]["base_sha"], sha3)
+        self.assertEqual(len(plan1["compensation"]), 1)
+        self.assertEqual(plan1["compensation"][0]["base"], sha1)
+
+        # Run 2: all projects land -> default federation-plan (latest run) is NOT poisoned by run-1.
+        self.call("federation-record", "--run-id", "run-2", "--project", "projA",
+                  "--ref", f"main@{sha4}", "--base-sha", sha2, "--status", "landed")
+        plan_latest = self.call("federation-plan")
+        self.assertEqual(plan_latest["run_id"], "run-2")
+        self.assertEqual(len(plan_latest["failed"]), 0)
+        self.assertEqual(len(plan_latest["compensation"]), 0)
+
+        # Legacy DB migration: federation_events created without run_id column migrates cleanly
+        # and normalizes uppercase branch@SHA bases.
+        legacy_db = self.ledger.parent / "legacy_fed.sqlite3"
+        with closing(sqlite3.connect(legacy_db)) as db, db:
+            db.execute(
+                """
+                CREATE TABLE federation_events (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project TEXT NOT NULL,
+                    ref TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    detail TEXT,
+                    base_sha TEXT,
+                    recorded_at TEXT NOT NULL
+                )
+                """
+            )
+            db.execute(
+                "INSERT INTO federation_events (project, ref, status, detail, base_sha, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                ("legacyP", f"main@{sha2}", "landed", "", f"main@{sha1.upper()}", "2026-01-01T00:00:00Z"),
+            )
+            db.execute(
+                "INSERT INTO federation_events (project, ref, status, detail, base_sha, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                ("legacyQ", f"main@{sha4}", "failed", "boom", sha3.upper(), "2026-01-01T00:00:01Z"),
+            )
+        old_cli = self.cli
+        try:
+            self.cli = [str(CHECKER), "--ledger", str(legacy_db)]
+            legacy_plan = self.call("federation-plan")
+            self.assertEqual(len(legacy_plan["compensation"]), 1)
+            self.assertEqual(legacy_plan["landed"][0]["base_sha"], sha1)
+            self.assertEqual(legacy_plan["failed"][0]["base_sha"], sha3)
+            self.assertEqual(legacy_plan["compensation"][0]["base"], sha1)
+        finally:
+            self.cli = old_cli
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

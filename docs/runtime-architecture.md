@@ -85,13 +85,16 @@ remain available for recovery after interruption.
 
 For native coordinator installs (`--workflow v1|v2|v4`, default `v2`), opt-in
 [Workflow v4](../workflows/v4.md) ([ADR 0010](adr/0010-colored-workflow-net-orchestration.md))
-adds a pure-stdlib Colored Workflow Net execution kernel alongside `quota.py` and
-`notify.py`: `skills/verification/scripts/v4-net.py` compiles V2 manifests and runs
+adds a pure-stdlib Colored Workflow Net execution kernel alongside `quota.py`:
+`skills/verification/scripts/v4-net.py` compiles V2 manifests and runs
 polynomial pre-flight soundness checks, `skills/verification/scripts/v4-ledger.py`
 persists the append-only `flock` JSONL marking journal and crash replay, and
-`skills/verification/scripts/v4-driver.py` executes transitions with early-cutoff
-contract invalidation, `0 = unlimited` permit semantics, `notify.py wait-multi`
-re-attachment, and two-phase federated Saga landing.
+`skills/verification/scripts/v4-driver.py` executes transitions with 2-stage
+`T_verify`, early-cutoff contract invalidation, `0 = unlimited` permit semantics,
+the `brief` compiler, Vera `JOIN` preflight, and two-phase federated Saga landing
+(bridging directly to V2/Git scripts via `--exec`/`--worktree`). Cross-project
+session waiting and re-attachment are wired separately through `cli.py`
+(`quintet-rt wait-multi`) to `notify.wait_multi_sessions` (`notify.py`).
 
 ### Configuration
 
@@ -112,10 +115,13 @@ re-attachment, and two-phase federated Saga landing.
   `max_per_project`, `max_per_account`, `cpu_cap_pct`, `max_memory_mb`,
   `cooldown_sec`, `timeout_sec`, `max_output_bytes`, `max_stderr_bytes`). Every
   knob defaults to `0` (`0` = unlimited/disabled; negative values are rejected;
-  project keys merge over global keys). Host-wide admission uses `quota.py`
-  (`GlobalResourcePool`, flock + SQLite WAL at
+  project keys merge over global keys via `config.limits`). Host-wide admission
+  uses `quota.py` (`GlobalResourcePool`, flock + SQLite WAL at
   `~/.local/state/quintet/global/quota.sqlite3`) with `acquire`, `release`,
-  `reclaim_stale`, and `status`; zero-valued limits bypass enforcement while
+  `reclaim_stale`, and `status`. `quota.py` admission and `config.limits`
+  enforcement are wired across `cli.py` (dispatch/timeout defaults), `supervisor.py`
+  (slot acquisition, release, and stale reclamation), and `supervisor_output.py`
+  (output and stderr byte caps); zero-valued limits bypass enforcement while
   retaining active-slot observability.
 
 ### Host execution and guards

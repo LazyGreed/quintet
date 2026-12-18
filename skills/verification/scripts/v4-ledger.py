@@ -150,7 +150,14 @@ def _append_jsonl_lines(path: Path, records: list[dict[str, Any]]) -> None:
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
         os.fchmod(fd, 0o600)
-        os.write(fd, payload)
+        view = memoryview(payload)
+        written = 0
+        total = len(payload)
+        while written < total:
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write: os.write returned 0 bytes")
+            written += n
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -426,17 +433,27 @@ class NetLedger:
         self.events_path = self.state_dir / EVENTS_FILENAME
         self.marking_path = self.state_dir / MARKING_FILENAME
         self.lock_path = self.state_dir / LOCK_FILENAME
+        self._lock_depth = 0
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
+        if self._lock_depth > 0:
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
+            return
         os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
         fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         try:
             os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
+            self._lock_depth = 1
             try:
                 yield
             finally:
+                self._lock_depth = 0
                 fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
@@ -560,8 +577,8 @@ class NetLedger:
             emitted = list(ctx._events)
             if emitted:
                 orig_size = self.events_path.stat().st_size if self.events_path.exists() else 0
-                _append_jsonl_lines(self.events_path, emitted)
                 try:
+                    _append_jsonl_lines(self.events_path, emitted)
                     if on_persist is not None:
                         on_persist(working, emitted, result)
                     _atomic_write_json(self.marking_path, working)
@@ -629,8 +646,21 @@ class NetLedger:
                 _apply_event_to_marking(working, event)
                 built_events.append(event)
 
-            _append_jsonl_lines(self.events_path, built_events)
-            _atomic_write_json(self.marking_path, working)
+            orig_size = self.events_path.stat().st_size if self.events_path.exists() else 0
+            try:
+                _append_jsonl_lines(self.events_path, built_events)
+                _atomic_write_json(self.marking_path, working)
+            except BaseException:
+                try:
+                    fd = os.open(str(self.events_path), os.O_WRONLY)
+                    try:
+                        os.ftruncate(fd, orig_size)
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    pass
+                raise
             return built_events
 
     def append(
@@ -656,18 +686,21 @@ class NetLedger:
         )[0]
 
     def status(self) -> dict[str, Any]:
-        if not self.marking_path.is_file():
+        if not self.state_dir.is_dir() or not self.marking_path.is_file():
             return {"initialized": False}
-        try:
-            with self.marking_path.open("r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        except (OSError, json.JSONDecodeError) as exc:
-            raise LedgerIntegrityError(
-                f"corrupted marking snapshot {self.marking_path}: {exc}; run replay"
-            ) from exc
-        if not isinstance(data, dict):
-            raise LedgerIntegrityError(f"invalid marking snapshot {self.marking_path}; run replay")
-        return data
+        with self._locked():
+            if not self.marking_path.is_file():
+                return {"initialized": False}
+            try:
+                with self.marking_path.open("r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, json.JSONDecodeError) as exc:
+                raise LedgerIntegrityError(
+                    f"corrupted marking snapshot {self.marking_path}: {exc}; run replay"
+                ) from exc
+            if not isinstance(data, dict):
+                raise LedgerIntegrityError(f"invalid marking snapshot {self.marking_path}; run replay")
+            return data
 
     def _replay_journal_unlocked(self) -> dict[str, Any]:
         if not self.events_path.is_file():

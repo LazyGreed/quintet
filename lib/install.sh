@@ -1229,7 +1229,7 @@ install_skills() {
       else
         put "$file" "$root/skills/$rel" || return 1
       fi
-    done < <(find "$source_dir/skills/$skill" -type f -print0 | sort -z)
+    done < <(find "$source_dir/skills/$skill" -type f -not -name '*.pyc' -not -path '*/__pycache__/*' -print0 | sort -z)
   done
   # Keep workflow and harness references with the installed checkers.
   for rel in workflows/v1.md workflows/v2.md workflows/v4.md docs/read-only-verification.md docs/peer-messaging.md; do
@@ -1277,7 +1277,7 @@ generated_antigravity_paths() {
     while IFS= read -r -d '' file; do
       rel="${file#"$source_dir"/skills/}"
       _generated_path "skills/$rel"
-    done < <(find "$source_dir/skills/$skill" -type f -print0)
+    done < <(find "$source_dir/skills/$skill" -type f -not -name '*.pyc' -not -path '*/__pycache__/*' -print0)
   done
 }
 

@@ -82,13 +82,13 @@ quintet_tui() {
     printf '\n%sWORKFLOW%s\n' "$ti_bold" "$ti_reset" >&3
     _quintet_tui_line 7 "($([[ "$ti_workflow" == v1 ]] && echo '*' || echo ' ')) v1  Coordinator-sequenced handoffs"
     _quintet_tui_line 8 "($([[ "$ti_workflow" == v2 ]] && echo '*' || echo ' ')) v2  Dependency graph and revision-bound review"
-    printf '   (%s) v4  Colored Workflow Net kernel [experimental]  (press 4)\n' "$([[ "$ti_workflow" == v4 ]] && echo '*' || echo ' ')" >&3
+    _quintet_tui_line 9 "($([[ "$ti_workflow" == v4 ]] && echo '*' || echo ' ')) v4  Colored Workflow Net kernel [experimental]"
     printf '\n%sOPTIONAL%s\n' "$ti_bold" "$ti_reset" >&3
-    _quintet_tui_line 9 "[$([[ $ti_web -eq 1 ]] && echo x || echo ' ')] Web search and fetch (Pi extension / Claude & Antigravity native tools)"
+    _quintet_tui_line 10 "[$([[ $ti_web -eq 1 ]] && echo x || echo ' ')] Web search and fetch (Pi extension / Claude & Antigravity native tools)"
     printf '   Runtime routing: %s  (press r to configure)\n' "$(_quintet_tui_rt_summary)" >&3
     printf '\n' >&3
-    _quintet_tui_line 10 'Review installation →'
-    _quintet_tui_line 11 'Cancel'
+    _quintet_tui_line 11 'Review installation →'
+    _quintet_tui_line 12 'Cancel'
     printf '\n↑/↓ or j/k navigate  ·  Space/Enter select  ·  4 workflow v4  ·  r runtime routing  ·  Esc quit\n' >&3
     [[ -z "$ti_message" ]] || printf '\n%s\n' "$ti_message" >&3
   }
@@ -273,8 +273,8 @@ quintet_tui() {
     _quintet_tui_readkey || return 2
     ti_message=''
     case "$ti_key" in
-      up|k) ti_focus=$(((ti_focus+11)%12)) ;;
-      down|j) ti_focus=$(((ti_focus+1)%12)) ;;
+      up|k) ti_focus=$(((ti_focus+12)%13)) ;;
+      down|j) ti_focus=$(((ti_focus+1)%13)) ;;
       escape) return 0 ;;
       4) ti_workflow=v4 ;;
       r) _quintet_tui_runtime || return 2 ;;
@@ -297,8 +297,9 @@ quintet_tui() {
             fi ;;
           7) ti_workflow=v1 ;;
           8) ti_workflow=v2 ;;
-          9) ti_web=$((1-ti_web)) ;;
-          10)
+          9) ti_workflow=v4 ;;
+          10) ti_web=$((1-ti_web)) ;;
+          11)
             local review_status=0
             _quintet_tui_review || review_status=$?
             if ((review_status == 0)); then
@@ -306,7 +307,7 @@ quintet_tui() {
               printf '\033[?25h\033[H\033[J%sQUINTET  /  INSTALLING%s\n\n' "$ti_bold" "$ti_reset" >&3
               "$source_dir/install.sh" "${ti_args[@]}"; return $?
             elif ((review_status == 2)); then return 0; fi ;;
-          11) return 0 ;;
+          12) return 0 ;;
         esac ;;
     esac
   done

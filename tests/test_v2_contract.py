@@ -590,5 +590,112 @@ class V2ContractTests(unittest.TestCase):
         self.assertEqual(ver.returncode, 1, ver.stdout + ver.stderr)
 
 
+    def test_semantic_dts_preserves_triple_slash_directives(self) -> None:
+        dts_dir = self.wt / "types"
+        dts_dir.mkdir(parents=True, exist_ok=True)
+        dts = dts_dir / "env.d.ts"
+        dts.write_text(
+            '/// <reference types="node" />\n'
+            '/// <amd-module name="env" />\n'
+            "// ordinary comment\n"
+            "export interface Env { name: string; }\n",
+            encoding="utf-8",
+        )
+        base_digest = self._digest("types/env.d.ts")
+
+        # Editing ordinary comment must NOT change digest.
+        dts.write_text(
+            '/// <reference types="node" />\n'
+            '/// <amd-module name="env" />\n'
+            "// completely different ordinary comment\n"
+            "export interface Env {\n  name: string;\n}\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self._digest("types/env.d.ts"), base_digest)
+
+        # Changing a triple-slash reference directive MUST change digest.
+        dts.write_text(
+            '/// <reference types="vite/client" />\n'
+            '/// <amd-module name="env" />\n'
+            "export interface Env { name: string; }\n",
+            encoding="utf-8",
+        )
+        self.assertNotEqual(self._digest("types/env.d.ts"), base_digest)
+
+        # Removing the amd-module directive MUST also change digest.
+        dts.write_text(
+            '/// <reference types="node" />\n'
+            "export interface Env { name: string; }\n",
+            encoding="utf-8",
+        )
+        self.assertNotEqual(self._digest("types/env.d.ts"), base_digest)
+
+    def test_semantic_python_preserves_type_comments(self) -> None:
+        py_dir = self.wt / "py"
+        py_dir.mkdir(parents=True, exist_ok=True)
+        pyf = py_dir / "typed.py"
+        pyf.write_text(
+            "# regular header comment\n"
+            "def f(x):\n"
+            "    # type: (int) -> int\n"
+            "    return x + 1  # type: ignore[operator]\n",
+            encoding="utf-8",
+        )
+        base_digest = self._digest("py/typed.py")
+
+        # Adding blank lines and changing regular comments must NOT cause drift.
+        pyf.write_text(
+            "# different header comment\n\n\n"
+            "def f(x):\n"
+            "    # type: (int) -> int\n"
+            "    # another normal comment\n"
+            "    return x + 1  # type: ignore[operator]\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self._digest("py/typed.py"), base_digest)
+
+        # Changing # type: ignore MUST change digest.
+        pyf.write_text(
+            "def f(x):\n"
+            "    # type: (int) -> int\n"
+            "    return x + 1\n",
+            encoding="utf-8",
+        )
+        self.assertNotEqual(self._digest("py/typed.py"), base_digest)
+
+        # Changing # type: signature comment MUST change digest.
+        pyf.write_text(
+            "def f(x):\n"
+            "    # type: (str) -> str\n"
+            "    return x + 1  # type: ignore[operator]\n",
+            encoding="utf-8",
+        )
+        self.assertNotEqual(self._digest("py/typed.py"), base_digest)
+
+    def test_semantic_punctuation_separation_prevents_token_merging(self) -> None:
+        dts_dir = self.wt / "types"
+        dts_dir.mkdir(parents=True, exist_ok=True)
+        dts = dts_dir / "ops.d.ts"
+
+        # Non-mergeable formatting around braces/semicolons stays identical.
+        dts.write_text("export type A = { x: number; };\n", encoding="utf-8")
+        d_brace_1 = self._digest("types/ops.d.ts")
+        dts.write_text("export type A = {\n  x: number;\n};\n", encoding="utf-8")
+        self.assertEqual(self._digest("types/ops.d.ts"), d_brace_1)
+
+        # Separated `-` and `-` must NOT collapse into `--`.
+        dts.write_text("export type T = a -\n- b;\n", encoding="utf-8")
+        d_sep_minus = self._digest("types/ops.d.ts")
+        dts.write_text("export type T = a -- b;\n", encoding="utf-8")
+        d_merged_minus = self._digest("types/ops.d.ts")
+        self.assertNotEqual(d_sep_minus, d_merged_minus)
+
+        # Separated `+` and `+` must NOT collapse into `++`.
+        dts.write_text("export type T = a +\n+ b;\n", encoding="utf-8")
+        d_sep_plus = self._digest("types/ops.d.ts")
+        dts.write_text("export type T = a ++ b;\n", encoding="utf-8")
+        d_merged_plus = self._digest("types/ops.d.ts")
+        self.assertNotEqual(d_sep_plus, d_merged_plus)
+
 if __name__ == "__main__":
     unittest.main()

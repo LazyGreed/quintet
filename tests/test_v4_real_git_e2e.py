@@ -301,6 +301,8 @@ class V4RealGitE2ETests(unittest.TestCase):
             str(self.state_dir),
             "--stream",
             "lib-a",
+            "--verdict",
+            "PASS",
             "--exec",
         )
         assert verify_a is not None
@@ -344,6 +346,8 @@ class V4RealGitE2ETests(unittest.TestCase):
             f"main@{self.base_b}",
             "--write",
             "app/**",
+            "--verdict",
+            "PASS",
         )
         assert verify_b is not None
         self.assertEqual(verify_b["verdict"], "PASS")
@@ -443,7 +447,7 @@ class V4RealGitE2ETests(unittest.TestCase):
         wt_a = Path(spawn_a["worktree_path"])
         _commit_files(wt_a, {"api/schema.json": '{"version": 2}\n'}, "lib-a v2")
         _, verify_a1, _ = self._driver(
-            "verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--exec"
+            "verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--verdict", "PASS", "--exec"
         )
         assert verify_a1 is not None
         digest_v2 = verify_a1["digest"]
@@ -465,7 +469,7 @@ class V4RealGitE2ETests(unittest.TestCase):
         assert spawn_b is not None
         wt_b = Path(spawn_b["worktree_path"])
         _commit_files(wt_b, {"app/main.py": "def run():\n    return 'v2'\n"}, "app-b v2")
-        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "app-b", "--exec")
+        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "app-b", "--verdict", "PASS", "--exec")
 
         # 1. Commit to NON-exported file in lib-a -> real contract digest unchanged -> T_early_cutoff
         _commit_files(
@@ -474,7 +478,7 @@ class V4RealGitE2ETests(unittest.TestCase):
             "lib-a internal refactor",
         )
         _, verify_a2, _ = self._driver(
-            "verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--exec"
+            "verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--verdict", "PASS", "--exec"
         )
         assert verify_a2 is not None
         self.assertEqual(verify_a2["digest"], digest_v2)
@@ -493,7 +497,7 @@ class V4RealGitE2ETests(unittest.TestCase):
             "lib-a breaking schema v3",
         )
         _, verify_a3, _ = self._driver(
-            "verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--exec"
+            "verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--verdict", "PASS", "--exec"
         )
         assert verify_a3 is not None
         self.assertNotEqual(verify_a3["digest"], digest_v2)
@@ -535,7 +539,7 @@ class V4RealGitE2ETests(unittest.TestCase):
         assert spawn_a is not None
         wt_a = Path(spawn_a["worktree_path"])
         commit_a = _commit_files(wt_a, {"api/schema.json": '{"version": 2}\n'}, "lib-a v2")
-        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--exec")
+        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--verdict", "PASS", "--exec")
 
         # Spawn, commit, verify app-b
         _, spawn_b, _ = self._driver(
@@ -554,7 +558,7 @@ class V4RealGitE2ETests(unittest.TestCase):
         assert spawn_b is not None
         wt_b = Path(spawn_b["worktree_path"])
         commit_b = _commit_files(wt_b, {"app/main.py": "def run():\n    return 'v2'\n"}, "app-b v2")
-        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "app-b", "--exec")
+        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "app-b", "--verdict", "PASS", "--exec")
 
         # Preflight passes with valid Vera JOIN verdicts + contract manifest
         digest_a = self._compute_digest(wt_a, "api/schema.json")
@@ -654,7 +658,7 @@ class V4RealGitE2ETests(unittest.TestCase):
         )
         assert spawn_a is not None
         _commit_files(Path(spawn_a["worktree_path"]), {"api/schema.json": '{"v": 2}\n'}, "a")
-        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--exec")
+        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--verdict", "PASS", "--exec")
 
         _, spawn_b, _ = self._driver(
             "spawn",
@@ -671,7 +675,7 @@ class V4RealGitE2ETests(unittest.TestCase):
         )
         assert spawn_b is not None
         _commit_files(Path(spawn_b["worktree_path"]), {"app/main.py": "x = 2\n"}, "b")
-        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "app-b", "--exec")
+        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "app-b", "--verdict", "PASS", "--exec")
 
         # Dirty repo_a with an untracked file
         (self.repo_a / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
@@ -719,7 +723,7 @@ class V4RealGitE2ETests(unittest.TestCase):
         bad_sha = _commit_files(wt_a, {"outside/secret.txt": "nope\n"}, "out of bounds write")
 
         _, verify_res, _ = self._driver(
-            "verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--exec"
+            "verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--verdict", "PASS", "--exec"
         )
         assert verify_res is not None
         self.assertEqual(verify_res["verdict"], "FAIL")
@@ -824,8 +828,8 @@ class V4RealGitE2ETests(unittest.TestCase):
         assert sp1 is not None and sp2 is not None
         c1 = _commit_files(Path(sp1["worktree_path"]), {"api/new_a.txt": "from s1\n"}, "s1 commit")
         c2 = _commit_files(Path(sp2["worktree_path"]), {"internal/new_b.txt": "from s2\n"}, "s2 commit")
-        self._driver("verify", "--state-dir", str(sd), "--stream", "s1", "--exec")
-        self._driver("verify", "--state-dir", str(sd), "--stream", "s2", "--exec")
+        self._driver("verify", "--state-dir", str(sd), "--stream", "s1", "--verdict", "PASS", "--exec")
+        self._driver("verify", "--state-dir", str(sd), "--stream", "s2", "--verdict", "PASS", "--exec")
 
         int_sha = self._create_combined_integration_ref(
             self.repo_a, self.base_a, "integration/multi-true", [c1, c2]
@@ -899,8 +903,8 @@ class V4RealGitE2ETests(unittest.TestCase):
         assert sp1 is not None and sp2 is not None
         c1 = _commit_files(Path(sp1["worktree_path"]), {"api/s1_file.txt": "s1-ok\n"}, "s1 ok")
         c2 = _commit_files(Path(sp2["worktree_path"]), {"internal/s2_file.txt": "s2-ok\n"}, "s2 ok")
-        self._driver("verify", "--state-dir", str(sd_ok), "--stream", "s1", "--exec")
-        self._driver("verify", "--state-dir", str(sd_ok), "--stream", "s2", "--exec")
+        self._driver("verify", "--state-dir", str(sd_ok), "--stream", "s1", "--verdict", "PASS", "--exec")
+        self._driver("verify", "--state-dir", str(sd_ok), "--stream", "s2", "--verdict", "PASS", "--exec")
 
         _, spb, _ = self._driver(
             "spawn", "--state-dir", str(sd_ok), "--stream", "app-b",
@@ -908,7 +912,7 @@ class V4RealGitE2ETests(unittest.TestCase):
         )
         assert spb is not None
         cb = _commit_files(Path(spb["worktree_path"]), {"app/main.py": "def run(): return 'v3'\n"}, "app-b ok")
-        self._driver("verify", "--state-dir", str(sd_ok), "--stream", "app-b", "--exec")
+        self._driver("verify", "--state-dir", str(sd_ok), "--stream", "app-b", "--verdict", "PASS", "--exec")
 
         int_sha = self._create_combined_integration_ref(
             self.repo_a, self.base_a, "integration/mf-ok", [c1, c2]
@@ -955,15 +959,15 @@ class V4RealGitE2ETests(unittest.TestCase):
         assert rp1 is not None and rp2 is not None
         rc1 = _commit_files(Path(rp1["worktree_path"]), {"api/rb1.txt": "rb1\n"}, "rb1")
         rc2 = _commit_files(Path(rp2["worktree_path"]), {"internal/rb2.txt": "rb2\n"}, "rb2")
-        self._driver("verify", "--state-dir", str(sd_rb), "--stream", "s1", "--exec")
-        self._driver("verify", "--state-dir", str(sd_rb), "--stream", "s2", "--exec")
+        self._driver("verify", "--state-dir", str(sd_rb), "--stream", "s1", "--verdict", "PASS", "--exec")
+        self._driver("verify", "--state-dir", str(sd_rb), "--stream", "s2", "--verdict", "PASS", "--exec")
         _, rpb, _ = self._driver(
             "spawn", "--state-dir", str(sd_rb), "--stream", "app-b",
             "--repo-root", str(self.repo_b), "--base", f"main@{self.base_b}", "--task-id", "mf-rb",
         )
         assert rpb is not None
         rcb = _commit_files(Path(rpb["worktree_path"]), {"app/main.py": "def run(): return 'rb'\n"}, "rb b")
-        self._driver("verify", "--state-dir", str(sd_rb), "--stream", "app-b", "--exec")
+        self._driver("verify", "--state-dir", str(sd_rb), "--stream", "app-b", "--verdict", "PASS", "--exec")
 
         int_rb = self._create_combined_integration_ref(
             self.repo_a, self.base_a, "integration/mf-rb", [rc1, rc2]
@@ -1003,7 +1007,7 @@ class V4RealGitE2ETests(unittest.TestCase):
         assert sp_a is not None
         wt_a = Path(sp_a["worktree_path"])
         c_a = _commit_files(wt_a, {"api/schema.json": '{"version": 2}\n'}, "a v2")
-        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--exec")
+        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--verdict", "PASS", "--exec")
 
         _, sp_b, _ = self._driver(
             "spawn", "--state-dir", str(self.state_dir), "--stream", "app-b",
@@ -1012,7 +1016,7 @@ class V4RealGitE2ETests(unittest.TestCase):
         assert sp_b is not None
         wt_b = Path(sp_b["worktree_path"])
         c_b = _commit_files(wt_b, {"app/main.py": "def run(): return 'v2'\n"}, "b v2")
-        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "app-b", "--exec")
+        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "app-b", "--verdict", "PASS", "--exec")
 
         dig_a = self._compute_digest(wt_a, "api/schema.json")
         manifest_a = self.root / "jv-manifest-a.json"
@@ -1180,7 +1184,7 @@ class V4RealGitE2ETests(unittest.TestCase):
         # 2. --mechanical-only FAIL on failing test command -> rc=1, failure_class=test_fail, ledger untouched
         _, m_fail, _ = self._driver(
             "verify", "--state-dir", str(self.state_dir), "--stream", "lib-a",
-            "--mechanical-only", "--test-cmd", "echo boom >&2 && exit 1",
+            "--mechanical-only", "--test-cmd", "python3 -c 'import sys; sys.stderr.write(\"boom\\n\"); sys.exit(1)'",
             expect_rc=1,
         )
         assert m_fail is not None
@@ -1223,7 +1227,7 @@ class V4RealGitE2ETests(unittest.TestCase):
         self._driver("recover", "--state-dir", str(self.state_dir), "--stream", "lib-a")
         _, r_test, _ = self._driver(
             "verify", "--state-dir", str(self.state_dir), "--stream", "lib-a",
-            "--exec", "--test-cmd", "exit 1",
+            "--exec", "--test-cmd", "python3 -c 'import sys; sys.exit(1)'",
             "--verdict-file", str(missing_verdict),
             expect_rc=0,
         )
@@ -1260,7 +1264,7 @@ class V4RealGitE2ETests(unittest.TestCase):
         assert sp_a is not None
         wt_a = Path(sp_a["worktree_path"])
         _commit_files(wt_a, {"api/schema.json": '{"version": 3}\n'}, "schema v3")
-        _, ver_a, _ = self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--exec")
+        _, ver_a, _ = self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--verdict", "PASS", "--exec")
         assert ver_a is not None
 
         # 1. Brief for downstream app-b includes CONTRACT_BINDINGS + live UPSTREAM_DIFFS
@@ -1300,7 +1304,7 @@ class V4RealGitE2ETests(unittest.TestCase):
         assert sp_b is not None
         wt_b = Path(sp_b["worktree_path"])
         _commit_files(wt_b, {"outside.txt": "bad edit\n"}, "out of scope")
-        _, fail_b, _ = self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "app-b", "--exec")
+        _, fail_b, _ = self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "app-b", "--verdict", "PASS", "--exec")
         assert fail_b is not None
         self.assertEqual(fail_b["verdict"], "FAIL")
         self.assertEqual(fail_b["failure_class"], "ownership")
@@ -1316,6 +1320,409 @@ class V4RealGitE2ETests(unittest.TestCase):
         self.assertEqual(retry_brief["last_failure"]["error_hash"], fail_b["error_hash"])
         self.assertIn("WRITE OWNERSHIP", retry_brief["last_failure"]["recovery_hint"])
 
+
+    def test_real_git_verify_exec_fail_closed_and_verdict_pass_runs_stage1(self) -> None:
+        self._driver(
+            "init",
+            "--plan",
+            str(self.plan_path),
+            "--workspaces",
+            str(self.workspaces_path),
+            "--state-dir",
+            str(self.state_dir),
+        )
+        _, spawn_a, _ = self._driver(
+            "spawn",
+            "--state-dir",
+            str(self.state_dir),
+            "--stream",
+            "lib-a",
+            "--repo-root",
+            str(self.repo_a),
+            "--base",
+            f"main@{self.base_a}",
+            "--task-id",
+            "fc-task",
+        )
+        assert spawn_a is not None
+        wt_a = Path(spawn_a["worktree_path"])
+        # Commit an out-of-ownership file
+        _commit_files(wt_a, {"forbidden/hack.py": "x = 1\n"}, "out of ownership")
+
+        # 1. Omitting --verdict, --verdict-file, and --mechanical-only under --exec MUST fail closed (rc=2)
+        _, _, proc_missing = self._driver(
+            "verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--exec", expect_rc=2
+        )
+        self.assertIn("requires --verdict-file, --verdict, or --mechanical-only", proc_missing)
+
+        # 2. Passing --verdict PASS under --exec MUST STILL run Stage 1 mechanical gates and FAIL on ownership violation
+        _, res_pass_blocked, _ = self._driver(
+            "verify",
+            "--state-dir",
+            str(self.state_dir),
+            "--stream",
+            "lib-a",
+            "--verdict",
+            "PASS",
+            "--exec",
+        )
+        assert res_pass_blocked is not None
+        self.assertEqual(res_pass_blocked["verdict"], "FAIL")
+        self.assertEqual(res_pass_blocked["failure_class"], "ownership")
+        self.assertEqual(res_pass_blocked["state"], "P_recovering:lib-a")
+
+    def test_real_git_land_uses_verified_integration_ref_and_rejects_target_drift(self) -> None:
+        # Multi-stream same repo: land MUST fast-forward to Vera's exact INTEGRATION_REF SHA
+        plan_multi = self.root / "plan_int_ref.json"
+        plan_multi.write_text(
+            json.dumps(
+                {
+                    "streams": [
+                        {"id": "s1", "project": "lib-a", "write": ["src/s1.py"]},
+                        {"id": "s2", "project": "lib-a", "write": ["src/s2.py"]},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        sd = self.root / "state-int-ref"
+        self._driver(
+            "init",
+            "--plan",
+            str(plan_multi),
+            "--workspaces",
+            str(self.workspaces_path),
+            "--state-dir",
+            str(sd),
+        )
+        _, sp1, _ = self._driver(
+            "spawn", "--state-dir", str(sd), "--stream", "s1",
+            "--repo-root", str(self.repo_a), "--base", f"main@{self.base_a}", "--task-id", "int1",
+        )
+        _, sp2, _ = self._driver(
+            "spawn", "--state-dir", str(sd), "--stream", "s2",
+            "--repo-root", str(self.repo_a), "--base", f"main@{self.base_a}", "--task-id", "int2",
+        )
+        assert sp1 and sp2
+        c1 = _commit_files(Path(sp1["worktree_path"]), {"src/s1.py": "A = 1\n"}, "s1 work")
+        c2 = _commit_files(Path(sp2["worktree_path"]), {"src/s2.py": "B = 2\n"}, "s2 work")
+        self._driver("verify", "--state-dir", str(sd), "--stream", "s1", "--verdict", "PASS", "--exec")
+        self._driver("verify", "--state-dir", str(sd), "--stream", "s2", "--verdict", "PASS", "--exec")
+
+        int_branch = "integration/exact-vera"
+        int_sha = self._create_combined_integration_ref(
+            self.repo_a, self.base_a, int_branch, [c1, c2]
+        )
+        jv = self._write_join_verdict(
+            self.root / "jv-exact.txt",
+            [
+                f"JOIN; PROJECT lib-a; VERDICT PASS; INTEGRATION_REF {int_branch}@{int_sha}; "
+                f"BASE {self.base_a}; INPUT_REFS s1={sp1['stream_branch']}@{c1}, s2={sp2['stream_branch']}@{c2}; "
+                f"CONTRACT_DIGESTS none"
+            ],
+        )
+        self._driver("preflight-all", "--state-dir", str(sd), "--join-verdict", str(jv), "--exec")
+
+        # Land MUST land exact Vera int_sha (not mint a fresh merge commit)
+        _, land_res, _ = self._driver("land", "--state-dir", str(sd), "--exec")
+        assert land_res is not None
+        self.assertEqual(_git(self.repo_a, "rev-parse", "HEAD"), int_sha)
+        for item in land_res["landed"]:
+            self.assertEqual(item["landed_sha"], int_sha)
+
+        # Now test drift rejection: reset repo_a back to base_a, re-run up to preflight-all,
+        # then advance main ahead of verified BASE -> land MUST fail closed & compensate!
+        _git(self.repo_a, "reset", "--hard", self.base_a, "--")
+        sd2 = self.root / "state-drift"
+        self._driver(
+            "init",
+            "--plan",
+            str(plan_multi),
+            "--workspaces",
+            str(self.workspaces_path),
+            "--state-dir",
+            str(sd2),
+        )
+        _, sp1b, _ = self._driver(
+            "spawn", "--state-dir", str(sd2), "--stream", "s1",
+            "--repo-root", str(self.repo_a), "--base", f"main@{self.base_a}", "--task-id", "dr1",
+        )
+        _, sp2b, _ = self._driver(
+            "spawn", "--state-dir", str(sd2), "--stream", "s2",
+            "--repo-root", str(self.repo_a), "--base", f"main@{self.base_a}", "--task-id", "dr2",
+        )
+        assert sp1b and sp2b
+        c1b = _commit_files(Path(sp1b["worktree_path"]), {"src/s1.py": "A = 10\n"}, "s1b")
+        c2b = _commit_files(Path(sp2b["worktree_path"]), {"src/s2.py": "B = 20\n"}, "s2b")
+        self._driver("verify", "--state-dir", str(sd2), "--stream", "s1", "--verdict", "PASS", "--exec")
+        self._driver("verify", "--state-dir", str(sd2), "--stream", "s2", "--verdict", "PASS", "--exec")
+        int_branch2 = "integration/drift-check"
+        int_sha2 = self._create_combined_integration_ref(
+            self.repo_a, self.base_a, int_branch2, [c1b, c2b]
+        )
+        jv2 = self._write_join_verdict(
+            self.root / "jv-drift.txt",
+            [
+                f"JOIN; PROJECT lib-a; VERDICT PASS; INTEGRATION_REF {int_branch2}@{int_sha2}; "
+                f"BASE {self.base_a}; INPUT_REFS s1={sp1b['stream_branch']}@{c1b}, s2={sp2b['stream_branch']}@{c2b}; "
+                f"CONTRACT_DIGESTS none"
+            ],
+        )
+        self._driver("preflight-all", "--state-dir", str(sd2), "--join-verdict", str(jv2), "--exec")
+
+        # Concurrent commit moves main ahead of verified BASE
+        concurrent_sha = _commit_files(self.repo_a, {"README.md": "concurrent drift\n"}, "concurrent commit")
+        _, land_fail, _ = self._driver("land", "--state-dir", str(sd2), "--exec", expect_rc=1)
+        assert land_fail is not None
+        self.assertEqual(land_fail["phase"], "compensated")
+        self.assertIn("drifted ahead of verified BASE", land_fail["error"])
+        self.assertEqual(_git(self.repo_a, "rev-parse", "HEAD"), concurrent_sha)
+
+    def test_real_git_non_adjacent_cross_repo_dependency_wave_order(self) -> None:
+        # A(lib-a) -> B(app-b) -> C(lib-a): C MUST NOT be folded into wave 0 before B!
+        plan_wave = self.root / "plan_wave.json"
+        plan_wave.write_text(
+            json.dumps(
+                {
+                    "streams": [
+                        {"id": "a", "project": "lib-a", "write": ["src/a.py"]},
+                        {"id": "b", "project": "app-b", "write": ["app/b.py"], "depends": ["a"]},
+                        {"id": "c", "project": "lib-a", "write": ["src/c.py"], "depends": ["b"]},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        sd = self.root / "state-wave"
+        self._driver(
+            "init", "--plan", str(plan_wave), "--workspaces", str(self.workspaces_path), "--state-dir", str(sd)
+        )
+        _, sp_a, _ = self._driver(
+            "spawn", "--state-dir", str(sd), "--stream", "a",
+            "--repo-root", str(self.repo_a), "--base", f"main@{self.base_a}", "--task-id", "w-a",
+        )
+        assert sp_a
+        commit_a = _commit_files(Path(sp_a["worktree_path"]), {"src/a.py": "A = 1\n"}, "stream a")
+        self._driver("verify", "--state-dir", str(sd), "--stream", "a", "--verdict", "PASS", "--exec")
+
+        _, sp_b, _ = self._driver(
+            "spawn", "--state-dir", str(sd), "--stream", "b",
+            "--repo-root", str(self.repo_b), "--base", f"main@{self.base_b}", "--task-id", "w-b",
+        )
+        assert sp_b
+        commit_b = _commit_files(Path(sp_b["worktree_path"]), {"app/b.py": "B = 2\n"}, "stream b")
+        self._driver("verify", "--state-dir", str(sd), "--stream", "b", "--verdict", "PASS", "--exec")
+
+        # Spawn c from base_a with disjoint write ownership (src/c.py)
+        _, sp_c, _ = self._driver(
+            "spawn", "--state-dir", str(sd), "--stream", "c",
+            "--repo-root", str(self.repo_a), "--base", f"main@{self.base_a}", "--task-id", "w-c",
+        )
+        assert sp_c
+        commit_c = _commit_files(Path(sp_c["worktree_path"]), {"src/c.py": "C = 3\n"}, "stream c")
+        self._driver("verify", "--state-dir", str(sd), "--stream", "c", "--verdict", "PASS", "--exec")
+
+        int_a_sha = self._create_combined_integration_ref(
+            self.repo_a, self.base_a, "integration/wave-a", [commit_a, commit_c]
+        )
+        _git(self.repo_b, "branch", "-f", "integration/wave-b", commit_b)
+        jv = self._write_join_verdict(
+            self.root / "jv-wave.txt",
+            [
+                f"JOIN; PROJECT lib-a; VERDICT PASS; INTEGRATION_REF integration/wave-a@{int_a_sha}; "
+                f"BASE {self.base_a}; INPUT_REFS a={sp_a['stream_branch']}@{commit_a}, c={sp_c['stream_branch']}@{commit_c}; "
+                f"CONTRACT_DIGESTS none",
+                f"JOIN; PROJECT app-b; VERDICT PASS; INTEGRATION_REF integration/wave-b@{commit_b}; "
+                f"BASE {self.base_b}; INPUT_REFS b={sp_b['stream_branch']}@{commit_b}; "
+                f"CONTRACT_DIGESTS none",
+            ],
+        )
+        self._driver("preflight-all", "--state-dir", str(sd), "--join-verdict", str(jv), "--exec")
+        _, land_res, _ = self._driver("land", "--state-dir", str(sd), "--exec")
+        assert land_res is not None
+        landed_order = [item["stream"] for item in land_res["landed"]]
+        self.assertEqual(landed_order, ["a", "b", "c"])
+        self.assertEqual(land_res["landed"][0]["landed_sha"], commit_a)
+        self.assertEqual(land_res["landed"][1]["landed_sha"], commit_b)
+        self.assertEqual(land_res["landed"][2]["landed_sha"], int_a_sha)
+        self.assertEqual(_git(self.repo_a, "rev-parse", "HEAD"), int_a_sha)
+        self.assertEqual(_git(self.repo_b, "rev-parse", "HEAD"), commit_b)
+
+    def test_real_git_preflight_missing_int_branch_and_unverified_contract_digest(self) -> None:
+        self._driver(
+            "init", "--plan", str(self.plan_path), "--workspaces", str(self.workspaces_path),
+            "--state-dir", str(self.state_dir),
+        )
+        _, sp_a, _ = self._driver(
+            "spawn", "--state-dir", str(self.state_dir), "--stream", "lib-a",
+            "--repo-root", str(self.repo_a), "--base", f"main@{self.base_a}", "--task-id", "pre-fc",
+        )
+        assert sp_a
+        wt_a = Path(sp_a["worktree_path"])
+        commit_a = _commit_files(wt_a, {"api/schema.json": '{"version": 5}\n'}, "lib-a v5")
+        dig_a = self._compute_digest(wt_a, "api/schema.json")
+        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--verdict", "PASS", "--exec")
+
+        _, sp_b, _ = self._driver(
+            "spawn", "--state-dir", str(self.state_dir), "--stream", "app-b",
+            "--repo-root", str(self.repo_b), "--base", f"main@{self.base_b}", "--task-id", "pre-fc",
+        )
+        assert sp_b
+        commit_b = _commit_files(Path(sp_b["worktree_path"]), {"app/main.py": "v = 5\n"}, "app-b v5")
+        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "app-b", "--verdict", "PASS", "--exec")
+
+        manifest_a = self.root / "m-pre-fc.json"
+        self._emit_manifest(
+            worktree=wt_a,
+            stream="lib-a",
+            project="lib-a",
+            ref=f"{sp_a['stream_branch']}@{commit_a}",
+            export_glob="api/schema.json",
+            out_path=manifest_a,
+        )
+
+        # 1. Missing INTEGRATION_REF branch (commit exists, branch does NOT exist) -> MUST fail closed
+        _git(self.repo_b, "branch", "-f", "integration/ok-b", commit_b)
+        jv_missing = self._write_join_verdict(
+            self.root / "jv-missing-br.txt",
+            [
+                f"JOIN; PROJECT lib-a; VERDICT PASS; INTEGRATION_REF integration/nonexistent-branch@{commit_a}; "
+                f"BASE {self.base_a}; INPUT_REFS lib-a={sp_a['stream_branch']}@{commit_a}; "
+                f"CONTRACT_DIGESTS lib-a={dig_a}",
+                f"JOIN; PROJECT app-b; VERDICT PASS; INTEGRATION_REF integration/ok-b@{commit_b}; "
+                f"BASE {self.base_b}; INPUT_REFS app-b={sp_b['stream_branch']}@{commit_b}; "
+                f"CONTRACT_DIGESTS none",
+            ],
+        )
+        _, res_missing_br, _ = self._driver(
+            "preflight-all", "--state-dir", str(self.state_dir),
+            "--join-verdict", str(jv_missing),
+            "--contract-manifest", f"lib-a={manifest_a}", "--exec",
+            expect_rc=1,
+        )
+        assert res_missing_br is not None
+        self.assertTrue(
+            any(c["reason"] == "join_verdict_integration_ref_missing" for c in res_missing_br["conflicts"]),
+            res_missing_br["conflicts"],
+        )
+
+        # 2. Unverified 64-hex CONTRACT_DIGESTS for app-b (which has no export digest recorded) -> MUST fail closed
+        _git(self.repo_a, "branch", "-f", "integration/ok-a", commit_a)
+        jv_unver = self._write_join_verdict(
+            self.root / "jv-unver-cd.txt",
+            [
+                f"JOIN; PROJECT lib-a; VERDICT PASS; INTEGRATION_REF integration/ok-a@{commit_a}; "
+                f"BASE {self.base_a}; INPUT_REFS lib-a={sp_a['stream_branch']}@{commit_a}; "
+                f"CONTRACT_DIGESTS lib-a={dig_a}",
+                f"JOIN; PROJECT app-b; VERDICT PASS; INTEGRATION_REF integration/ok-b@{commit_b}; "
+                f"BASE {self.base_b}; INPUT_REFS app-b={sp_b['stream_branch']}@{commit_b}; "
+                f"CONTRACT_DIGESTS app-b={'a' * 64}",
+            ],
+        )
+        _, res_unver_cd, _ = self._driver(
+            "preflight-all", "--state-dir", str(self.state_dir),
+            "--join-verdict", str(jv_unver),
+            "--contract-manifest", f"lib-a={manifest_a}", "--exec",
+            expect_rc=1,
+        )
+        assert res_unver_cd is not None
+        self.assertTrue(
+            any(
+                c["reason"] == "join_verdict_contract_digest_mismatch" and c.get("stream") == "app-b"
+                for c in res_unver_cd["conflicts"]
+            ),
+            res_unver_cd["conflicts"],
+        )
+
+    def test_real_git_compensation_refuses_destructive_rollback_on_dirty_or_concurrent_commit(self) -> None:
+        self._driver(
+            "init", "--plan", str(self.plan_path), "--workspaces", str(self.workspaces_path),
+            "--state-dir", str(self.state_dir),
+        )
+        _, sp_a, _ = self._driver(
+            "spawn", "--state-dir", str(self.state_dir), "--stream", "lib-a",
+            "--repo-root", str(self.repo_a), "--base", f"main@{self.base_a}", "--task-id", "safe-rb",
+        )
+        assert sp_a
+        wt_a = Path(sp_a["worktree_path"])
+        commit_a = _commit_files(wt_a, {"api/schema.json": '{"version": 7}\n'}, "lib-a v7")
+        dig_a = self._compute_digest(wt_a, "api/schema.json")
+        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "lib-a", "--verdict", "PASS", "--exec")
+
+        _, sp_b, _ = self._driver(
+            "spawn", "--state-dir", str(self.state_dir), "--stream", "app-b",
+            "--repo-root", str(self.repo_b), "--base", f"main@{self.base_b}", "--task-id", "safe-rb",
+        )
+        assert sp_b
+        commit_b = _commit_files(Path(sp_b["worktree_path"]), {"app/main.py": "v = 7\n"}, "app-b v7")
+        self._driver("verify", "--state-dir", str(self.state_dir), "--stream", "app-b", "--verdict", "PASS", "--exec")
+
+        manifest_a = self.root / "m-safe-rb.json"
+        self._emit_manifest(
+            worktree=wt_a,
+            stream="lib-a",
+            project="lib-a",
+            ref=f"{sp_a['stream_branch']}@{commit_a}",
+            export_glob="api/schema.json",
+            out_path=manifest_a,
+        )
+        _git(self.repo_a, "branch", "-f", "integration/srb-a", commit_a)
+        _git(self.repo_b, "branch", "-f", "integration/srb-b", commit_b)
+        jv = self._write_join_verdict(
+            self.root / "jv-srb.txt",
+            [
+                f"JOIN; PROJECT lib-a; VERDICT PASS; INTEGRATION_REF integration/srb-a@{commit_a}; "
+                f"BASE {self.base_a}; INPUT_REFS lib-a={sp_a['stream_branch']}@{commit_a}; "
+                f"CONTRACT_DIGESTS lib-a={dig_a}",
+                f"JOIN; PROJECT app-b; VERDICT PASS; INTEGRATION_REF integration/srb-b@{commit_b}; "
+                f"BASE {self.base_b}; INPUT_REFS app-b={sp_b['stream_branch']}@{commit_b}; "
+                f"CONTRACT_DIGESTS none",
+            ],
+        )
+        self._driver(
+            "preflight-all", "--state-dir", str(self.state_dir),
+            "--join-verdict", str(jv),
+            "--contract-manifest", f"lib-a={manifest_a}", "--exec",
+        )
+        self._driver("land", "--state-dir", str(self.state_dir), "--exec")
+        self.assertEqual(_git(self.repo_a, "rev-parse", "HEAD"), commit_a)
+
+        # 1. Dirty worktree on repo_a -> compensate MUST refuse destructive reset --hard
+        dirty_file = self.repo_a / "UNSAVED_USER_WORK.txt"
+        dirty_file.write_text("do not wipe me\n", encoding="utf-8")
+        _, _, proc_dirty = self._driver("compensate", "--state-dir", str(self.state_dir), expect_rc=1)
+        self.assertIn("manual recovery required", proc_dirty)
+        self.assertTrue(dirty_file.is_file())
+        self.assertEqual(dirty_file.read_text(encoding="utf-8"), "do not wipe me\n")
+        dirty_file.unlink()
+
+        # 2. Concurrent commit on repo_a main -> compensate MUST refuse destructive rollback
+        conc_sha = _commit_files(self.repo_a, {"CONCURRENT.txt": "keep me\n"}, "concurrent commit")
+        _, _, proc_conc = self._driver("compensate", "--state-dir", str(self.state_dir), expect_rc=1)
+        self.assertIn("manual recovery required", proc_conc)
+        self.assertEqual(_git(self.repo_a, "rev-parse", "HEAD"), conc_sha)
+
+    def test_real_git_mech_timeout_classifies_as_flake(self) -> None:
+        self._driver(
+            "init", "--plan", str(self.plan_path), "--workspaces", str(self.workspaces_path),
+            "--state-dir", str(self.state_dir),
+        )
+        _, sp_a, _ = self._driver(
+            "spawn", "--state-dir", str(self.state_dir), "--stream", "lib-a",
+            "--repo-root", str(self.repo_a), "--base", f"main@{self.base_a}", "--task-id", "to-task",
+        )
+        assert sp_a
+        _commit_files(Path(sp_a["worktree_path"]), {"api/schema.json": '{"version": 8}\n'}, "lib-a v8")
+
+        _, res_to, _ = self._driver(
+            "verify", "--state-dir", str(self.state_dir), "--stream", "lib-a",
+            "--mechanical-only", "--mech-timeout", "1",
+            "--test-cmd", "python3 -c 'import time; time.sleep(5)'",
+            expect_rc=1,
+        )
+        assert res_to is not None
+        self.assertEqual(res_to["verdict"], "FAIL")
+        self.assertEqual(res_to["failure_class"], "flake")
 
 if __name__ == "__main__":
     unittest.main()

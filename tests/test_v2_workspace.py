@@ -318,5 +318,40 @@ class TestV2WorkspaceRegistry(unittest.TestCase):
         self.assertTrue(os.access(SCRIPT_PATH, os.X_OK), f"{SCRIPT_PATH} must be executable")
 
 
+    def test_no_unused_git_env_drop_and_concurrent_flock_and_symlink(self) -> None:
+        # Unused _GIT_ENV_DROP constant must not exist.
+        self.assertFalse(hasattr(v2w, "_GIT_ENV_DROP"))
+
+        # Concurrent add calls via subprocesses must not lose entries thanks to flock.
+        repos = [self.tmp / f"conc-{i}" for i in range(6)]
+        for r in repos:
+            _init_repo(r)
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-B", str(SCRIPT_PATH), "--registry", str(self.registry),
+                 "add", str(repo), "--id", f"c{i}"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for i, repo in enumerate(repos)
+        ]
+        for proc in procs:
+            out, err = proc.communicate(timeout=20)
+            self.assertEqual(proc.returncode, 0, out + err)
+
+        reg = v2w.WorkspaceRegistry.load(self.registry)
+        self.assertEqual({e.project_id for e in reg.list()}, {f"c{i}" for i in range(6)})
+
+        # Symlinked script execution resolves _quintet_common.py via realpath(__file__).
+        sym_dir = self.tmp / "symbin"
+        sym_dir.mkdir(exist_ok=True)
+        sym_script = sym_dir / "v2-workspace.py"
+        sym_script.symlink_to(SCRIPT_PATH)
+        res = subprocess.run(
+            [sys.executable, "-B", str(sym_script), "--registry", str(self.registry), "list", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(len(json.loads(res.stdout)["projects"]), 6)
+
 if __name__ == "__main__":
     unittest.main()

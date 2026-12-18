@@ -45,12 +45,17 @@ benchmark, for contributors and operators who spend their own provider quota.
 | Fake-mode run of the live scripts | `python3 -B tests/live-rt-smoke.py --fake` and `python3 -B tests/live-rt-cross.py --fake` | Python and Git | none |
 | Live smoke | `QUINTET_LIVE=1 python3 -B tests/live-rt-smoke.py [--harness pi,claude,codex,agy] [--checks readonly,cancel,felix] [--json OUT] [--keep]` | Harness binaries and credentials | Up to 3 sessions per harness |
 | Live cross-harness | `QUINTET_LIVE=1 python3 -B tests/live-rt-cross.py [--json OUT] [--keep]` | `pi`, `agy`, `codex` | About 4 short sessions |
-| Historical dispatch benchmark | Use the commands in [Benchmark](#benchmark) with a matching historical revision. | `pi` for live | `2*N` sessions live |
+| Dispatch benchmark | `python3 -B bench/run.py --fake` (offline) or `QUINTET_LIVE=1 python3 -B bench/run.py [-n 3]` (live) | `pi` for live | none (`--fake`) or `2*N` sessions live |
 
 The runtime suite includes `tests/test_rt_core.py`, the adapter fixtures, and task,
-recovery and hardening tests. The CI workflow
-`.github/workflows/ci.yml` has a "Runtime unit tests" step that runs the `unittest`
-command above. It does not run the live scripts, the self-test or the benchmark.
+recovery, quota, and hardening tests. The CI workflow `.github/workflows/ci.yml`
+runs the runtime unit tests (`test_rt_*.py`), offline self-tests
+(`tests/live-rt-selftest.py` and `tests/live-graph.py --self-test`), installer
+and TUI E2E suites, V2 federation/quota E2E (`test_v2_*.py`, `test_rt_quota.py`),
+and V4 Colored Workflow Net E2E plus offline V2 vs V4 benchmark tests
+(`test_v4_*.py`, `tests/test_v2_v4_bench.py`). CI does not run live provider
+scripts (`QUINTET_LIVE=1`), `tests/live-rt-smoke.py`, `tests/live-rt-cross.py`,
+or the `bench/run.py` / `bench/pi_route_bench.py` benchmarks.
 The workflow tests (`tests/graph-e2e.sh`, `tests/ownership-e2e.sh` and the others)
 do not test the runtime.
 
@@ -317,12 +322,12 @@ complete blocks and report coverage for every metric.
 
 ## Benchmark
 
-The historical `bench/run.py` compares one harness driven through `quintet-rt`
-with the same harness started by hand. The historical implementation depended on
-`policy.ENV_ALLOW`, which `5cda565` removed. The commands and method below document
-that earlier revision. There are no trusted-host measurements.
-The historical workload uses the same flags and prompt (`Reply with exactly: READY`)
-for a read-only dispatch in a throwaway Git repository.
+`bench/run.py` compares one harness driven through `quintet-rt` with the same
+harness started directly on the host using `policy.clean_env` (earlier
+pre-`5cda565` revisions used `policy.ENV_ALLOW`, which `5cda565` removed). No
+trusted-host live measurements have been recorded yet (`NOT RUN`). The workload
+uses the same flags and prompt (`Reply with exactly: READY`) for a read-only
+dispatch in a throwaway Git repository.
 
 ```sh
 python3 -B bench/run.py --fake                    # offline: scripted fake adapter, no model, CI-safe
@@ -435,7 +440,10 @@ pinning, blinding and scoring. No live personality transcripts are stored here.
 
 - Trusted-host live sessions and live continuation are `NOT RUN`. Earlier
   Antigravity live checks were `BLOCKED`. See [Not run or blocked](status.md#not-run-or-blocked).
-- CI runs the unit suite. The live scripts, self-test and benchmark run separately.
+- CI runs the runtime unit suite, offline self-tests (`tests/live-rt-selftest.py`,
+  `tests/live-graph.py --self-test`), V2/V4 E2E suites, and offline V2 vs V4
+  benchmark tests (`tests/test_v2_v4_bench.py`). Live provider scripts and
+  `bench/run.py` / `bench/pi_route_bench.py` run separately.
 - See [Runtime limitations](runtime-limitations.md) for current harness and evidence gaps.
 
 ## Related

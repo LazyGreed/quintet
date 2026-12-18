@@ -346,6 +346,10 @@ def _v2_graph(
     )
 
 
+def _format_kv_records(records: list[list[tuple[str, str]]]) -> str:
+    return "\n\n".join("\n".join(f"{k}: {v}" for k, v in rec) for rec in records) + "\n"
+
+
 def _v2_join(
     ctx: ArmContext,
     repo: Path,
@@ -362,6 +366,7 @@ def _v2_join(
     heads = [ref.rsplit("@", 1)[1] for ref in refs.values()]
     _git(int_wt, "merge", "--no-ff", "-m", f"join {task}", *heads)
     int_ref = _observe_ref(int_wt)
+    int_sha = int_ref.rsplit("@", 1)[1]
     bindings = [f"{k}={v}" for k, v in sorted(refs.items())]
     verdict_text = (
         f"JOIN; VERDICT PASS; INTEGRATION_REF {int_ref}; BASE {base_sha}; "
@@ -393,6 +398,8 @@ def _v2_join(
         "--integration-worktree",
         str(int_wt),
     )
+    # Land the verified integration commit onto target_branch (parity with V4 land --exec).
+    _git(repo, "merge", "--ff-only", int_sha)
     return int_ref
 
 
@@ -470,7 +477,14 @@ def run_v2_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
             refs[sid], _ = _v2_verify_and_record(ctx, sid, wts[sid], core_base_ref, core_sha, [rel], ev_file)
 
         int_ref = _v2_join(ctx, core, wt_core, "s2", plan_file, ev_file, core_sha, core_base_ref, refs)
-        ctx.passed = bool(int_ref)
+        int_sha = int_ref.rsplit("@", 1)[1]
+        core_head = _git(core, "rev-parse", "HEAD").stdout.strip()
+        heads = [ref.rsplit("@", 1)[1] for ref in refs.values()]
+        ctx.passed = (
+            bool(int_ref)
+            and core_head == int_sha
+            and all(_is_ancestor(core, h, core_head) for h in heads)
+        )
 
     elif scenario == "S3_contract_cutoff":
         # Upstream repo_core exports proto/*.proto; downstream repo_app consumes it.
@@ -513,8 +527,8 @@ def run_v2_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
         )
 
         _put(wt_client, "app/client.py", "def handle(v):\n    return f'tag:{v}'\n")
-        _commit(wt_client, "app consumes proto v1")
-        _v2_verify_and_record(
+        app_head = _commit(wt_client, "app consumes proto v1")
+        app_ref, _ = _v2_verify_and_record(
             ctx,
             "app",
             wt_client,
@@ -526,8 +540,8 @@ def run_v2_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
 
         # Upstream edits ONLY internal non-exported file internal/helper.py
         _put(wt_proto, "internal/helper.py", "def internal_tag():\n    return 'v2-internal'\n")
-        _commit(wt_proto, "proto internal-only refactor")
-        _v2_verify_and_record(
+        proto_head2 = _commit(wt_proto, "proto internal-only refactor")
+        proto_ref2, _ = _v2_verify_and_record(
             ctx,
             "proto",
             wt_proto,
@@ -558,7 +572,102 @@ def run_v2_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
             ctx.early_cutoffs += 1
         else:
             ctx.invalidations += 1
-        ctx.passed = ctx.early_cutoffs == 1 and ctx.invalidations == 0
+
+        digest = json.loads(manifest.read_text(encoding="utf-8"))["contract_digest"]
+        fed_plan = work_root / "fed_plan"
+        fed_ev = work_root / "fed_evidence"
+        fed_plan.write_text(
+            _format_kv_records(
+                [
+                    [
+                        ("id", "proto"),
+                        ("project", "repo_core"),
+                        ("repo", str(core)),
+                        ("base", core_base_ref),
+                        ("write", "proto/api.proto"),
+                        ("write", "internal/helper.py"),
+                        ("contract_exports", "proto/*.proto"),
+                    ],
+                    [
+                        ("id", "app"),
+                        ("project", "repo_app"),
+                        ("repo", str(app)),
+                        ("base", app_base_ref),
+                        ("depends", "proto"),
+                        ("contract_depends", "proto"),
+                        ("write", "app/client.py"),
+                    ],
+                ]
+            ),
+            encoding="utf-8",
+        )
+        fed_ev.write_text(
+            _format_kv_records(
+                [
+                    [
+                        ("id", "proto"),
+                        ("project", "repo_core"),
+                        ("ref", proto_ref2),
+                        ("worktree", str(wt_proto)),
+                        ("status", "PASS"),
+                        ("verdict_ref", proto_ref2),
+                        ("verdict_base", core_sha),
+                        ("contract_digest", digest),
+                    ],
+                    [
+                        ("id", "app"),
+                        ("project", "repo_app"),
+                        ("ref", app_ref),
+                        ("worktree", str(wt_client)),
+                        ("status", "PASS"),
+                        ("verdict_ref", app_ref),
+                        ("verdict_base", app_sha),
+                        ("verified_contracts", f"proto={digest}"),
+                    ],
+                    [
+                        ("project", "repo_core"),
+                        ("status", "PASS"),
+                        ("integration_ref", proto_ref2),
+                        ("verdict_base", core_sha),
+                        ("input_ref", f"proto={proto_ref2}"),
+                        ("contract_digest", f"proto={digest}"),
+                    ],
+                    [
+                        ("project", "repo_app"),
+                        ("status", "PASS"),
+                        ("integration_ref", app_ref),
+                        ("verdict_base", app_sha),
+                        ("input_ref", f"app={app_ref}"),
+                        ("verified_contracts", f"proto={digest}"),
+                    ],
+                ]
+            ),
+            encoding="utf-8",
+        )
+        jf_proc = ctx.coord_cmd(
+            [
+                sys.executable,
+                "-B",
+                str(V2_GATE),
+                "join-federated",
+                "--plan",
+                str(fed_plan),
+                "--evidence",
+                str(fed_ev),
+                "--json",
+            ],
+            cwd=work_root,
+        )
+        jf_res = json.loads(jf_proc.stdout)
+        ctx.passed = (
+            bool(jf_res.get("ok"))
+            and jf_res.get("order") == ["repo_core", "repo_app"]
+            and len(jf_res.get("landed", [])) == 2
+            and ctx.early_cutoffs == 1
+            and ctx.invalidations == 0
+            and _git(core, "rev-parse", "HEAD").stdout.strip() == proto_head2
+            and _git(app, "rev-parse", "HEAD").stdout.strip() == app_head
+        )
 
     elif scenario == "S4_failure_recovery":
         plan_file = work_root / "plan"
@@ -590,9 +699,30 @@ def run_v2_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
             sid = f"s{idx}"
             rel = f"src/mod{idx}.py"
             if sid in failing:
-                # Attempt 1 fails verification
+                # Attempt 1 triggers a real v2-gate.py ownership violation (parity with V4 S4)
+                bad_rel = f"outside/bad_{sid}.txt"
                 _put(wts[sid], rel, f"def val_{idx}(n):\n    return -999\n")
+                _put(wts[sid], bad_rel, "out of bounds\n")
                 _commit(wts[sid], f"{sid} bad attempt 1")
+                fail_proc = ctx.coord_cmd(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(V2_GATE),
+                        "verify-stream",
+                        "--stream",
+                        sid,
+                        "--base",
+                        core_base_ref,
+                        "--worktree",
+                        str(wts[sid]),
+                        "--write",
+                        rel,
+                    ],
+                    cwd=wts[sid],
+                    check=False,
+                )
+                assert fail_proc.returncode != 0, f"expected real ownership failure for {sid}"
                 ctx.coord_cmd(
                     [
                         sys.executable,
@@ -603,9 +733,9 @@ def run_v2_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
                         "baseline",
                         sid,
                         "--failure",
-                        "test_failure",
+                        "ownership_violation",
                         "--evidence",
-                        f"{sid} attempt 1 failed",
+                        f"{sid} attempt 1 failed ownership gate",
                     ]
                 )
                 ctx.coord_cmd(
@@ -626,8 +756,10 @@ def run_v2_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
                     ]
                 )
                 ctx.retries += 1
+                (wts[sid] / bad_rel).unlink()
                 _put(wts[sid], rel, f"def val_{idx}(n):\n    return n + {idx}\n")
-                _commit(wts[sid], f"{sid} fixed attempt 2")
+                _git(wts[sid], "add", "-A")
+                _git(wts[sid], "commit", "--amend", "-qm", f"{sid} fixed attempt 2")
                 refs[sid], _ = _v2_verify_and_record(ctx, sid, wts[sid], core_base_ref, core_sha, [rel], ev_file)
                 ctx.coord_cmd(
                     [
@@ -652,7 +784,15 @@ def run_v2_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
                 refs[sid], _ = _v2_verify_and_record(ctx, sid, wts[sid], core_base_ref, core_sha, [rel], ev_file)
 
         int_ref = _v2_join(ctx, core, wt_core, "s4", plan_file, ev_file, core_sha, core_base_ref, refs)
-        ctx.passed = bool(int_ref) and ctx.retries == 2
+        int_sha = int_ref.rsplit("@", 1)[1]
+        core_head = _git(core, "rev-parse", "HEAD").stdout.strip()
+        heads = [ref.rsplit("@", 1)[1] for ref in refs.values()]
+        ctx.passed = (
+            bool(int_ref)
+            and ctx.retries == 2
+            and core_head == int_sha
+            and all(_is_ancestor(core, h, core_head) for h in heads)
+        )
 
     elif scenario == "S5_dynamic_extend":
         # Wave 1: s1, s2; then rewrite plan to add s3 (depends s1) and s4 (depends s2) and re-preflight.
@@ -737,108 +877,235 @@ def run_v2_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
         )[0]
 
         int_ref = _v2_join(ctx, core, wt_core, "s5", plan_file, ev_file, core_sha, core_base_ref, refs)
-        ctx.passed = bool(int_ref)
+        int_sha = int_ref.rsplit("@", 1)[1]
+        core_head = _git(core, "rev-parse", "HEAD").stdout.strip()
+        heads = [ref.rsplit("@", 1)[1] for ref in refs.values()]
+        ctx.passed = (
+            bool(int_ref)
+            and core_head == int_sha
+            and all(_is_ancestor(core, h, core_head) for h in heads)
+        )
 
     elif scenario == "S6_saga_rollback":
-        # 2-repo landing where repo_core lands first, then repo_app fails mid-land.
-        # V2 has no built-in Saga coordinator: must log failure in recovery ledger & manually reset repo_core.
+        # 2-repo federated landing via v2-gate.py join-federated + check-recovery.py Saga ledger:
+        # Phase 1 passes both repos; Phase 2 lands repo_core, then hits a real Git ref-lock failure
+        # on repo_app, emits a deterministic compensation plan, and rolls back repo_core.
         ledger = work_root / "recovery.sqlite3"
+        run_id = "s6-v2"
         wt_proto = ctx.create_stream_wt(core, wt_core, "s6", "proto", core_sha)
         wt_app_s = ctx.create_stream_wt(app, wt_app, "s6", "app", app_sha)
 
         _put(wt_proto, "proto/api.proto", 'syntax = "proto3";\nmessage Ping { int32 v = 2; }\n')
         proto_head = _commit(wt_proto, "proto v2")
-        proto_ref, proto_vfile = _v2_verify_and_record(
+        proto_ref, _ = _v2_verify_and_record(
             ctx, "proto", wt_proto, core_base_ref, core_sha, ["proto/api.proto"], None
         )
-        assert proto_vfile is not None
-
-        _put(wt_app_s, "app/client.py", "def handle(v):\n    return v + 100\n")
-        _commit(wt_app_s, "app v2")
-        _v2_verify_and_record(ctx, "app", wt_app_s, app_base_ref, app_sha, ["app/client.py"], None)
-
-        # Land repo_core first via canonical single-stream gate
+        manifest = work_root / "proto-contract.json"
         ctx.coord_cmd(
             [
                 sys.executable,
                 "-B",
-                str(V2_GATE),
-                "verify-stream",
-                "--stream",
-                "proto",
-                "--base",
-                core_base_ref,
+                str(V2_CONTRACT),
+                "emit-manifest",
                 "--worktree",
                 str(wt_proto),
-                "--write",
-                "proto/api.proto",
-                "--landing",
-                "--expected-ref",
+                "--stream",
+                "proto",
+                "--project",
+                "repo_core",
+                "--ref",
                 proto_ref,
-                "--verdict-file",
-                str(proto_vfile),
+                "--export",
+                "proto/*.proto",
+                "--out",
+                str(manifest),
             ],
             cwd=wt_proto,
         )
-        _git(core, "merge", "--ff-only", proto_head)
-        assert _git(core, "rev-parse", "HEAD").stdout.strip() == proto_head
+        digest = json.loads(manifest.read_text(encoding="utf-8"))["contract_digest"]
 
-        # Simulated mid-land failure on repo_app -> manual V2 recovery + git reset rollback
-        ctx.coord_cmd([sys.executable, "-B", str(CHECK_RECOVERY), "--ledger", str(ledger), "init", "--limit", "8"])
-        ctx.coord_cmd(
-            [
-                sys.executable,
-                "-B",
-                str(CHECK_RECOVERY),
-                "--ledger",
-                str(ledger),
-                "baseline",
-                "app",
-                "--failure",
-                "mid_land_failure",
-                "--evidence",
-                "repo_app land rejected; rolling back repo_core",
-            ]
+        _put(wt_app_s, "app/client.py", "def handle(v):\n    return v + 100\n")
+        _commit(wt_app_s, "app v2")
+        app_ref, _ = _v2_verify_and_record(
+            ctx, "app", wt_app_s, app_base_ref, app_sha, ["app/client.py"], None
         )
-        ctx.coord_cmd(
-            [
-                sys.executable,
-                "-B",
-                str(CHECK_RECOVERY),
-                "--ledger",
-                str(ledger),
-                "begin",
-                "app",
-                "--attempt",
-                "1",
-                "--kind",
-                "edit",
-                "--evidence",
-                "manual git reset on repo_core",
-            ]
+
+        fed_plan = work_root / "fed_plan"
+        fed_ev = work_root / "fed_evidence"
+        fed_plan.write_text(
+            _format_kv_records(
+                [
+                    [
+                        ("id", "proto"),
+                        ("project", "repo_core"),
+                        ("repo", str(core)),
+                        ("base", core_base_ref),
+                        ("write", "proto/api.proto"),
+                        ("contract_exports", "proto/*.proto"),
+                    ],
+                    [
+                        ("id", "app"),
+                        ("project", "repo_app"),
+                        ("repo", str(app)),
+                        ("base", app_base_ref),
+                        ("depends", "proto"),
+                        ("contract_depends", "proto"),
+                        ("write", "app/client.py"),
+                    ],
+                ]
+            ),
+            encoding="utf-8",
         )
-        _git(core, "reset", "--hard", core_sha)
-        ctx.coord_cmd(
-            [
-                sys.executable,
-                "-B",
-                str(CHECK_RECOVERY),
-                "--ledger",
-                str(ledger),
-                "finish",
-                "app",
-                "--attempt",
-                "1",
-                "--result",
-                "pass",
-                "--evidence",
-                "manual rollback complete",
-            ]
+        fed_ev.write_text(
+            _format_kv_records(
+                [
+                    [
+                        ("id", "proto"),
+                        ("project", "repo_core"),
+                        ("ref", proto_ref),
+                        ("worktree", str(wt_proto)),
+                        ("status", "PASS"),
+                        ("verdict_ref", proto_ref),
+                        ("verdict_base", core_sha),
+                        ("contract_digest", digest),
+                    ],
+                    [
+                        ("id", "app"),
+                        ("project", "repo_app"),
+                        ("ref", app_ref),
+                        ("worktree", str(wt_app_s)),
+                        ("status", "PASS"),
+                        ("verdict_ref", app_ref),
+                        ("verdict_base", app_sha),
+                        ("verified_contracts", f"proto={digest}"),
+                    ],
+                    [
+                        ("project", "repo_core"),
+                        ("status", "PASS"),
+                        ("integration_ref", proto_ref),
+                        ("verdict_base", core_sha),
+                        ("input_ref", f"proto={proto_ref}"),
+                        ("contract_digest", f"proto={digest}"),
+                    ],
+                    [
+                        ("project", "repo_app"),
+                        ("status", "PASS"),
+                        ("integration_ref", app_ref),
+                        ("verdict_base", app_sha),
+                        ("input_ref", f"app={app_ref}"),
+                        ("verified_contracts", f"proto={digest}"),
+                    ],
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        # Inject a real Phase-2 mid-land Git ref-lock failure on repo_app:
+        # Phase 1 read-only checks pass on both repos; Phase 2 lands repo_core, then fails on repo_app.
+        app_ref_lock = app / ".git" / "refs" / "heads" / "main.lock"
+        app_ref_lock.parent.mkdir(parents=True, exist_ok=True)
+        app_ref_lock.write_text("bench-mid-land-fault\n", encoding="utf-8")
+        try:
+            jf_proc = ctx.coord_cmd(
+                [
+                    sys.executable,
+                    "-B",
+                    str(V2_GATE),
+                    "join-federated",
+                    "--plan",
+                    str(fed_plan),
+                    "--evidence",
+                    str(fed_ev),
+                    "--ledger",
+                    str(ledger),
+                    "--run-id",
+                    run_id,
+                    "--json",
+                ],
+                cwd=work_root,
+                check=False,
+            )
+        finally:
+            if app_ref_lock.exists():
+                app_ref_lock.unlink()
+
+        jf_err = json.loads(jf_proc.stderr) if jf_proc.stderr.strip() else {}
+        core_landed_before_rollback = _git(core, "rev-parse", "HEAD").stdout.strip() == proto_head
+
+        # Execute the deterministic reverse-order Saga compensation plan from check-recovery.py
+        plan_before = json.loads(
+            ctx.coord_cmd(
+                [
+                    sys.executable,
+                    "-B",
+                    str(CHECK_RECOVERY),
+                    "--ledger",
+                    str(ledger),
+                    "federation-plan",
+                    "--run-id",
+                    run_id,
+                ]
+            ).stdout
+        )
+        repo_map = {"repo_core": core, "repo_app": app}
+        reverted_projects: list[str] = []
+        for step in plan_before.get("compensation", []):
+            proj = step["project"]
+            base_target = step["base"]
+            assert step.get("action") == "revert" and proj in repo_map and base_target
+            _git(repo_map[proj], "reset", "--hard", base_target)
+            ctx.coord_cmd(
+                [
+                    sys.executable,
+                    "-B",
+                    str(CHECK_RECOVERY),
+                    "--ledger",
+                    str(ledger),
+                    "federation-record",
+                    "--project",
+                    proj,
+                    "--ref",
+                    step["ref"],
+                    "--status",
+                    "reverted",
+                    "--base-sha",
+                    base_target,
+                    "--run-id",
+                    run_id,
+                    "--detail",
+                    "saga compensation rollback complete",
+                ]
+            )
+            reverted_projects.append(proj)
+
+        plan_after = json.loads(
+            ctx.coord_cmd(
+                [
+                    sys.executable,
+                    "-B",
+                    str(CHECK_RECOVERY),
+                    "--ledger",
+                    str(ledger),
+                    "federation-plan",
+                    "--run-id",
+                    run_id,
+                ]
+            ).stdout
         )
 
         core_restored = _git(core, "rev-parse", "HEAD").stdout.strip() == core_sha
         app_untouched = _git(app, "rev-parse", "HEAD").stdout.strip() == app_sha
-        ctx.rollback_ok = core_restored and app_untouched
+        saga_ok = (
+            jf_proc.returncode == 1
+            and jf_err.get("failed_project") == "repo_app"
+            and core_landed_before_rollback
+            and reverted_projects == ["repo_core"]
+            and plan_after.get("landed") == []
+            and plan_after.get("compensation") == []
+            and [x["project"] for x in plan_after.get("reverted", [])] == ["repo_core"]
+            and [x["project"] for x in plan_after.get("failed", [])] == ["repo_app"]
+        )
+        ctx.rollback_ok = saga_ok and core_restored and app_untouched
         ctx.passed = ctx.rollback_ok
 
     else:
@@ -915,6 +1182,7 @@ def _v4_verify(
     base_ref: str,
     write_paths: list[str],
     export_globs: list[str] | None = None,
+    verdict: str = "PASS",
 ) -> dict[str, Any]:
     extra: list[str] = [
         "--stream",
@@ -923,6 +1191,8 @@ def _v4_verify(
         str(wt),
         "--base",
         base_ref,
+        "--verdict",
+        verdict,
         "--exec",
     ]
     for rel in write_paths:

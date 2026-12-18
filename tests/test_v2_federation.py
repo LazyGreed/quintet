@@ -629,7 +629,10 @@ class V2FederationE2ETests(unittest.TestCase):
         self.assertTrue(mod.globs_overlap("src/foo.*", "src/*.py"))
         self.assertTrue(mod.globs_overlap("a*b", "ab*"))
         self.assertFalse(mod.globs_overlap("src/[ab].py", "src/[cd].py"))
-        self.assertTrue(mod.globs_overlap("src/[a-c].py", "src/[c-e].py"))
+        # Brackets are literal (not fnmatch character classes) to match check-graph.sh / check-ownership.sh.
+        self.assertFalse(mod.globs_overlap("src/[a-c].py", "src/[c-e].py"))
+        self.assertFalse(mod.globs_overlap("src/[ab].py", "src/a.py"))
+        self.assertTrue(mod.globs_overlap("src/[id]/*.tsx", "src/[id]/page.tsx"))
 
         # 3. _parse_federated_evidence reads plural verified_contracts and falls back to singular.
         ev_file = self.base / "ev-contracts.txt"
@@ -853,6 +856,316 @@ class V2FederationE2ETests(unittest.TestCase):
         ])
         self.assertEqual(p_linked.returncode, 1, p_linked.stdout + p_linked.stderr)
         self.assertIn("checked out in linked worktree", p_linked.stderr)
+
+
+    def test_invalidate_stream_and_live_contract_digest_fallback(self) -> None:
+        """P0: verify tempfile import works in _invalidate_stream and _live_contract_digest fallback."""
+        repo = self.base / "inv-repo"
+        base_sha = _init_repo(repo, {
+            "proto/api.proto": 'syntax = "proto3";\nmessage Ping { string id = 1; }\n',
+            "src/app.py": "x = 1\n",
+        })
+        wt = self.base / "wt-inv-s1"
+        _git(repo, "worktree", "add", "-b", "stream-s1", str(wt), "main")
+        s1_sha = _commit_files(wt, {
+            "proto/api.proto": 'syntax = "proto3";\nmessage Ping { string id = 1; int32 v = 2; }\n',
+        }, "bump proto")
+        wt2 = self.base / "wt-inv-s2"
+        _git(repo, "worktree", "add", "-b", "stream-s2", str(wt2), "main")
+        s2_sha = _commit_files(wt2, {"src/app.py": "x = 2\n"}, "s2 edit")
+
+        # 1) verify-stream --invalidate exercises _invalidate_stream (tempfile.NamedTemporaryFile).
+        plan_file = self.base / "inv-plan.txt"
+        plan_file.write_text(_format_records([
+            [("id", "s1"), ("write", "proto/**")],
+            [("id", "s2"), ("write", "src/**"), ("depends", "s1")],
+        ]), encoding="utf-8")
+        ev_file = self.base / "inv-ev.txt"
+        ev_file.write_text(_format_records([
+            [("id", "s1"), ("status", "PASS"), ("ref", f"stream-s1@{s1_sha}"), ("verdict_ref", f"stream-s1@{s1_sha}"), ("verdict_base", base_sha), ("worktree", str(wt))],
+            [("id", "s2"), ("status", "PASS"), ("ref", f"stream-s2@{s2_sha}"), ("verdict_ref", f"stream-s2@{s2_sha}"), ("verdict_base", base_sha), ("worktree", str(wt2)), ("verified_against", f"s1=stream-s1@{base_sha}")],
+        ]), encoding="utf-8")
+        p_inv = _run([
+            sys.executable, "-B", str(V2_GATE), "verify-stream",
+            "--worktree", str(wt),
+            "--stream", "s1",
+            "--project", "inv",
+            "--base", f"main@{base_sha}",
+            "--write", "proto/**",
+            "--plan", str(plan_file),
+            "--evidence", str(ev_file),
+            "--invalidate",
+        ])
+        self.assertEqual(p_inv.returncode, 0, p_inv.stdout + p_inv.stderr)
+        out_inv = json.loads(p_inv.stdout)
+        self.assertTrue(out_inv["ok"])
+        self.assertEqual(out_inv.get("invalidate"), "GRAPH INVALIDATE PASS")
+
+        # 2) _live_contract_digest fallback (no stream worktree and no integration_worktree -> detached temp worktree).
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("v2_gate_mod_fb", str(V2_GATE))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        digest_fb = mod._live_contract_digest(
+            "s1",
+            "inv",
+            ["proto/api.proto"],
+            {"inv": {"repo": str(repo)}},
+            {"s1": {"ref": f"stream-s1@{s1_sha}"}},
+            {"inv": {"integration_ref": f"stream-s1@{s1_sha}"}},
+        )
+        self.assertEqual(len(digest_fb), 64)
+        digest_direct = mod._compute_contract_digest(wt, ["proto/api.proto"])
+        self.assertEqual(digest_fb, digest_direct)
+
+    def test_join_federated_phase1_enforcement(self) -> None:
+        """P0: join-federated must enforce Phase 1 stream verification & ownership before fast-forward."""
+        repo = self.base / "p1-repo"
+        base_sha = _init_repo(repo, {"src/a.py": "a = 1\n", "src/secret.py": "s = 1\n"})
+        wt_s1 = self.base / "wt-p1-s1"
+        _git(repo, "worktree", "add", "-b", "stream-s1", str(wt_s1), "main")
+        s1_sha = _commit_files(wt_s1, {"src/a.py": "a = 2\n"}, "legit s1")
+
+        # Integration branch with s1 merged cleanly.
+        _git(repo, "branch", "int-p1", s1_sha)
+
+        plan_file = self.base / "p1-plan.txt"
+        plan_file.write_text(_format_records([
+            [("project", "p1"), ("repo", str(repo)), ("base", f"main@{base_sha}"), ("target_branch", "main")],
+            [("id", "s1"), ("project", "p1"), ("write", "src/a.py")],
+        ]), encoding="utf-8")
+
+        def run_join(ev_records: list[list[tuple[str, str]]]) -> subprocess.CompletedProcess[str]:
+            ev_path = self.base / f"p1-ev-{time.time_ns()}.txt"
+            ev_path.write_text(_format_records(ev_records), encoding="utf-8")
+            return _run([
+                sys.executable, "-B", str(V2_GATE), "join-federated",
+                "--plan", str(plan_file), "--evidence", str(ev_path), "--json",
+            ])
+
+        # (a) Forged JOIN PASS with missing stream evidence -> REJECTED.
+        p_missing = run_join([
+            [
+                ("project", "p1"), ("status", "PASS"),
+                ("integration_ref", f"int-p1@{s1_sha}"),
+                ("verdict_base", base_sha), ("input_ref", f"s1=stream-s1@{s1_sha}"),
+            ],
+        ])
+        self.assertEqual(p_missing.returncode, 1, p_missing.stdout + p_missing.stderr)
+        self.assertIn("missing stream evidence", p_missing.stderr)
+        self.assertEqual(_git(repo, "rev-parse", "main"), base_sha)
+
+        # (b) Stream status FAIL -> REJECTED.
+        p_fail = run_join([
+            [
+                ("id", "s1"), ("project", "p1"), ("status", "FAIL"),
+                ("ref", f"stream-s1@{s1_sha}"), ("verdict_ref", f"stream-s1@{s1_sha}"),
+                ("verdict_base", base_sha), ("worktree", str(wt_s1)),
+            ],
+            [
+                ("project", "p1"), ("status", "PASS"),
+                ("integration_ref", f"int-p1@{s1_sha}"),
+                ("verdict_base", base_sha), ("input_ref", f"s1=stream-s1@{s1_sha}"),
+            ],
+        ])
+        self.assertEqual(p_fail.returncode, 1, p_fail.stdout + p_fail.stderr)
+        self.assertIn("requires PASS", p_fail.stderr)
+        self.assertEqual(_git(repo, "rev-parse", "main"), base_sha)
+
+        # (c) Stream modifies unowned file src/secret.py -> REJECTED.
+        wt_bad = self.base / "wt-p1-bad"
+        _git(repo, "worktree", "add", "-b", "stream-s1-bad", str(wt_bad), "main")
+        bad_sha = _commit_files(wt_bad, {"src/a.py": "a = 3\n", "src/secret.py": "hacked\n"}, "unowned edit")
+        _git(repo, "branch", "int-bad", bad_sha)
+        p_unowned_stream = run_join([
+            [
+                ("id", "s1"), ("project", "p1"), ("status", "PASS"),
+                ("ref", f"stream-s1-bad@{bad_sha}"), ("verdict_ref", f"stream-s1-bad@{bad_sha}"),
+                ("verdict_base", base_sha), ("worktree", str(wt_bad)),
+            ],
+            [
+                ("project", "p1"), ("status", "PASS"),
+                ("integration_ref", f"int-bad@{bad_sha}"),
+                ("verdict_base", base_sha), ("input_ref", f"s1=stream-s1-bad@{bad_sha}"),
+            ],
+        ])
+        self.assertEqual(p_unowned_stream.returncode, 1, p_unowned_stream.stdout + p_unowned_stream.stderr)
+        self.assertIn("ownership check failed", p_unowned_stream.stderr)
+        self.assertEqual(_git(repo, "rev-parse", "main"), base_sha)
+
+        # (d) Integration commit introduces unowned file not in s1 -> REJECTED.
+        wt_int = self.base / "wt-p1-int-extra"
+        _git(repo, "worktree", "add", "-b", "int-extra", str(wt_int), s1_sha)
+        int_extra_sha = _commit_files(wt_int, {"src/secret.py": "sneaky\n"}, "sneaky int edit")
+        p_unowned_int = run_join([
+            [
+                ("id", "s1"), ("project", "p1"), ("status", "PASS"),
+                ("ref", f"stream-s1@{s1_sha}"), ("verdict_ref", f"stream-s1@{s1_sha}"),
+                ("verdict_base", base_sha), ("worktree", str(wt_s1)),
+            ],
+            [
+                ("project", "p1"), ("status", "PASS"),
+                ("integration_ref", f"int-extra@{int_extra_sha}"),
+                ("integration_worktree", str(wt_int)),
+                ("verdict_base", base_sha), ("input_ref", f"s1=stream-s1@{s1_sha}"),
+            ],
+        ])
+        self.assertEqual(p_unowned_int.returncode, 1, p_unowned_int.stdout + p_unowned_int.stderr)
+        self.assertIn("touches paths outside planned ownership", p_unowned_int.stderr)
+        self.assertEqual(_git(repo, "rev-parse", "main"), base_sha)
+
+    def test_raw_bytes_forwarding_and_check_graph_schema(self) -> None:
+        """P1: --raw-bytes / hash_mode: raw forwarding and check-graph.sh schema acceptance."""
+        repo = self.base / "raw-repo"
+        base_sha = _init_repo(repo, {
+            "proto/msg.proto": 'syntax = "proto3";\nmessage M { string a = 1; }\n',
+            "src/use.py": "x = 1\n",
+        })
+        wt_up = self.base / "wt-raw-up"
+        _git(repo, "worktree", "add", "-b", "stream-up", str(wt_up), "main")
+        _commit_files(wt_up, {
+            "proto/msg.proto": 'syntax = "proto3";\nmessage M { string a = 1; string b = 2; }\n',
+        }, "up v1")
+
+        # Compute raw digest at up v1 via v2-gate verify-stream --raw-bytes.
+        v_raw = _run([
+            sys.executable, "-B", str(V2_GATE), "verify-stream",
+            "--worktree", str(wt_up), "--stream", "up", "--project", "raw",
+            "--base", base_sha, "--write", "proto/**", "--export", "proto/msg.proto",
+            "--raw-bytes",
+        ])
+        self.assertEqual(v_raw.returncode, 0, v_raw.stdout + v_raw.stderr)
+        raw_digest_1 = json.loads(v_raw.stdout)["contract_digest"]
+
+        # Comment-only edit on proto/msg.proto.
+        up_sha_2 = _commit_files(wt_up, {
+            "proto/msg.proto": '// raw comment\nsyntax = "proto3";\nmessage M { string a = 1; string b = 2; }\n',
+        }, "up comment only")
+
+        wt_down = self.base / "wt-raw-down"
+        _git(repo, "worktree", "add", "-b", "stream-down", str(wt_down), "main")
+        down_sha = _commit_files(wt_down, {"src/use.py": "x = 2\n"}, "down impl")
+
+        wt_int = self.base / "wt-raw-int"
+        _git(repo, "worktree", "add", "-b", "int-raw", str(wt_int), up_sha_2)
+        _git(wt_int, "merge", "--no-edit", down_sha)
+        int_sha = _git(wt_int, "rev-parse", "HEAD")
+
+        # check-graph.sh join with hash_mode: raw + combined contract_digest / verified_contracts / integration_worktree.
+        plan_cg = self.base / "cg-raw-plan.txt"
+        plan_cg.write_text(_format_records([
+            [("id", "up"), ("write", "proto/**"), ("contract_exports", "proto/msg.proto"), ("hash_mode", "raw")],
+            [("id", "down"), ("write", "src/**"), ("contract_depends", "up")],
+        ]), encoding="utf-8")
+
+        # Stale raw_digest_1 vs comment-edited up_sha_2 MUST fail DRIFT in raw mode!
+        ev_stale = self.base / "cg-raw-stale.txt"
+        ev_stale.write_text(_format_records([
+            [
+                ("id", "up"), ("status", "PASS"), ("ref", f"stream-up@{up_sha_2}"),
+                ("verdict_ref", f"stream-up@{up_sha_2}"), ("verdict_base", base_sha),
+                ("worktree", str(wt_up)), ("contract_digest", raw_digest_1),
+            ],
+            [
+                ("id", "down"), ("status", "PASS"), ("ref", f"stream-down@{down_sha}"),
+                ("verdict_ref", f"stream-down@{down_sha}"), ("verdict_base", base_sha),
+                ("worktree", str(wt_down)), ("verified_contracts", f"up={raw_digest_1}"),
+            ],
+            [
+                ("status", "PASS"), ("integration_ref", f"int-raw@{int_sha}"),
+                ("integration_worktree", str(wt_int)), ("verdict_base", base_sha),
+                ("input_ref", f"up=stream-up@{up_sha_2}"), ("input_ref", f"down=stream-down@{down_sha}"),
+                ("contract_digest", f"up={raw_digest_1}"), ("verified_contracts", f"up={raw_digest_1}"),
+            ],
+        ]), encoding="utf-8")
+        p_stale = _run([
+            "bash", str(CHECK_GRAPH), "join",
+            "--plan", str(plan_cg),
+            "--base-ref", f"main@{base_sha}",
+            "--integration-ref", f"int-raw@{int_sha}",
+            "--integration-worktree", str(wt_int),
+            "--repo", str(repo),
+            str(ev_stale),
+        ])
+        self.assertNotEqual(p_stale.returncode, 0, p_stale.stdout + p_stale.stderr)
+        self.assertIn("contract_digest", (p_stale.stdout + p_stale.stderr).lower())
+
+        # Fresh raw digest at up_sha_2 MUST PASS check-graph.sh join (including combined schema fields).
+        v_raw_2 = _run([
+            sys.executable, "-B", str(V2_GATE), "verify-stream",
+            "--worktree", str(wt_up), "--stream", "up", "--project", "raw",
+            "--base", base_sha, "--write", "proto/**", "--export", "proto/msg.proto",
+            "--raw-bytes",
+        ])
+        self.assertEqual(v_raw_2.returncode, 0, v_raw_2.stdout + v_raw_2.stderr)
+        raw_digest_2 = json.loads(v_raw_2.stdout)["contract_digest"]
+        self.assertNotEqual(raw_digest_1, raw_digest_2)
+
+        ev_fresh = self.base / "cg-raw-fresh.txt"
+        ev_fresh.write_text(_format_records([
+            [
+                ("id", "up"), ("status", "PASS"), ("ref", f"stream-up@{up_sha_2}"),
+                ("verdict_ref", f"stream-up@{up_sha_2}"), ("verdict_base", base_sha),
+                ("worktree", str(wt_up)), ("contract_digest", raw_digest_2),
+            ],
+            [
+                ("id", "down"), ("status", "PASS"), ("ref", f"stream-down@{down_sha}"),
+                ("verdict_ref", f"stream-down@{down_sha}"), ("verdict_base", base_sha),
+                ("worktree", str(wt_down)), ("verified_contracts", f"up={raw_digest_2}"),
+            ],
+            [
+                ("status", "PASS"), ("integration_ref", f"int-raw@{int_sha}"),
+                ("integration_worktree", str(wt_int)), ("verdict_base", base_sha),
+                ("input_ref", f"up=stream-up@{up_sha_2}"), ("input_ref", f"down=stream-down@{down_sha}"),
+                ("contract_digest", f"up={raw_digest_2}"), ("verified_contracts", f"up={raw_digest_2}"),
+            ],
+        ]), encoding="utf-8")
+        p_fresh = _run([
+            "bash", str(CHECK_GRAPH), "join",
+            "--plan", str(plan_cg),
+            "--base-ref", f"main@{base_sha}",
+            "--integration-ref", f"int-raw@{int_sha}",
+            "--integration-worktree", str(wt_int),
+            "--repo", str(repo),
+            str(ev_fresh),
+        ])
+        self.assertEqual(p_fresh.returncode, 0, p_fresh.stdout + p_fresh.stderr)
+
+    def test_glob_security_and_symlinked_script_resolution(self) -> None:
+        """P1/P2: reject path traversal / absolute globs and resolve symlinked scripts via realpath."""
+        repo = self.base / "sec-repo"
+        _init_repo(repo, {"src/a.py": "a = 1\n"})
+        wt = self.base / "wt-sec-s1"
+        _git(repo, "worktree", "add", "-b", "stream-s1", str(wt), "main")
+        for bad_glob in ("../outside/*", "src/../../etc/*", "/etc/passwd"):
+            p_pre = _run([
+                sys.executable, "-B", str(V2_GATE), "preflight",
+                "--stream", f"s1:{wt}:{bad_glob}",
+            ])
+            self.assertNotEqual(p_pre.returncode, 0, f"expected failure for {bad_glob}")
+            msg = (p_pre.stdout + p_pre.stderr).lower()
+            self.assertTrue("must not" in msg or "must be relative" in msg, msg)
+
+        # Symlinked v2-gate.py and v2-contract.py must still resolve _quintet_common.py.
+        sym_dir = self.base / "symbin"
+        sym_dir.mkdir(exist_ok=True)
+        sym_gate = sym_dir / "v2-gate.py"
+        sym_gate.symlink_to(V2_GATE)
+        sym_contract = sym_dir / "v2-contract.py"
+        sym_contract.symlink_to(SCRIPTS / "v2-contract.py")
+
+        p_sym_gate = _run([
+            sys.executable, "-B", str(sym_gate), "preflight",
+            "--stream", f"s1:{wt}:src/a.py",
+        ])
+        self.assertEqual(p_sym_gate.returncode, 0, p_sym_gate.stdout + p_sym_gate.stderr)
+
+        p_sym_contract = _run([
+            sys.executable, "-B", str(sym_contract), "digest",
+            "--worktree", str(repo), "--export", "src/a.py",
+        ])
+        self.assertEqual(p_sym_contract.returncode, 0, p_sym_contract.stdout + p_sym_contract.stderr)
+        self.assertEqual(len(p_sym_contract.stdout.strip().split()[-1]), 64)
 
 
 if __name__ == "__main__":

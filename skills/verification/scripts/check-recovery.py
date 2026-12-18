@@ -65,13 +65,16 @@ def parser():
     fed_rec.add_argument("--ref", required=True, type=nonempty, help="landed/failed ref (branch@sha)")
     fed_rec.add_argument("--status", required=True, choices=("landed", "failed", "reverted"))
     fed_rec.add_argument("--detail", default="", help="optional event detail")
-    fed_rec.add_argument("--base-sha", default=None, help="optional base commit SHA for revert compensation")
+    fed_rec.add_argument("--base-sha", default=None, help="optional base commit SHA or branch@SHA for revert compensation")
+    fed_rec.add_argument("--run-id", default=None, type=nonempty, help="optional federation run identifier to scope Saga events")
 
     fed_plan = commands.add_parser(
         "federation-plan", help="print V2 federated landing status and compensation plan", allow_abbrev=False
     )
     fed_plan.add_argument("--ledger", required=False, default=argparse.SUPPRESS, type=Path,
                           help="durable path outside worker checkouts")
+    fed_plan.add_argument("--run-id", default=None, type=nonempty,
+                          help="optional federation run identifier (defaults to latest recorded run)")
 
     descriptions = {
         "baseline": "record initial failures for a stable scope",
@@ -275,9 +278,22 @@ def record(args, scope, stagnation_limit=STAGNATION_LIMIT):
     raise RecoveryError(f"{action} is unavailable while scope is {state} ({scope['reason']})")
 
 
+def _normalize_base_sha(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if "@" in text:
+        _, _, sha = text.rpartition("@")
+        text = sha.strip()
+    return text.lower() or None
+
+
 def _ensure_federation_table(db):
     db.execute("""CREATE TABLE IF NOT EXISTS federation_events (
         sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL DEFAULT '',
         project TEXT NOT NULL,
         ref TEXT NOT NULL,
         status TEXT NOT NULL,
@@ -288,6 +304,8 @@ def _ensure_federation_table(db):
     cols = {row[1] for row in db.execute("PRAGMA table_info(federation_events)")}
     if "base_sha" not in cols:
         db.execute("ALTER TABLE federation_events ADD COLUMN base_sha TEXT")
+    if "run_id" not in cols:
+        db.execute("ALTER TABLE federation_events ADD COLUMN run_id TEXT NOT NULL DEFAULT ''")
 
 
 def _init_schema(db, limit, stagnation_limit=STAGNATION_LIMIT):
@@ -310,10 +328,11 @@ def _read_settings(db):
 
 def _federation_record(db, args):
     _ensure_federation_table(db)
-    base_sha = getattr(args, "base_sha", None)
+    base_sha = _normalize_base_sha(getattr(args, "base_sha", None))
+    run_id = getattr(args, "run_id", None) or ""
     cursor = db.execute(
-        "INSERT INTO federation_events (project, ref, status, detail, base_sha) VALUES (?, ?, ?, ?, ?)",
-        (args.project, args.ref, args.status, args.detail or "", base_sha),
+        "INSERT INTO federation_events (run_id, project, ref, status, detail, base_sha) VALUES (?, ?, ?, ?, ?, ?)",
+        (run_id, args.project, args.ref, args.status, args.detail or "", base_sha),
     )
     sequence = cursor.lastrowid
     (recorded_at,) = db.execute(
@@ -321,6 +340,7 @@ def _federation_record(db, args):
     ).fetchone()
     return {
         "sequence": sequence,
+        "run_id": run_id,
         "project": args.project,
         "ref": args.ref,
         "status": args.status,
@@ -330,38 +350,74 @@ def _federation_record(db, args):
     }
 
 
-def _federation_plan(db):
+def _federation_plan(db, args=None):
     exists = db.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'federation_events'"
     ).fetchone()
+    req_run_id = getattr(args, "run_id", None) if args is not None else None
     if not exists:
-        return {"landed": [], "failed": [], "reverted": [], "compensation": []}
+        return {"run_id": req_run_id or "", "landed": [], "failed": [], "reverted": [], "compensation": []}
     cols = {row[1] for row in db.execute("PRAGMA table_info(federation_events)")}
-    if "base_sha" in cols:
-        rows = db.execute(
-            "SELECT sequence, project, ref, status, detail, base_sha, recorded_at "
-            "FROM federation_events ORDER BY sequence ASC"
-        ).fetchall()
+    has_base = "base_sha" in cols
+    has_run_id = "run_id" in cols
+
+    if has_run_id:
+        if req_run_id is not None:
+            effective_run_id = req_run_id
+        else:
+            latest_row = db.execute(
+                "SELECT run_id FROM federation_events ORDER BY sequence DESC LIMIT 1"
+            ).fetchone()
+            if latest_row is None:
+                return {"run_id": "", "landed": [], "failed": [], "reverted": [], "compensation": []}
+            effective_run_id = latest_row[0]
+        if has_base:
+            rows = db.execute(
+                "SELECT sequence, project, ref, status, detail, base_sha, recorded_at "
+                "FROM federation_events WHERE run_id = ? ORDER BY sequence ASC",
+                (effective_run_id,),
+            ).fetchall()
+        else:
+            rows = [
+                (seq, proj, ref, status, detail, None, recorded_at)
+                for seq, proj, ref, status, detail, recorded_at in db.execute(
+                    "SELECT sequence, project, ref, status, detail, recorded_at "
+                    "FROM federation_events WHERE run_id = ? ORDER BY sequence ASC",
+                    (effective_run_id,),
+                ).fetchall()
+            ]
     else:
-        rows = [
-            (seq, proj, ref, status, detail, None, recorded_at)
-            for seq, proj, ref, status, detail, recorded_at in db.execute(
-                "SELECT sequence, project, ref, status, detail, recorded_at "
+        effective_run_id = req_run_id or ""
+        if req_run_id is not None:
+            rows = []
+        elif has_base:
+            rows = db.execute(
+                "SELECT sequence, project, ref, status, detail, base_sha, recorded_at "
                 "FROM federation_events ORDER BY sequence ASC"
             ).fetchall()
-        ]
+        else:
+            rows = [
+                (seq, proj, ref, status, detail, None, recorded_at)
+                for seq, proj, ref, status, detail, recorded_at in db.execute(
+                    "SELECT sequence, project, ref, status, detail, recorded_at "
+                    "FROM federation_events ORDER BY sequence ASC"
+                ).fetchall()
+            ]
+
     latest = {}
     order = []
     for sequence, project, ref, status, detail, base_sha, recorded_at in rows:
+        norm_base = _normalize_base_sha(base_sha)
         if project not in latest:
             order.append(project)
         latest[project] = {
             "sequence": sequence,
+            "run_id": effective_run_id,
             "project": project,
             "ref": ref,
             "status": status,
             "detail": detail,
-            "base_sha": base_sha,
+            "base_sha": norm_base,
             "recorded_at": recorded_at,
         }
     landed = [latest[p] for p in order if latest[p]["status"] == "landed"]
@@ -380,6 +436,7 @@ def _federation_plan(db):
                 "reason": f"compensate partial federation failure ({failed_projects})",
             })
     return {
+        "run_id": effective_run_id,
         "landed": landed,
         "failed": failed,
         "reverted": reverted,
@@ -418,7 +475,7 @@ def run(db, args):
     if args.command == "federation-record":
         return _federation_record(db, args)
     if args.command == "federation-plan":
-        return _federation_plan(db)
+        return _federation_plan(db, args)
     if args.command == "init":
         if db.execute(
             "SELECT 1 FROM sqlite_master WHERE name NOT IN ('federation_events', 'sqlite_sequence') LIMIT 1"

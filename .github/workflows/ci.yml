@@ -18,6 +18,27 @@ jobs:
           while IFS= read -r -d '' file; do
             bash -n "$file"
           done < <(git ls-files -z -- '*.sh')
+      - name: Python syntax and 3.8 compatibility
+        run: |
+          python3 -B - <<'PY'
+          import ast, pathlib, subprocess, sys
+          files = [f for f in subprocess.check_output(['git', 'ls-files', '-z', '--', '*.py']).decode().split('\0') if f]
+          errors = []
+          for f in files:
+              src = pathlib.Path(f).read_text(encoding='utf-8')
+              try:
+                  ast.parse(src, filename=f)
+                  ast.parse(src, filename=f, feature_version=(3, 8))
+              except SyntaxError as e:
+                  errors.append(f'{f}:{e.lineno}: {e.msg}')
+              for forbidden in ('.removeprefix(', '.removesuffix(', '.is_relative_to('):
+                  if forbidden in src:
+                      errors.append(f'{f}: uses Python 3.9+ method {forbidden}')
+          if errors:
+              sys.stderr.write('\n'.join(errors) + '\n')
+              sys.exit(1)
+          print(f'Python syntax & 3.8 compatibility PASS ({len(files)} files)')
+          PY
       - name: Ownership checker E2E
         run: bash tests/ownership-e2e.sh
       - name: Dependency graph E2E
@@ -29,6 +50,7 @@ jobs:
       - name: Runtime unit tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
+          QUINTET_BENCH_TESTS: "1"
         run: python3 -m unittest discover -s tests -p 'test_rt_*.py'
       - name: Install E2E
         run: bash tests/install-e2e.sh
@@ -39,9 +61,18 @@ jobs:
       - name: Personality refresh E2E
         run: bash tests/personality-refresh-e2e.sh
       - name: Runtime live self-test (offline)
+        env:
+          QUINTET_BENCH_TESTS: "1"
         run: python3 -B tests/live-rt-selftest.py
-      - name: V2 federation and quota E2E
-        run: python3 -B -m unittest -v tests/test_v2_workspace.py tests/test_v2_contract.py tests/test_rt_quota.py tests/test_v2_federation.py
+      - name: Native Codex isolation E2E
+        run: |
+          if command -v codex >/dev/null 2>&1; then
+            bash tests/native-codex-isolation.sh
+          else
+            echo "SKIP: codex CLI not installed on runner"
+          fi
+      - name: V2 workspace, contract, and federation E2E
+        run: python3 -B -m unittest -v tests/test_v2_workspace.py tests/test_v2_contract.py tests/test_v2_federation.py
       - name: V4 Colored Workflow Net E2E
         env:
           PYTHONDONTWRITEBYTECODE: "1"

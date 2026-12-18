@@ -715,6 +715,23 @@ class OrchestratorE2ETests(core.Base):
         self.assertTrue(res2["recovery"]["initialized"])
         self.assertEqual(res2["recovery"]["scopes"]["b"]["state"], "ready")
 
+    def test_task_submit_timeout_zero_and_worker_status_guard(self):
+        repo, base = self._init_project_repo({"a.py": "x = 1\n"})
+        brief = self.brief("do work")
+        rc, bad = self.rt("task", "submit", "--repo", repo, "--base", "main@" + base,
+                          "--brief", brief, "--owned", "a.py", "--timeout", "-1")
+        self.assertEqual(rc, 2, bad)
+        rc, ok = self.rt("task", "submit", "--repo", repo, "--base", "main@" + base,
+                         "--brief", brief, "--owned", "a.py", "--timeout", "0")
+        self.assertEqual(rc, 0, ok)
+        tid = ok["task_id"]
+        tstore = recovery.TaskStore(os.path.join(self.state, "tasks", tid))
+        self.assertEqual(tstore.load_task(tid)["timeout"], 0.0)
+        with mock.patch.dict(os.environ, {"QUINTET_WORKER": "1"}):
+            rc_guard, blocked = self.rt("task", "status", tid)
+            self.assertEqual(rc_guard, 3, blocked)
+            self.assertIn("QUINTET_WORKER", blocked["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

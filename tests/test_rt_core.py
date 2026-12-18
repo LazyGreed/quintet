@@ -1233,7 +1233,11 @@ class HardeningTests(Base):
         for var, val in (("QUINTET_WORKER", "0"), ("QUINTET_WORKER", "false"), ("QUINTET_SESSION_DIR", "/some/dir")):
             with mock.patch.dict(os.environ, {var: val}):
                 for argv in (("dispatch", "vera", "--cwd", self.cwd(), "--brief", self.brief("x")),
-                             ("resume", sid, "--brief", self.brief("x")), ("cancel", sid), ("reconcile",)):
+                             ("resume", sid, "--brief", self.brief("x")), ("cancel", sid), ("reconcile",),
+                             ("status",), ("wait", sid, "--timeout", "1"), ("result", sid),
+                             ("status-multi", "--project", self.project),
+                             ("wait-multi", "--project-session", "%s:%s" % (self.project, sid), "--timeout", "1"),
+                             ("events", sid, "--follow")):
                     code, data = self.rt(*argv)
                     self.assertEqual(code, 3, (var, val, argv, data))
                     self.assertIn(var, data["reason"])
@@ -1340,18 +1344,25 @@ class HardeningTests(Base):
             want = {"policy": "policy_violation", "other": "unknown"}.get(cls, cls)
             self.assertEqual(self.rt("result", sid)[1]["errors"][0]["class"], want)
 
-    # ---- m8: timeout validation ----
+    # ---- m8: timeout validation (ADR 0009 unlimited-by-zero) ----
     @needs_bwrap
     def test_non_positive_or_non_finite_timeout_is_a_usage_error(self):
         sid = self.run_to_end("vera", "@fake text a")
-        for t in ("0", "-1", "-0.5", "nan", "inf"):
+        for t in ("-1", "-0.5", "nan", "inf"):
             for argv in (("dispatch", "vera", "--cwd", self.cwd(), "--brief", self.brief("x")),
                          ("resume", sid, "--brief", self.brief("x"))):
                 code, data = self.rt(*argv, "--timeout=" + t)
                 self.assertEqual(code, 2, (t, argv[0], data))
         self.assertEqual(len(self.rt("status")[1]["sessions"]), 1)
+        # --timeout=0 is allowed (unlimited-by-zero per ADR 0009)
+        code, data0 = self.rt("dispatch", "vera", "--cwd", self.cwd(), "--brief", self.brief("@fake text zero"), "--timeout=0")
+        self.assertEqual(code, 0, data0)
+        self.rt("wait", data0["session"], "--timeout", 20)
+        self.assertEqual(self.meta(data0["session"])["status"], "completed")
+        self.assertEqual(self.meta(data0["session"])["timeout"], 0.0)
         code, data = self.rt("dispatch", "vera", "--cwd", self.cwd(), "--brief", self.brief("@fake text ok"), "--timeout=30")
         self.assertEqual(code, 0, data)
+        self.rt("wait", data["session"], "--timeout", 20)
 
     # ---- m9: resume composes the prompt like dispatch ----
     @needs_bwrap
@@ -1623,6 +1634,60 @@ class GitSymlinkAndOverlapTests(Base):
         self.assertIn("--owned", t)
         self.assertNotIn("private refs", t)
         self.assertNotIn("bubblewrap", t.lower())
+
+    @needs_bwrap
+    def test_config_limits_wired_into_supervisor_and_quota(self):
+        quota_db = os.path.join(self.tmp, "quota.sqlite3")
+        cfg_dir = os.path.join(self.xdg, "quintet")
+        os.makedirs(cfg_dir, exist_ok=True)
+        with open(os.path.join(cfg_dir, "runtime.json"), "w") as f:
+            json.dump({
+                "version": 1,
+                "main": {"harness": "claude"},
+                "agents": {"vera": {"harness": "pi"}},
+                "limits": {
+                    "max_workers": 1,
+                    "timeout_sec": 42,
+                    "max_output_bytes": 256,
+                    "max_stderr_bytes": 128,
+                },
+            }, f)
+        with mock.patch.dict(os.environ, {"QUINTET_QUOTA_DB": quota_db}):
+            code, d1 = self.rt("dispatch", "vera", "--cwd", self.cwd(), "--brief", self.brief("@fake sleep 30"))
+            self.assertEqual(code, 0, d1)
+            s1 = d1["session"]
+            self.assertEqual(self.meta(s1)["timeout"], 42)
+            self.assertEqual(self.meta(s1)["max_output_bytes"], 256)
+            self.assertEqual(self.meta(s1)["max_stderr_bytes"], 128)
+            until(lambda: self.meta(s1).get("child_pid"), what="child pid")
+
+            # Second concurrent worker blocked by max_workers=1.
+            code2, d2 = self.rt("dispatch", "vera", "--cwd", self.cwd(), "--brief", self.brief("@fake text nope"))
+            self.assertEqual(code2, 3, d2)
+            self.assertIn("max_workers", d2["reason"])
+
+            # Cancel first worker -> slot released -> new worker succeeds and respects output/stderr caps.
+            self.rt("cancel", s1)
+            self.rt("wait", s1, "--timeout", 20)
+            code3, d3 = self.rt(
+                "dispatch", "vera", "--cwd", self.cwd(),
+                "--brief", self.brief("@fake text " + ("x" * 400) + "\n@fake stderr " + ("e" * 300)),
+            )
+            self.assertEqual(code3, 0, d3)
+            s3 = d3["session"]
+            self.rt("wait", s3, "--timeout", 20)
+            self.assertEqual(self.meta(s3)["status"], "completed")
+            raw_content = self.slurp(self.state, "sessions", s3, "raw.jsonl")
+            self.assertIn("raw.jsonl truncated", raw_content)
+            # Verify _spawn_file_redactor enforces configured max_bytes cap.
+            err_path = os.path.join(self.tmp, "capped.stderr")
+            r_fd, w_fd = os.pipe()
+            t_err = supervisor._spawn_file_redactor(r_fd, err_path, events.DEFAULT_REDACTOR, max_bytes=128)
+            os.write(w_fd, (b"e" * 300) + b"\n")
+            os.close(w_fd)
+            t_err.join(5)
+            with open(err_path, "r", encoding="utf-8") as fh:
+                self.assertIn("truncated: stderr size cap reached", fh.read())
 
 
 class StaticTests(unittest.TestCase):

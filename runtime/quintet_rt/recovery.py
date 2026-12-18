@@ -11,9 +11,30 @@ from . import events, gates, state
 
 DEFAULT_LIMIT = 8
 STAGNATION_LIMIT = 2
-_LEDGER_EFFECTS = ("record_failure", "finish_recovery_pass", "_finish_ledger_pass", "abandon_recovery_attempt")
+_LEDGER_EFFECTS = (
+    "record_failure",
+    "finish_recovery_pass",
+    "_finish_ledger_pass",
+    "abandon_recovery_attempt",
+    "record_strategy_change",
+    "record_replan",
+)
 _ATTEMPT_EFFECTS = ("update_attempt", "bind_native_session")
 _ALLOWED_OUTBOX_METHODS = frozenset(_LEDGER_EFFECTS + _ATTEMPT_EFFECTS)
+
+
+def _validate_outbox(outbox):
+    if not outbox:
+        return
+    effects = outbox.get("effects") if isinstance(outbox, dict) else None
+    if not isinstance(effects, list):
+        raise RecoveryBlocked("invalid recovery outbox")
+    for effect in effects:
+        if not (isinstance(effect, (list, tuple)) and len(effect) == 3):
+            raise RecoveryBlocked("invalid recovery outbox effect: %r" % (effect,))
+        method = effect[0]
+        if method not in _ALLOWED_OUTBOX_METHODS:
+            raise RecoveryBlocked("disallowed outbox method: %r" % (method,))
 
 
 class RecoveryBlocked(Exception):
@@ -77,6 +98,7 @@ class TaskStore:
                 db.execute("ALTER TABLE attempt_bindings ADD COLUMN ledger_attempt INTEGER")
 
     def save_task(self, tid, doc):
+        _validate_outbox(doc.get("recovery_outbox"))
         now = events.now()
         payload = json.dumps(doc, sort_keys=True)
         with self._write() as db:
@@ -175,11 +197,15 @@ class TaskStore:
             self.flush_outbox(doc)
         outcome = Outcome(self.task_dir)
         yield outcome
+        for effect in outcome.effects:
+            if effect[0] not in _ALLOWED_OUTBOX_METHODS:
+                raise RecoveryBlocked("disallowed outbox method: %r" % (effect[0],))
         ledger = [effect for effect in outcome.effects if effect[0] in _LEDGER_EFFECTS]
         if ledger:
             if doc.get("recovery_outbox"):
                 self.flush_outbox(doc)
             doc["recovery_outbox"] = {"id": uuid.uuid4().hex, "effects": ledger}
+        _validate_outbox(doc.get("recovery_outbox"))
         self._attempt_writes = [effect for effect in outcome.effects if effect[0] in _ATTEMPT_EFFECTS]
         try:
             self.save_task(doc["tid"], doc)
@@ -191,6 +217,7 @@ class TaskStore:
         outbox = doc.get("recovery_outbox")
         if not outbox:
             return
+        _validate_outbox(outbox)
         # Older outboxes may include attempt writes. Replay them together when present.
         legacy = any(method in (*_ATTEMPT_EFFECTS, "finish_recovery_pass") for method, _, _ in outbox["effects"])
         with self._write() if legacy else nullcontext():
@@ -336,12 +363,22 @@ class TaskStore:
         self._run_recovery("finish", scope, "--attempt", str(attempt), "--if-pending",
                            "--result", "abandoned", "--evidence", ev_str)
 
-    def record_strategy_change(self, scope, evidence):
+    def record_strategy_change(self, scope, evidence, operation=None):
         self.ensure_ledger()
+        if operation:
+            sc = self.recovery_status()["scopes"].get(scope)
+            if _has_operation(sc, operation):
+                return self.recovery_status(reuse=True)
+            evidence = _operation_evidence(evidence, operation)
         return self._run_recovery("strategy", scope, "--evidence", evidence)
 
-    def record_replan(self, scope, evidence):
+    def record_replan(self, scope, evidence, operation=None):
         self.ensure_ledger()
+        if operation:
+            sc = self.recovery_status()["scopes"].get(scope)
+            if _has_operation(sc, operation):
+                return self.recovery_status(reuse=True)
+            evidence = _operation_evidence(evidence, operation)
         return self._run_recovery("replan", scope, "--evidence", evidence)
 
 
@@ -377,3 +414,9 @@ class Outcome:
 
     def bind_native_session(self, *args, **kwargs):
         self._queue("bind_native_session", args, kwargs)
+
+    def record_strategy_change(self, scope, evidence):
+        self._queue("record_strategy_change", (scope, evidence), {})
+
+    def record_replan(self, scope, evidence):
+        self._queue("record_replan", (scope, evidence), {})
