@@ -94,6 +94,7 @@ Installer flags and rollback are in
 | `effort` | `low`, `medium`, `high`, `xhigh`, `max` or `null`. A harness that cannot map it is `BLOCKED` at dispatch. |
 | `account` | An existing absolute host directory without `..` or control characters. It sets `CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR` or `CODEX_HOME`. Antigravity uses host authentication because its CLI has no verified account-directory override. A project may use only an identical path in a global binding or in `accounts`. An unset binding keeps the inherited host configuration. |
 | `permissions` | `role` (default) or `bypass`. Set `"permissions": "bypass"` in a routed binding only when you want that harness's permission bypass. Controls vary by [adapter](../docs/runtime-security.md#host-accounts-and-permissions). |
+| `limits` | Optional object of 9 non-negative integer caps where `0` means unlimited/disabled (all default to `0`; negative values rejected; project keys merge over global keys): `max_workers`, `max_per_project`, `max_per_account`, `cpu_cap_pct`, `max_memory_mb`, `cooldown_sec`, `timeout_sec`, `max_output_bytes`, `max_stderr_bytes`. Host-wide slot admission uses `quota.py` (`GlobalResourcePool`, flock + SQLite WAL at `~/.local/state/quintet/global/quota.sqlite3`). |
 
 Unknown keys are rejected. Treat the config as operator-owned.
 
@@ -141,8 +142,10 @@ project config. `--quintet-root DIR` selects the directory holding `agents/<role
 | `doctor [--json] [--strict]` | Loads config and probes adapters for binary, version and passive auth hints. Prints the role matrix and `dispatch_ready` without calling a model. `--strict` exits 3 when readiness is false. |
 | `plan ROLE [--cwd DIR] [--json]` | Prints route and access, plus adapter arguments, permission mode and relevant environment variable names for a routed role. |
 | `dispatch ROLE --cwd DIR --brief FILE [--stream ID] [--owned PATH ...] [--timeout SEC]` | Starts a session and returns at once with its id. `--brief -` reads stdin. `--owned` may repeat and takes path patterns. Felix needs at least one non-empty pattern (`**` claims the whole worktree). The paths go into the prompt and into an ownership claim that blocks an overlapping dispatch (see below). `--timeout` defaults to 3600 and must be positive and finite. |
-| `wait ID... [--any \| --all] [--timeout SEC]` | Blocks on local state until the sessions finish. The default is all. |
+| `wait ID... [--any \| --all] [--timeout SEC]` | Blocks on local state until the sessions finish. The default is all. `--timeout 0` (or omitted) waits without a timeout. |
+| `wait-multi --project-session PROJECT:SID ... [--any \| --all] [--timeout SEC]` | Blocks across multiple project stores via one Unix-socket selector loop until sessions finish. `--timeout 0` (or omitted) waits without a timeout. |
 | `status [ID...]` | Reconciles and summarizes the requested sessions, or all sessions in this project's state directory if no IDs are supplied. |
+| `status-multi --project PROJECT ...` | Reconciles and summarizes all sessions across the listed project directories. |
 | `events ID [--after SEQ] [--follow]` | Prints normalized events as JSON lines. `--follow` waits until the session finishes. |
 | `result ID` | Final status, `result_text`, native session id, error and usage events of a finished session. |
 | `cancel ID` | Requests cancellation. Prints `requested` or `already_finished`. |
@@ -164,7 +167,7 @@ and `events` prints one JSON object per line. Errors are
 | --- | --- |
 | 0 | Success. For `dispatch` this means the session started, not that it passed. |
 | 1 | `wait` saw a finished session that is not `completed`, or `result` was called on one. |
-| 2 | Usage or config error: a bad flag, an invalid or missing config, a native role, an unfinished session for `result`, an unreadable brief, or a `--timeout` that is not positive and finite. |
+| 2 | Usage or config error: a bad flag, an invalid or missing config, a native role, an unfinished session for `result`, an unreadable brief, or an invalid `--timeout` (non-positive for launch commands; negative or non-finite for `wait`/`wait-multi`, where `0` means unlimited). |
 | 3 | `BLOCKED`, a policy or capability refusal, such as a recursion marker, conflicting lease or ownership claim, missing binary, unsupported effort or absent native ID for resume. `doctor --strict` returns 3 when `dispatch_ready` is false. Default `doctor` reports readiness with exit 0. |
 | 124 | `wait` timed out with sessions still running. |
 
@@ -334,4 +337,4 @@ and [Status and evidence](../docs/status.md).
 - [Runtime compatibility](../docs/runtime-compatibility.md)
 - [Runtime testing and benchmarks](../docs/runtime-testing-and-benchmarks.md)
 - [Runtime limitations](../docs/runtime-limitations.md)
-- [Decision records](../docs/adr/README.md)
+- [Decision records](../docs/adr/README.md) ([ADR 0009](../docs/adr/0009-multi-project-federation.md))

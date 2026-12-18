@@ -25,6 +25,7 @@ to know why the heterogeneous runtime and Workflow v2 are built the way they are
 | [0006](0006-routing-rule-and-compatibility.md) | A role uses the runtime only when it differs from the coordinator | Accepted, 2026-11-29 |
 | [0007](0007-recursion-guard.md) | Recursion guard: `QUINTET_WORKER` and `QUINTET_SESSION_DIR` | Accepted, 2026-11-29 |
 | [0008](0008-v2-low-ceremony.md) | Low-ceremony adaptive Workflow v2 | Accepted, 2026-12-01 |
+| [0009](0009-multi-project-federation.md) | Multi-project Workflow v2 (disconnected and connected repos) | Proposed, 2026-12-18 |
 
 ## Statuses
 

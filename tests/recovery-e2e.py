@@ -52,7 +52,15 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(self.ledger.exists())
         self.scope("status", code=1)
         self.assertFalse(self.ledger.exists())
-        self.call("init", "--limit", "0", code=2)
+        self.call("init", "--limit", "-1", code=2)
+        with tempfile.TemporaryDirectory() as unlimited_dir:
+            unlimited_ledger = Path(unlimited_dir) / "unlimited.sqlite3"
+            unlimited = subprocess.run(
+                [str(CHECKER), "--ledger", str(unlimited_ledger), "init", "--limit", "0"],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(unlimited.returncode, 0, unlimited.stdout + unlimited.stderr)
+            self.assertEqual(json.loads(unlimited.stdout)["limit"], 0)
         self.assertEqual(self.call("init"), {"limit": 8, "stagnation_limit": 2, "scopes": {}})
         failures = [f"test:{i}" for i in range(8)]
         self.baseline(*failures)

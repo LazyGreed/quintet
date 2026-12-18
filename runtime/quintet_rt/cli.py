@@ -38,7 +38,15 @@ def _parser():
         s.add_argument("--timeout", type=float, default=3600)
     w = sub.add_parser("wait"); w.add_argument("ids", nargs="+"); w.add_argument("--timeout", type=float)
     g = w.add_mutually_exclusive_group(); g.add_argument("--any", action="store_true"); g.add_argument("--all", action="store_true")
+    wm = sub.add_parser("wait-multi")
+    wm.add_argument("--project-session", action="extend", nargs="+", required=True,
+                    metavar="PROJECT:SID", help="project_path:session_id pair(s) across repositories")
+    wm.add_argument("--timeout", type=float)
+    wg = wm.add_mutually_exclusive_group(); wg.add_argument("--any", action="store_true"); wg.add_argument("--all", action="store_true")
     st = sub.add_parser("status"); st.add_argument("ids", nargs="*")
+    sm = sub.add_parser("status-multi")
+    sm.add_argument("--project", dest="projects", action="extend", nargs="+", required=True,
+                    metavar="PROJECT", help="project path(s) to inspect")
     ev = sub.add_parser("events"); ev.add_argument("id"); ev.add_argument("--follow", action="store_true")
     ev.add_argument("--after", type=int, default=0)
     for name in ("result", "cancel"):
@@ -171,6 +179,89 @@ def _timeout(a):
     return t
 
 
+def _wait_timeout(a):
+    """wait and wait-multi allow None or 0 (unlimited wait), rejecting negative or non-finite values."""
+    t = a.timeout
+    if t is None:
+        return None
+    if not (t >= 0) or t == float("inf"):
+        raise UsageError("--timeout must be a non-negative finite number of seconds, got %r" % (t,))
+    return None if t == 0 else t
+
+
+def _project_store(path):
+    proj = worktrees.project_root(path)
+    state_root = state.state_path(proj)
+    worktrees.validate_state_root(proj, state_root)
+    return proj, state.Store(state.state_dir(proj))
+
+
+def _parse_project_session(raw):
+    if ":" not in raw:
+        raise UsageError("invalid --project-session %r: expected <project_path>:<sid>" % (raw,))
+    proj_raw, sid = raw.rsplit(":", 1)
+    if not proj_raw or not sid:
+        raise UsageError("invalid --project-session %r: expected <project_path>:<sid>" % (raw,))
+    return proj_raw, sid
+
+
+def _run_wait_multi(a):
+    timeout = _wait_timeout(a)
+    stores_by_proj = {}
+    entries = []
+    entry_meta = {}  # (store.root, sid) -> (proj, store, sid)
+    for raw in a.project_session:
+        proj_raw, sid = _parse_project_session(raw)
+        proj = worktrees.project_root(proj_raw)
+        if proj not in stores_by_proj:
+            _, st = _project_store(proj)
+            stores_by_proj[proj] = st
+        st = stores_by_proj[proj]
+        entries.append((st, sid))
+        entry_meta.setdefault((st.root, sid), (proj, st, sid))
+    done_keys, pending_keys = notify.wait_multi_sessions(
+        entries, timeout=timeout, reconcile_fn=supervisor.reconcile_one, any_mode=a.any,
+    )
+    sessions = []
+    for key, (proj, st, sid) in entry_meta.items():
+        s = _summary(st, sid)
+        s["project"] = proj
+        s["state_dir"] = st.root
+        sessions.append(s)
+    done_set = set(done_keys)
+    bad = [s for s in sessions if (s["state_dir"], s["id"]) in done_set and s["status"] != "completed"]
+    met = (not pending_keys) or (a.any and bool(done_keys))
+    done = [{"project": entry_meta[k][0], "state_dir": k[0], "id": k[1]} for k in done_keys]
+    pending = [{"project": entry_meta[k][0], "state_dir": k[0], "id": k[1]} for k in pending_keys]
+    return {"done": done, "pending": pending, "timed_out": not met, "sessions": sessions}, \
+        124 if not met else (1 if bad else 0)
+
+
+def _run_status_multi(a):
+    seen = set()
+    projects_out = []
+    all_sessions = []
+    for raw in a.projects:
+        proj, st = _project_store(raw)
+        if proj in seen:
+            continue
+        seen.add(proj)
+        ids = st.ids()
+        blocked = {}
+        supervisor.reconcile(st, ids, blocked=blocked)
+        proj_sessions = []
+        for sid in ids:
+            s = _summary(st, sid)
+            s["project"] = proj
+            s["state_dir"] = st.root
+            if sid in blocked:
+                s["recovery_blocked"] = blocked[sid]
+            proj_sessions.append(s)
+            all_sessions.append(s)
+        projects_out.append({"project": proj, "state_dir": st.root, "sessions": proj_sessions})
+    return {"projects": projects_out, "sessions": all_sessions}, 0
+
+
 def _plan(cfg, role, cwd):
     b = cfg["agents"][role] if cfg else None
     access = config.ACCESS[role]
@@ -299,6 +390,10 @@ def _launch(a, store, cfg, project, role, cwd, prompt, **kw):
 
 def run(a, out):
     """Returns (payload, exit_code)."""
+    if a.cmd == "wait-multi":
+        return _run_wait_multi(a)
+    if a.cmd == "status-multi":
+        return _run_status_multi(a)
     project = worktrees.project_root(a.project or os.getcwd())
     root = os.path.realpath(a.quintet_root or ROOT_DEFAULT)
     if a.cmd == "doctor":
@@ -356,9 +451,8 @@ def run(a, out):
                       owned=old["owned_paths"], resume_of=a.id, resume_id=old["native_session_id"])
         return res, 0
     if a.cmd == "wait":
-        if a.timeout is not None:
-            _timeout(a)
-        done, pending = supervisor.wait(store, a.ids, a.any, a.timeout)
+        timeout = _wait_timeout(a)
+        done, pending = supervisor.wait(store, a.ids, a.any, timeout)
         sessions = [_summary(store, s) for s in a.ids]
         bad = [s for s in sessions if s["id"] in done and s["status"] != "completed"]
         met = (not pending) or (a.any and done)

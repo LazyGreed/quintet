@@ -96,7 +96,7 @@ your explicit approval.*
 | --- | --- | --- |
 | Routine single stream | Either | Felix implements. Review is by risk. |
 | Coordinator-sequenced work | [V1](workflows/v1.md) | The native coordinator sequences named handoffs and checks actual diffs. |
-| Adaptive verification (default) | [V2](workflows/v2.md) | The native coordinator uses a single-stream fast path, whole-plan gates for independent streams, or dependency gates and scoped recovery as needed. |
+| Adaptive verification (default) | [V2](workflows/v2.md) | The native coordinator uses a single-stream fast path, whole-plan gates for independent streams, or dependency gates and scoped recovery as needed. Supports disconnected and connected multi-project repos ([ADR 0009](docs/adr/0009-multi-project-federation.md)). |
 | Runtime-managed tasks (optional) | [V3](runtime/README.md#v3-task-orchestration) | `quintet-rt task` advances stages and runs V2 gates. The coordinator launches any native roles and attaches their evidence. |
 
 The installer accepts `--workflow v1` or `--workflow v2`. V3 is available through

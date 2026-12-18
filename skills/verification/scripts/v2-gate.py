@@ -6,6 +6,7 @@ Subcommands:
   verify-stream   Check a committed stream and emit Vera's review bindings.
                   With --landing, recheck those bindings against Vera's PASS and current Git state.
   record-verdict  Parse Vera's bound verdict line and atomically update a v2 evidence file.
+  join-federated  Verify multi-repo JOIN verdicts/contracts and land target branches in topological order.
 """
 
 import argparse
@@ -22,8 +23,11 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 OWNERSHIP_CHECKER = SCRIPTS_DIR / "check-ownership.sh"
 READONLY_CHECKER = SCRIPTS_DIR / "check-readonly.sh"
 GRAPH_CHECKER = SCRIPTS_DIR / "check-graph.sh"
+CONTRACT_CHECKER = SCRIPTS_DIR / "v2-contract.py"
+RECOVERY_CHECKER = SCRIPTS_DIR / "check-recovery.py"
 
 SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 STREAM_VERDICT_RE = re.compile(
     r"^\s*(?:[-*] )?`?STREAM ([\w-]+); VERDICT (PASS|FAIL|NOT RUN|BLOCKED); "
     r"REF ([^;\s]+@[0-9a-fA-F]{7,64}); BASE ([0-9a-fA-F]{7,64}); "
@@ -39,9 +43,10 @@ JOIN_VERDICT_RE = re.compile(
 
 
 class GateError(Exception):
-    def __init__(self, message, code=1):
+    def __init__(self, message, code=1, payload=None):
         super().__init__(message)
         self.code = code
+        self.payload = payload
 
 
 def _clean_git_env():
@@ -184,7 +189,10 @@ def _split_csv(text):
 
 def _parse_brief(path):
     text = Path(path).read_text(encoding="utf-8")
-    stream_id, checkout, writes, reads, deps, rdeps = None, None, [], [], [], []
+    stream_id, checkout = None, None
+    project, repo, base = None, None, None
+    writes, reads, deps, rdeps = [], [], [], []
+    contract_deps, contract_exports = [], []
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
@@ -202,6 +210,18 @@ def _parse_brief(path):
         elif line.startswith("CHECKOUT:"):
             co = line.split(":", 1)[1].strip()
             checkout = re.sub(r"\s*\([^)]*\)\s*$", "", co).strip()
+        elif line.startswith("PROJECT:"):
+            val = line.split(":", 1)[1].strip()
+            if val:
+                project = val
+        elif line.startswith("REPO:"):
+            val = line.split(":", 1)[1].strip()
+            if val:
+                repo = val
+        elif line.startswith("BASE:"):
+            val = line.split(":", 1)[1].strip()
+            if val:
+                base = val
         elif line.startswith("WRITE OWNERSHIP:"):
             writes.extend(_split_csv(line.split(":", 1)[1]))
         elif line.startswith("READS:"):
@@ -216,10 +236,29 @@ def _parse_brief(path):
             val = line.split(":", 1)[1].strip()
             if val.lower() not in ("none", "-"):
                 rdeps.extend(_split_csv(val))
+        elif line.startswith("CONTRACT_DEPENDS:"):
+            val = line.split(":", 1)[1].strip()
+            if val.lower() not in ("none", "-"):
+                contract_deps.extend(_split_csv(val))
+        elif line.startswith("CONTRACT_EXPORTS:"):
+            val = line.split(":", 1)[1].strip()
+            if val.lower() not in ("none", "-"):
+                contract_exports.extend(_split_csv(val))
     if not stream_id or not checkout:
         raise GateError(f"brief {path} must define STREAM and CHECKOUT", code=2)
-    return {"id": stream_id, "worktree": checkout, "write": writes, "read": reads,
-            "depends": deps, "read_depends": rdeps}
+    return {
+        "id": stream_id,
+        "worktree": checkout,
+        "project": project,
+        "repo": repo,
+        "base": base,
+        "write": writes,
+        "read": reads,
+        "depends": deps,
+        "read_depends": rdeps,
+        "contract_depends": contract_deps,
+        "contract_exports": contract_exports,
+    }
 
 
 def _parse_stream_spec(raw):
@@ -234,10 +273,15 @@ def _parse_stream_spec(raw):
         return {
             "id": str(obj["id"]).strip(),
             "worktree": str(obj["worktree"]).strip(),
+            "project": str(obj["project"]).strip() if obj.get("project") else None,
+            "repo": str(obj["repo"]).strip() if obj.get("repo") else None,
+            "base": str(obj["base"]).strip() if obj.get("base") else None,
             "write": list(obj.get("write") or ()),
             "read": list(obj.get("read") or ()),
             "depends": list(obj.get("depends") or ()),
             "read_depends": list(obj.get("read_depends") or ()),
+            "contract_depends": list(obj.get("contract_depends") or ()),
+            "contract_exports": list(obj.get("contract_exports") or ()),
         }
     parts = raw.split(":", 2)
     if len(parts) != 3 or not parts[0].strip() or not parts[1].strip():
@@ -245,10 +289,15 @@ def _parse_stream_spec(raw):
     return {
         "id": parts[0].strip(),
         "worktree": parts[1].strip(),
+        "project": None,
+        "repo": None,
+        "base": None,
         "write": _split_csv(parts[2]),
         "read": [],
         "depends": [],
         "read_depends": [],
+        "contract_depends": [],
+        "contract_exports": [],
     }
 
 
@@ -302,9 +351,10 @@ def cmd_preflight(args):
     specs.extend(_parse_brief(b) for b in (args.brief or []))
     if not specs:
         raise GateError("preflight requires at least one --stream or --brief", code=2)
-    seen_ids, seen_wts, seen_branches, commons = set(), set(), set(), set()
+    seen_ids, seen_wts, seen_branches = set(), set(), set()
+    project_commons = {}
+    base_sha_by_project = {}
     checked = []
-    base_sha = None
     for sp in specs:
         sid = sp["id"]
         if sid in seen_ids:
@@ -312,28 +362,60 @@ def cmd_preflight(args):
         seen_ids.add(sid)
         if not sp["write"] or not all(_comps(g) for g in sp["write"]):
             raise GateError(f"stream {sid} must declare non-empty write ownership globs")
+        project = sp.get("project") or args.project
+        repo = sp.get("repo") or args.repo
+        scope_project = project or "default"
+        stream_base = sp.get("base")
+        contract_deps = list(sp.get("contract_depends") or ()) + list(args.contract_depends or ())
+        contract_exports = list(sp.get("contract_exports") or ()) + list(args.contract_exports or ())
+
         info = _check_clean_worktree(sp["worktree"])
         if info["worktree"] in seen_wts:
             raise GateError(f"streams share worktree {info['worktree']}")
         seen_wts.add(info["worktree"])
-        if info["branch"] in seen_branches:
+        branch_key = (info["common_dir"], info["branch"])
+        if branch_key in seen_branches:
             raise GateError(f"streams share branch {info['branch']}")
-        seen_branches.add(info["branch"])
-        commons.add(info["common_dir"])
-        if len(commons) > 1:
-            raise GateError(f"streams span multiple git repositories: {sorted(commons)}")
-        if args.base:
-            bsha, _ = _resolve_base(info["worktree"], args.base)
-            if base_sha is not None and bsha != base_sha:
-                raise GateError(f"inconsistent base resolution across worktrees: {base_sha} vs {bsha}")
-            base_sha = bsha
-            if not _is_ancestor(info["worktree"], base_sha, info["head"]):
-                raise GateError(f"stream {sid} HEAD {info['head']} does not descend from BASE {base_sha}")
-        checked.append({**sp, **info, "ref": f"{info['branch']}@{info['head']}"})
+        seen_branches.add(branch_key)
+
+        p_commons = project_commons.setdefault(scope_project, set())
+        p_commons.add(info["common_dir"])
+        if len(p_commons) > 1:
+            raise GateError(
+                f"streams in project {scope_project!r} span multiple git repositories: {sorted(p_commons)}"
+            )
+
+        base_arg = stream_base or args.base
+        if base_arg:
+            bsha, _ = _resolve_base(info["worktree"], base_arg)
+            prev_base = base_sha_by_project.get(scope_project)
+            if prev_base is not None and bsha != prev_base:
+                raise GateError(
+                    f"inconsistent base resolution across worktrees in project {scope_project!r}: "
+                    f"{prev_base} vs {bsha}"
+                )
+            base_sha_by_project[scope_project] = bsha
+            if not _is_ancestor(info["worktree"], bsha, info["head"]):
+                raise GateError(f"stream {sid} HEAD {info['head']} does not descend from BASE {bsha}")
+
+        entry = {
+            **sp,
+            **info,
+            "project": project,
+            "repo": repo,
+            "base": stream_base,
+            "contract_depends": contract_deps,
+            "contract_exports": contract_exports,
+            "ref": f"{info['branch']}@{info['head']}",
+            "_scope_project": scope_project,
+        }
+        checked.append(entry)
 
     for i in range(len(checked)):
         for j in range(i + 1, len(checked)):
             a, b = checked[i], checked[j]
+            if a["_scope_project"] != b["_scope_project"]:
+                continue
             for ga in a["write"]:
                 for gb in b["write"]:
                     if globs_overlap(ga, gb):
@@ -345,6 +427,12 @@ def cmd_preflight(args):
         blocks = []
         for c in checked:
             blk = [("id", c["id"])]
+            if c.get("project"):
+                blk.append(("project", c["project"]))
+            if c.get("repo"):
+                blk.append(("repo", c["repo"]))
+            if c.get("base"):
+                blk.append(("base", c["base"]))
             for w in c["write"]:
                 blk.append(("write", w))
             for r in c["read"]:
@@ -353,16 +441,27 @@ def cmd_preflight(args):
                 blk.append(("depends", d))
             for rd in c["read_depends"]:
                 blk.append(("read_depends", rd))
+            for cd in c["contract_depends"]:
+                blk.append(("contract_depends", cd))
+            for ce in c["contract_exports"]:
+                blk.append(("contract_exports", ce))
             blocks.append(blk)
         _atomic_write(args.plan, _format_kv_records(blocks))
 
-    return {
+    public_streams = [{k: v for k, v in c.items() if not k.startswith("_")} for c in checked]
+    all_commons = {c for cs in project_commons.values() for c in cs}
+    res = {
         "ok": True,
-        "base": base_sha,
-        "common_dir": next(iter(commons)),
-        "streams": checked,
+        "base": next(iter(base_sha_by_project.values())) if len(base_sha_by_project) == 1 else None,
+        "common_dir": next(iter(all_commons)) if len(all_commons) == 1 else None,
+        "streams": public_streams,
         "plan": str(args.plan) if args.plan else None,
     }
+    if len(project_commons) > 1 or any(c.get("project") for c in checked):
+        res["common_dirs"] = {p: next(iter(cs)) for p, cs in sorted(project_commons.items())}
+        if base_sha_by_project:
+            res["bases"] = dict(sorted(base_sha_by_project.items()))
+    return res
 
 
 def _writes_from_plan(plan_path, stream_id):
@@ -452,7 +551,56 @@ def _invalidate_stream(args, info, base_ref):
     return inv.stdout.strip()
 
 
+def _compute_contract_digest(
+    worktree,
+    exports,
+    *,
+    allow_empty=False,
+    manifest_out=None,
+    stream=None,
+    project=None,
+    ref=None,
+    fail_code=1,
+):
+    export_args = []
+    for g in exports:
+        export_args.extend(["--export", g])
+    if manifest_out is not None:
+        cmd = [
+            sys.executable, str(CONTRACT_CHECKER), "emit-manifest",
+            "--worktree", str(worktree),
+            "--stream", str(stream),
+            "--project", str(project or "default"),
+            "--ref", str(ref),
+            "--out", str(manifest_out),
+            *export_args,
+        ]
+    else:
+        cmd = [
+            sys.executable, str(CONTRACT_CHECKER), "digest",
+            "--worktree", str(worktree),
+            "--json",
+            *export_args,
+        ]
+    if allow_empty:
+        cmd.append("--allow-empty")
+    proc = _run(cmd)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise GateError(f"contract digest failed: {detail}", code=fail_code)
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError as e:
+        raise GateError(f"invalid JSON from v2-contract.py: {e}", code=fail_code) from e
+    digest = data.get("contract_digest")
+    if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+        raise GateError(f"invalid contract_digest from v2-contract.py: {digest!r}", code=fail_code)
+    return digest
+
+
 def cmd_verify_stream(args):
+    if args.contract_manifest and not args.export:
+        raise GateError("--contract-manifest requires --export", code=2)
     if args.landing and not (args.expected_ref and args.verdict_file):
         raise GateError("--landing requires --base TARGET@SHA, --expected-ref and --verdict-file", code=2)
     if args.verdict_file is not None and not args.landing:
@@ -512,16 +660,34 @@ def cmd_verify_stream(args):
     invalidate_out = _invalidate_stream(args, info, base_ref) if args.invalidate else None
 
     ref = f"{info['branch']}@{info['head']}"
+    contract_digest = None
+    if args.export:
+        contract_digest = _compute_contract_digest(
+            wt,
+            args.export,
+            allow_empty=args.allow_empty,
+            manifest_out=args.contract_manifest,
+            stream=args.stream,
+            project=args.project or "default",
+            ref=ref,
+            fail_code=1,
+        )
+
     diff_stat = _git(wt, "diff", "--stat", f"{base_sha}..{info['head']}")
     va = ", ".join(args.upstream) if args.upstream else "none"
-    vera_bindings = "\n".join([
+    binding_lines = [
         f"WORKFLOW: v2  STREAM {args.stream}  CHECKOUT {wt} ({info['branch']})",
         f"REF: {ref}",
         f"BASE: {base_sha}",
         f"VERIFIED_AGAINST: {va}",
         f"WRITE OWNERSHIP: {', '.join(writes)}",
         f"OWNERSHIP: {ownership.splitlines()[0]}",
-    ])
+    ]
+    if args.project:
+        binding_lines.append(f"PROJECT: {args.project}")
+    if contract_digest is not None:
+        binding_lines.append(f"CONTRACT_DIGEST {contract_digest}")
+    vera_bindings = "\n".join(binding_lines)
     branch, head = _worktree_ref(wt)
     if (branch, head) != (info["branch"], info["head"]):
         raise GateError(f"stream {args.stream} worktree REF changed during checks: expected {ref} got {branch}@{head}")
@@ -529,7 +695,7 @@ def cmd_verify_stream(args):
         _check_target_tip(wt, base_ref.rpartition("@")[0], base_sha)
     elif _resolve_base(wt, args.base)[0] != base_sha:
         raise GateError(f"base ref changed during checks: {args.base}")
-    return {
+    res = {
         "ok": True,
         "id": args.stream,
         "ref": ref,
@@ -544,6 +710,13 @@ def cmd_verify_stream(args):
         "invalidate": invalidate_out,
         "vera_bindings": vera_bindings,
     }
+    if args.project:
+        res["project"] = args.project
+    if contract_digest is not None:
+        res["contract_digest"] = contract_digest
+    if args.contract_manifest:
+        res["contract_manifest"] = str(args.contract_manifest)
+    return res
 
 
 def cmd_record_verdict(args):
@@ -554,6 +727,9 @@ def cmd_record_verdict(args):
     else:
         raise GateError("record-verdict requires --verdict-file or --verdict-text", code=2)
 
+    if args.contract_digest and not SHA256_RE.fullmatch(args.contract_digest.lower()):
+        raise GateError(f"invalid --contract-digest: {args.contract_digest!r}", code=2)
+
     blocks = _parse_kv_records(args.evidence)
     if args.combined:
         matches = JOIN_VERDICT_RE.findall(text)
@@ -563,13 +739,29 @@ def cmd_record_verdict(args):
         inputs = _split_csv(raw_inputs)
         if not inputs or any("=" not in x or "@" not in x for x in inputs):
             raise GateError(f"malformed INPUT_REFS in JOIN verdict: {raw_inputs!r}", code=2)
-        rec = [("status", status), ("integration_ref", iref), ("verdict_base", base)]
+        rec = []
+        if args.project:
+            rec.append(("project", args.project))
+        rec.extend([("status", status), ("integration_ref", iref), ("verdict_base", base)])
         rec.extend(("input_ref", item) for item in inputs)
-        out_blocks = [b for b in blocks if not any(k == "integration_ref" for k, _ in b)]
+        if args.contract_digest:
+            rec.append(("contract_digest", args.contract_digest.lower()))
+        if args.project:
+            out_blocks = [
+                b for b in blocks
+                if not (any(k == "integration_ref" for k, _ in b) and ("project", args.project) in b)
+            ]
+        else:
+            out_blocks = [b for b in blocks if not any(k == "integration_ref" for k, _ in b)]
         out_blocks.append(rec)
         _atomic_write(args.evidence, _format_kv_records(out_blocks))
-        return {"ok": True, "combined": True, "status": status, "integration_ref": iref, "verdict_base": base,
-                "input_refs": inputs}
+        res = {"ok": True, "combined": True, "status": status, "integration_ref": iref, "verdict_base": base,
+               "input_refs": inputs}
+        if args.project:
+            res["project"] = args.project
+        if args.contract_digest:
+            res["contract_digest"] = args.contract_digest.lower()
+        return res
 
     if not args.stream:
         raise GateError("record-verdict requires --stream unless --combined is set", code=2)
@@ -581,14 +773,24 @@ def cmd_record_verdict(args):
     ref = args.ref or next((v for k, v in existing if k == "ref"), None)
     if not ref:
         raise GateError(f"stream {sid} has no --ref and no prior ref in {args.evidence}", code=2)
-    rec = [
-        ("id", sid),
+    project = args.project or next((v for k, v in existing if k == "project"), None)
+    contract_digest = (
+        args.contract_digest.lower()
+        if args.contract_digest
+        else next((v for k, v in existing if k == "contract_digest"), None)
+    )
+    rec = [("id", sid)]
+    if project:
+        rec.append(("project", project))
+    rec.extend([
         ("ref", ref),
         ("worktree", wt),
         ("status", status),
         ("verdict_ref", vref),
         ("verdict_base", base),
-    ]
+    ])
+    if contract_digest:
+        rec.append(("contract_digest", contract_digest))
     if va_raw.strip().lower() != "none":
         va_items = _split_csv(va_raw)
         if not va_items or any("=" not in x or "@" not in x for x in va_items):
@@ -606,8 +808,521 @@ def cmd_record_verdict(args):
     if not replaced:
         out_blocks.append(rec)
     _atomic_write(args.evidence, _format_kv_records(out_blocks))
-    return {"ok": True, "id": sid, "status": status, "ref": ref, "verdict_ref": vref, "verdict_base": base,
-            "worktree": wt}
+    res = {"ok": True, "id": sid, "status": status, "ref": ref, "verdict_ref": vref, "verdict_base": base,
+           "worktree": wt}
+    if project:
+        res["project"] = project
+    if contract_digest:
+        res["contract_digest"] = contract_digest
+    return res
+
+
+def _check_clean_repo_root(repo_path):
+    rp = Path(repo_path)
+    if not rp.is_dir():
+        raise GateError(f"repo does not exist: {repo_path}")
+    real = os.path.realpath(rp)
+    top = os.path.realpath(_git(real, "rev-parse", "--show-toplevel"))
+    if top != real:
+        raise GateError(f"repo {repo_path} is not a git repository root (toplevel is {top})")
+    head = _git(real, "rev-parse", "--verify", "HEAD")
+    br = _run(["git", "-C", real, "symbolic-ref", "HEAD"])
+    branch_ref = br.stdout.strip()
+    checked_out_branch = (
+        branch_ref[len("refs/heads/"):] if br.returncode == 0 and branch_ref.startswith("refs/heads/") else None
+    )
+    clean_res = _run(["bash", str(OWNERSHIP_CHECKER), "--base", head, "--worktree", real, "--clean", "--", "."])
+    if clean_res.returncode != 0:
+        raise GateError(f"repo {real} is not clean:\n{clean_res.stderr or clean_res.stdout}")
+    common = os.path.realpath(os.path.join(real, _git(real, "rev-parse", "--git-common-dir")))
+    return {"repo": real, "checked_out_branch": checked_out_branch, "head": head, "common_dir": common}
+
+
+def _parse_federated_plan(plan_path):
+    p = Path(plan_path)
+    if not p.is_file():
+        raise GateError(f"plan file not found: {plan_path}", code=2)
+    blocks = _parse_kv_records(p)
+    if not blocks:
+        raise GateError(f"plan file is empty: {plan_path}", code=2)
+
+    projects = {}
+    streams = {}
+    for blk in blocks:
+        fields = {}
+        for k, v in blk:
+            fields.setdefault(k, []).append(v)
+
+        proj_vals = fields.get("project") or []
+        if len(proj_vals) != 1 or not proj_vals[0]:
+            raise GateError(f"federated plan record missing unique 'project' field: {blk!r}", code=2)
+        pid = proj_vals[0]
+
+        repo_vals = fields.get("repo") or []
+        base_vals = fields.get("base") or []
+        if len(repo_vals) > 1:
+            raise GateError(f"project {pid!r} record has duplicate 'repo' fields", code=2)
+        if len(base_vals) > 1:
+            raise GateError(f"project {pid!r} record has duplicate 'base' fields", code=2)
+
+        proj = projects.setdefault(pid, {"project": pid, "repo": None, "base": None, "streams": []})
+        if repo_vals:
+            repo_real = os.path.realpath(repo_vals[0])
+            if proj["repo"] is not None and proj["repo"] != repo_real:
+                raise GateError(
+                    f"inconsistent repo for project {pid!r}: {proj['repo']} vs {repo_real}", code=2
+                )
+            proj["repo"] = repo_real
+        if base_vals:
+            if proj["base"] is not None and proj["base"] != base_vals[0]:
+                raise GateError(
+                    f"inconsistent base for project {pid!r}: {proj['base']} vs {base_vals[0]}", code=2
+                )
+            proj["base"] = base_vals[0]
+
+        id_vals = fields.get("id") or []
+        if len(id_vals) > 1:
+            raise GateError(f"plan record has duplicate 'id' fields: {id_vals!r}", code=2)
+        if id_vals:
+            sid = id_vals[0]
+            if sid in streams:
+                raise GateError(f"duplicate stream id in plan: {sid!r}", code=2)
+            streams[sid] = {
+                "id": sid,
+                "project": pid,
+                "contract_depends": list(fields.get("contract_depends") or ()),
+                "contract_exports": list(fields.get("contract_exports") or ()),
+            }
+            proj["streams"].append(sid)
+
+    for pid, proj in projects.items():
+        if not proj["repo"]:
+            raise GateError(f"project {pid!r} missing required 'repo' field in plan", code=2)
+        if not proj["base"] or "@" not in proj["base"]:
+            raise GateError(f"project {pid!r} missing required 'base' (branch@sha) field in plan", code=2)
+
+    return projects, streams
+
+
+def _parse_federated_evidence(ev_path, projects, streams):
+    p = Path(ev_path)
+    if not p.is_file():
+        raise GateError(f"evidence file not found: {ev_path}", code=2)
+    blocks = _parse_kv_records(p)
+
+    stream_ev = {}
+    join_ev = {}
+    for blk in blocks:
+        fields = {}
+        for k, v in blk:
+            fields.setdefault(k, []).append(v)
+
+        if "id" in fields:
+            sid = fields["id"][0]
+            if sid in stream_ev:
+                raise GateError(f"duplicate stream evidence record: {sid!r}", code=2)
+            proj = fields["project"][0] if fields.get("project") else (
+                streams[sid]["project"] if sid in streams else None
+            )
+            stream_ev[sid] = {
+                "id": sid,
+                "project": proj,
+                "ref": fields["ref"][0] if fields.get("ref") else None,
+                "worktree": fields["worktree"][0] if fields.get("worktree") else None,
+                "status": fields["status"][0] if fields.get("status") else None,
+                "verdict_ref": fields["verdict_ref"][0] if fields.get("verdict_ref") else None,
+                "verdict_base": fields["verdict_base"][0] if fields.get("verdict_base") else None,
+                "contract_digest": list(fields.get("contract_digest") or ()),
+                "verified_contract": list(fields.get("verified_contract") or ()),
+            }
+        elif "integration_ref" in fields:
+            proj = fields["project"][0] if fields.get("project") else None
+            inputs = list(fields.get("input_ref") or ())
+            if not proj:
+                inferred = {
+                    streams[item.split("=", 1)[0]]["project"]
+                    for item in inputs
+                    if "=" in item and item.split("=", 1)[0] in streams
+                }
+                if len(inferred) == 1:
+                    proj = next(iter(inferred))
+                elif len(projects) == 1:
+                    proj = next(iter(projects))
+                else:
+                    raise GateError("JOIN evidence record missing 'project' field", code=2)
+            if proj in join_ev:
+                raise GateError(f"duplicate JOIN evidence record for project {proj!r}", code=2)
+            join_ev[proj] = {
+                "project": proj,
+                "status": fields["status"][0] if fields.get("status") else None,
+                "integration_ref": fields["integration_ref"][0],
+                "verdict_base": fields["verdict_base"][0] if fields.get("verdict_base") else None,
+                "input_ref": inputs,
+                "contract_digest": list(fields.get("contract_digest") or ()),
+                "verified_contract": list(fields.get("verified_contract") or ()),
+                "integration_worktree": (
+                    fields["integration_worktree"][0] if fields.get("integration_worktree") else None
+                ),
+            }
+        else:
+            raise GateError(f"evidence record missing 'id' or 'integration_ref': {blk!r}", code=2)
+
+    return stream_ev, join_ev
+
+
+def _build_project_topo(projects, streams):
+    adj = {pid: set() for pid in projects}
+    indeg = {pid: 0 for pid in projects}
+    contract_edges = []
+
+    for sid, st in sorted(streams.items()):
+        down_proj = st["project"]
+        for dep in st["contract_depends"]:
+            up_sid = None
+            if dep in streams:
+                up_sid = dep
+            elif ":" in dep:
+                dep_proj, dep_stream = dep.split(":", 1)
+                if dep_stream in streams and streams[dep_stream]["project"] == dep_proj:
+                    up_sid = dep_stream
+            if up_sid is None:
+                raise GateError(
+                    f"unknown contract_depends target {dep!r} referenced by stream {sid!r}", code=2
+                )
+            up_proj = streams[up_sid]["project"]
+            if up_proj == down_proj:
+                raise GateError(
+                    f"project-level dependency cycle: {up_proj!r} depends on itself ({up_sid} -> {sid})",
+                    code=2,
+                )
+            if down_proj not in adj[up_proj]:
+                adj[up_proj].add(down_proj)
+                indeg[down_proj] += 1
+            contract_edges.append((up_sid, up_proj, sid, down_proj))
+
+    ready = sorted(pid for pid, deg in indeg.items() if deg == 0)
+    topo = []
+    while ready:
+        u = ready.pop(0)
+        topo.append(u)
+        for v in sorted(adj[u]):
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                ready.append(v)
+                ready.sort()
+
+    if len(topo) != len(projects):
+        cycle_nodes = sorted(pid for pid, deg in indeg.items() if deg > 0)
+        raise GateError(
+            f"project-level dependency cycle involving: {', '.join(cycle_nodes)}", code=2
+        )
+
+    return topo, contract_edges
+
+
+def _extract_expected_digests(up_sid, up_proj, down_sid, down_proj, stream_ev, join_ev):
+    digests = []
+
+    def _collect(entries, *, allow_bare):
+        for raw in entries:
+            if "=" in raw:
+                key, val = raw.split("=", 1)
+                if key.strip() == up_sid:
+                    digests.append(val.strip().lower())
+            elif allow_bare:
+                digests.append(raw.strip().lower())
+
+    up_ev = stream_ev.get(up_sid)
+    if up_ev:
+        _collect(up_ev.get("contract_digest") or (), allow_bare=True)
+
+    up_join = join_ev.get(up_proj)
+    if up_join:
+        _collect(up_join.get("contract_digest") or (), allow_bare=(len(digests) == 0))
+
+    down_ev = stream_ev.get(down_sid)
+    if down_ev:
+        _collect(down_ev.get("verified_contract") or (), allow_bare=False)
+
+    down_join = join_ev.get(down_proj)
+    if down_join:
+        _collect(down_join.get("verified_contract") or (), allow_bare=False)
+
+    if not digests:
+        raise GateError(
+            f"missing recorded contract_digest for upstream stream {up_sid!r} (edge {up_sid} -> {down_sid})",
+            code=1,
+        )
+    for d in digests:
+        if not SHA256_RE.fullmatch(d):
+            raise GateError(f"invalid recorded contract_digest {d!r} for upstream stream {up_sid!r}", code=1)
+    unique = set(digests)
+    if len(unique) > 1:
+        raise GateError(
+            f"conflicting recorded contract_digest values for {up_sid!r}: {sorted(unique)}", code=1
+        )
+    return next(iter(unique))
+
+
+def _live_contract_digest(up_sid, up_proj, exports, projects, stream_ev, join_ev):
+    up_ev = stream_ev.get(up_sid)
+    if up_ev and up_ev.get("worktree"):
+        wt = up_ev["worktree"]
+        if not Path(wt).is_dir():
+            raise GateError(f"upstream worktree does not exist for {up_sid!r}: {wt}", code=1)
+        return _compute_contract_digest(wt, exports, fail_code=1)
+
+    up_join = join_ev.get(up_proj)
+    if up_join and up_join.get("integration_worktree"):
+        wt = up_join["integration_worktree"]
+        if not Path(wt).is_dir():
+            raise GateError(f"integration worktree does not exist for {up_proj!r}: {wt}", code=1)
+        return _compute_contract_digest(wt, exports, fail_code=1)
+
+    repo = projects[up_proj]["repo"]
+    _, int_sha = _parse_bound_ref(repo, up_join["integration_ref"])
+    with tempfile.TemporaryDirectory(prefix="quintet-v2-fed-digest.") as scratch:
+        wt_tmp = str(Path(scratch) / "wt")
+        add_proc = _run(["git", "-C", repo, "worktree", "add", "--detach", "-q", wt_tmp, int_sha])
+        if add_proc.returncode != 0:
+            raise GateError(
+                f"failed to inspect upstream commit {int_sha} in {repo}: "
+                f"{add_proc.stderr.strip() or add_proc.stdout.strip()}",
+                code=1,
+            )
+        try:
+            return _compute_contract_digest(wt_tmp, exports, fail_code=1)
+        finally:
+            _run(["git", "-C", repo, "worktree", "remove", "--force", wt_tmp])
+
+
+def _record_federation_event(ledger, project, ref, status, detail=""):
+    cmd = [
+        sys.executable, str(RECOVERY_CHECKER),
+        "--ledger", str(ledger),
+        "federation-record",
+        "--project", project,
+        "--ref", ref,
+        "--status", status,
+        "--detail", detail,
+    ]
+    proc = _run(cmd)
+    if proc.returncode != 0:
+        raise GateError(
+            f"check-recovery.py federation-record failed: {proc.stderr.strip() or proc.stdout.strip()}",
+            code=1,
+        )
+    return json.loads(proc.stdout)
+
+
+def _fetch_federation_plan(ledger):
+    cmd = [
+        sys.executable, str(RECOVERY_CHECKER),
+        "--ledger", str(ledger),
+        "federation-plan",
+    ]
+    proc = _run(cmd)
+    if proc.returncode != 0:
+        raise GateError(
+            f"check-recovery.py federation-plan failed: {proc.stderr.strip() or proc.stdout.strip()}",
+            code=1,
+        )
+    return json.loads(proc.stdout)
+
+
+def _build_local_compensation_plan(landed, failed_item):
+    compensation = []
+    for idx, item in enumerate(reversed(landed), start=1):
+        compensation.append({
+            "order": idx,
+            "action": "revert",
+            "project": item["project"],
+            "ref": item["ref"],
+            "base": item["base_ref"],
+            "reason": f"compensate partial federation failure ({failed_item['project']})",
+        })
+    return {
+        "landed": landed,
+        "failed": [failed_item],
+        "reverted": [],
+        "compensation": compensation,
+    }
+
+
+def cmd_join_federated(args):
+    projects, streams = _parse_federated_plan(args.plan)
+    stream_ev, join_ev = _parse_federated_evidence(args.evidence, projects, streams)
+    topo, contract_edges = _build_project_topo(projects, streams)
+
+    # Phase 1: verify JOIN PASS for every project and live contract digests for every contract_depends edge.
+    for pid in topo:
+        jev = join_ev.get(pid)
+        if not jev:
+            raise GateError(f"missing JOIN verdict in evidence for project {pid!r}", code=1)
+        if jev["status"] != "PASS":
+            raise GateError(
+                f"project {pid!r} JOIN verdict is {jev['status']!r}; federated join requires PASS", code=1
+            )
+        if not jev.get("verdict_base"):
+            raise GateError(f"project {pid!r} JOIN verdict missing verdict_base", code=1)
+
+    contracts_verified = []
+    digest_cache = {}
+    for up_sid, up_proj, down_sid, down_proj in contract_edges:
+        exports = streams[up_sid]["contract_exports"]
+        if not exports:
+            raise GateError(
+                f"upstream stream {up_sid!r} in project {up_proj!r} has no contract_exports for edge "
+                f"{up_sid} -> {down_sid}",
+                code=1,
+            )
+        expected = _extract_expected_digests(up_sid, up_proj, down_sid, down_proj, stream_ev, join_ev)
+        if up_sid not in digest_cache:
+            digest_cache[up_sid] = _live_contract_digest(up_sid, up_proj, exports, projects, stream_ev, join_ev)
+        actual = digest_cache[up_sid]
+        if actual != expected:
+            raise GateError(
+                f"contract digest drift on edge {up_sid} ({up_proj}) -> {down_sid} ({down_proj}): "
+                f"expected {expected} got {actual}",
+                code=1,
+            )
+        contracts_verified.append({
+            "upstream_stream": up_sid,
+            "upstream_project": up_proj,
+            "downstream_stream": down_sid,
+            "downstream_project": down_proj,
+            "contract_digest": actual,
+        })
+
+    # Pre-flight check on ALL participating repos BEFORE any write.
+    landing_plan = []
+    for pid in topo:
+        proj = projects[pid]
+        jev = join_ev[pid]
+        repo_info = _check_clean_repo_root(proj["repo"])
+        repo_real = repo_info["repo"]
+        target_branch, base_sha = _parse_bound_ref(repo_real, proj["base"])
+        _check_target_tip(repo_real, target_branch, base_sha)
+        verdict_base_sha = _resolve_sha(repo_real, jev["verdict_base"])
+        if verdict_base_sha != base_sha:
+            raise GateError(
+                f"project {pid!r} JOIN verdict_base mismatch: expected {base_sha} got {verdict_base_sha}",
+                code=1,
+            )
+        int_branch, int_sha = _parse_bound_ref(repo_real, jev["integration_ref"])
+        ref_chk = _run(["git", "-C", repo_real, "show-ref", "--verify", "--hash", f"refs/heads/{int_branch}"])
+        if ref_chk.returncode == 0 and ref_chk.stdout.strip() != int_sha:
+            raise GateError(
+                f"project {pid!r} integration_ref stale: expected {int_branch}@{int_sha} "
+                f"got {int_branch}@{ref_chk.stdout.strip()}",
+                code=1,
+            )
+        if not _is_ancestor(repo_real, base_sha, int_sha):
+            raise GateError(
+                f"project {pid!r} integration_ref {int_branch}@{int_sha} is not fast-forwardable "
+                f"above base {target_branch}@{base_sha}",
+                code=1,
+            )
+        landing_plan.append({
+            "project": pid,
+            "repo": repo_real,
+            "checked_out_branch": repo_info["checked_out_branch"],
+            "target_branch": target_branch,
+            "base_sha": base_sha,
+            "base_ref": f"{target_branch}@{base_sha}",
+            "integration_ref": f"{int_branch}@{int_sha}",
+            "integration_sha": int_sha,
+        })
+
+    if args.dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "order": topo,
+            "projects": landing_plan,
+            "contracts_verified": contracts_verified,
+            "landed": [],
+        }
+
+    # Phase 2: land in topological order (upstream -> downstream).
+    landed = []
+    for item in landing_plan:
+        pid = item["project"]
+        repo_real = item["repo"]
+        target_branch = item["target_branch"]
+        base_sha = item["base_sha"]
+        int_sha = item["integration_sha"]
+        landed_ref = f"{target_branch}@{int_sha}"
+        try:
+            _check_target_tip(repo_real, target_branch, base_sha)
+            if item["checked_out_branch"] == target_branch:
+                proc = _run(["git", "-C", repo_real, "merge", "--ff-only", int_sha])
+            else:
+                proc = _run([
+                    "git", "-C", repo_real, "update-ref",
+                    f"refs/heads/{target_branch}", int_sha, base_sha,
+                ])
+            if proc.returncode != 0:
+                raise GateError(proc.stderr.strip() or proc.stdout.strip() or "git fast-forward failed", code=1)
+        except GateError as exc:
+            err_msg = str(exc)
+            failed_item = {
+                "project": pid,
+                "repo": repo_real,
+                "ref": landed_ref,
+                "base_ref": item["base_ref"],
+                "status": "failed",
+                "detail": err_msg,
+            }
+            if args.ledger:
+                _record_federation_event(args.ledger, pid, landed_ref, "failed", err_msg)
+                comp_plan = _fetch_federation_plan(args.ledger)
+            else:
+                comp_plan = _build_local_compensation_plan(landed, failed_item)
+            raise GateError(
+                f"federated landing failed at project {pid!r}: {err_msg}",
+                code=1,
+                payload={
+                    "failed_project": pid,
+                    "landed": landed,
+                    "compensation_plan": comp_plan,
+                },
+            ) from exc
+
+        landed_entry = {
+            "project": pid,
+            "repo": repo_real,
+            "branch": target_branch,
+            "base_ref": item["base_ref"],
+            "ref": landed_ref,
+            "status": "landed",
+        }
+        landed.append(landed_entry)
+        if args.ledger:
+            _record_federation_event(
+                args.ledger, pid, landed_ref, "landed", f"fast-forwarded from {base_sha}"
+            )
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "order": topo,
+        "projects": landing_plan,
+        "contracts_verified": contracts_verified,
+        "landed": landed,
+    }
+
+
+def _format_federated_text(res):
+    mode = "DRY-RUN PASS" if res.get("dry_run") else "PASS"
+    lines = [f"FEDERATED JOIN {mode} order={','.join(res['order'])}"]
+    if res.get("dry_run"):
+        for item in res.get("projects") or []:
+            lines.append(f"  READY {item['project']} {item['base_ref']} -> {item['integration_ref']}")
+    else:
+        for item in res.get("landed") or []:
+            lines.append(f"  LANDED {item['project']} {item['ref']} ({item['repo']})")
+    return "\n".join(lines)
 
 
 def build_parser():
@@ -621,6 +1336,12 @@ def build_parser():
                     "check-graph.sh ready pass before dispatch.",
     )
     pf.add_argument("--base", help="target base ref or SHA")
+    pf.add_argument("--project", help="default project identifier for streams without PROJECT:")
+    pf.add_argument("--repo", help="default repository path for streams without REPO:")
+    pf.add_argument("--contract-depends", action="append", default=[],
+                    help="upstream contract stream ID (repeatable)")
+    pf.add_argument("--contract-exports", action="append", default=[],
+                    help="exported contract glob pattern (repeatable)")
     pf.add_argument("--stream", action="append", help="ID:WORKTREE:WRITE1,WRITE2 or JSON object")
     pf.add_argument("--brief", action="append", help="worker brief file containing STREAM/CHECKOUT/WRITE OWNERSHIP")
     pf.add_argument("--plan", type=Path, help="optional output path for a check-graph.sh plan file")
@@ -630,6 +1351,9 @@ def build_parser():
     vs.add_argument("--worktree", required=True)
     vs.add_argument("--base", required=True, help="current local target branch@SHA (bare SHA for inspection)")
     vs.add_argument("--write", action="append", default=[], help="owned glob pattern (repeatable)")
+    vs.add_argument("--project", help="project identifier for multi-repo contract bindings")
+    vs.add_argument("--export", action="append", default=[], help="exported contract glob pattern (repeatable)")
+    vs.add_argument("--contract-manifest", type=Path, help="output path for JSON contract manifest")
     vs.add_argument("--landing", action="store_true", help="require a bound Vera PASS before single-stream landing")
     vs.add_argument("--expected-ref", help="recheck the stream branch@SHA recorded by the first check (required with --landing)")
     vs.add_argument("--verdict-file", help="Vera's verdict file or - for stdin (required with --landing)")
@@ -644,11 +1368,23 @@ def build_parser():
     rv = sub.add_parser("record-verdict", help="parse Vera's bound verdict and update evidence atomically")
     rv.add_argument("--evidence", required=True, type=Path)
     rv.add_argument("--stream")
+    rv.add_argument("--project", help="optional project identifier for multi-repo evidence")
+    rv.add_argument("--contract-digest", help="optional sha256 contract digest for multi-repo evidence")
     rv.add_argument("--combined", action="store_true")
     rv.add_argument("--verdict-file")
     rv.add_argument("--verdict-text")
     rv.add_argument("--worktree")
     rv.add_argument("--ref", help="observed stream BRANCH@SHA, required unless already recorded in evidence")
+
+    jf = sub.add_parser(
+        "join-federated",
+        help="two-phase V2 federated join verification and topologically ordered landing",
+    )
+    jf.add_argument("--plan", required=True, type=Path, help="multi-repo plan file")
+    jf.add_argument("--evidence", required=True, type=Path, help="multi-repo evidence file")
+    jf.add_argument("--ledger", type=Path, default=None, help="optional check-recovery.py SQLite ledger")
+    jf.add_argument("--dry-run", action="store_true", help="verify and pre-flight without mutating any repo")
+    jf.add_argument("--json", action="store_true", help="emit JSON output")
     return p
 
 
@@ -658,13 +1394,21 @@ def main():
         "preflight": cmd_preflight,
         "verify-stream": cmd_verify_stream,
         "record-verdict": cmd_record_verdict,
+        "join-federated": cmd_join_federated,
     }
     try:
         res = handlers[args.command](args)
     except GateError as e:
-        print(json.dumps({"ok": False, "error": str(e)}), file=sys.stderr)
+        payload = {"ok": False, "error": str(e)}
+        if e.payload:
+            payload.update(e.payload)
+        indent = 2 if getattr(args, "json", False) else None
+        print(json.dumps(payload, indent=indent), file=sys.stderr)
         return e.code
-    print(json.dumps(res, indent=2))
+    if args.command == "join-federated" and not args.json:
+        print(_format_federated_text(res))
+    else:
+        print(json.dumps(res, indent=2))
     return 0
 
 

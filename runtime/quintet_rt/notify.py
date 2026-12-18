@@ -181,15 +181,25 @@ def _drain_sock(sock):
             return False
 
 
-def wait_sessions(store, ids, any_mode=False, timeout=None, reconcile_fn=None):
-    """Block using selectors + AF_UNIX sockets until sessions terminate. Returns (done, pending)."""
-    end = time.monotonic() + timeout if timeout is not None else None
-    pending, done = list(dict.fromkeys(ids)), []
-    sel = selectors.DefaultSelector()
-    conns = {}  # sid -> socket
+def wait_multi_sessions(entries, timeout=None, reconcile_fn=None, *, any_mode=False):
+    """Multiplex AF_UNIX session sockets across multiple stores in one DefaultSelector loop.
 
-    def _close_conn(sid):
-        sock = conns.pop(sid, None)
+    entries: sequence of (store, sid) pairs across distinct state_dirs.
+    timeout: None or 0 means unlimited wait (no deadline).
+    Returns (done_keys, pending_keys) where each key is (store.root, sid).
+    """
+    end = time.monotonic() + timeout if (timeout is not None and timeout != 0) else None
+    pending = {}  # (store.root, sid) -> (store, sid), insertion-ordered
+    for store, sid in entries:
+        key = (store.root, sid)
+        if key not in pending:
+            pending[key] = (store, sid)
+    done = []
+    sel = selectors.DefaultSelector()
+    conns = {}  # key -> socket
+
+    def _close_conn(entry_key):
+        sock = conns.pop(entry_key, None)
         if sock is not None:
             try:
                 sel.unregister(sock)
@@ -200,62 +210,82 @@ def wait_sessions(store, ids, any_mode=False, timeout=None, reconcile_fn=None):
             except OSError:
                 pass
 
-    def _check_all():
-        for sid in list(pending):
-            if reconcile_fn is not None:
-                reconcile_fn(store, sid)
-            meta = store.read(sid)
-            if meta["status"] in events.TERMINAL:
-                pending.remove(sid)
-                done.append(sid)
-                _close_conn(sid)
+    def _check_one(entry_key):
+        pair = pending.get(entry_key)
+        if pair is None:
+            return
+        store, sid = pair
+        if reconcile_fn is not None:
+            reconcile_fn(store, sid)
+        meta = store.read(sid)
+        if meta["status"] in events.TERMINAL:
+            del pending[entry_key]
+            done.append(entry_key)
+            _close_conn(entry_key)
+
+    def _check_keys(keys):
+        for entry_key in list(keys):
+            _check_one(entry_key)
 
     try:
+        _check_keys(pending)
+        last_fallback = time.monotonic()
         while True:
-            _check_all()
             if not pending or (any_mode and done):
-                return done, pending
+                return done, list(pending)
             now = time.monotonic()
             if end is not None and now >= end:
-                return done, pending
+                return done, list(pending)
 
-            # Subscribe before re-checking to prevent missed wakeups.
+            # Subscribe before re-checking newly registered keys to prevent missed wakeups.
             need_fallback_slice = False
-            registered_new = False
-            for sid in pending:
-                if sid in conns:
+            newly_registered = []
+            for entry_key, (store, sid) in list(pending.items()):
+                if entry_key in conns:
                     continue
                 meta = store.read(sid)
                 sock = _connect(_resolve_sock_path(store, sid, meta))
                 if sock is not None:
-                    conns[sid] = sock
-                    sel.register(sock, selectors.EVENT_READ, data=sid)
-                    registered_new = True
+                    conns[entry_key] = sock
+                    sel.register(sock, selectors.EVENT_READ, data=entry_key)
+                    newly_registered.append(entry_key)
                 else:
                     need_fallback_slice = True
 
-            if registered_new:
-                _check_all()
+            if newly_registered:
+                _check_keys(newly_registered)
                 if not pending or (any_mode and done):
-                    return done, pending
+                    return done, list(pending)
 
             left = (end - time.monotonic()) if end is not None else None
             if left is not None and left <= 0:
-                return done, pending
+                return done, list(pending)
             wait_for = left
             if need_fallback_slice:
                 # Only if a session lacks a notify socket (e.g., unit-test mock without supervisor).
                 wait_for = 0.05 if wait_for is None else min(wait_for, 0.05)
 
             events_ready = sel.select(timeout=wait_for)
-            for key, _ in events_ready:
-                sid = key.data
-                if not _drain_sock(key.fileobj):
-                    _close_conn(sid)
+            for sel_key, _ in events_ready:
+                entry_key = sel_key.data
+                if not _drain_sock(sel_key.fileobj):
+                    _close_conn(entry_key)
+                _check_one(entry_key)
+            if need_fallback_slice and (not events_ready or (time.monotonic() - last_fallback) >= 0.05):
+                _check_keys(k for k in list(pending) if k not in conns)
+                last_fallback = time.monotonic()
     finally:
-        for sid in list(conns):
-            _close_conn(sid)
+        for entry_key in list(conns):
+            _close_conn(entry_key)
         sel.close()
+
+
+def wait_sessions(store, ids, any_mode=False, timeout=None, reconcile_fn=None):
+    """Block using selectors + AF_UNIX sockets until sessions terminate. Returns (done, pending)."""
+    done_keys, pending_keys = wait_multi_sessions(
+        [(store, sid) for sid in ids], timeout=timeout, reconcile_fn=reconcile_fn, any_mode=any_mode,
+    )
+    return [sid for _, sid in done_keys], [sid for _, sid in pending_keys]
 
 
 def follow_events(store, sid, after, out, reconcile_fn=None):

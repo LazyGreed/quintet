@@ -32,19 +32,45 @@ def positive(value):
     return number
 
 
+def nonnegative(value):
+    number = int(value)
+    if not 0 <= number < 2**63:
+        raise argparse.ArgumentTypeError("expected a non-negative SQLite integer")
+    return number
+
+
 def parser():
     cli = argparse.ArgumentParser(
         description=__doc__,
         epilog="Requires Python 3.7 or newer with the standard-library sqlite3 module.",
         allow_abbrev=False,
     )
-    cli.add_argument("--ledger", required=True, type=Path, help="durable path outside worker checkouts")
+    cli.add_argument("--ledger", required=False, default=None, type=Path, help="durable path outside worker checkouts")
     cli.add_argument("--all-scopes", action="store_true", help=argparse.SUPPRESS)
     commands = cli.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init", help="create a ledger and pin its per-scope retry limit")
-    init.add_argument("--limit", type=positive, default=DEFAULT_LIMIT, help="retry limit (default: %(default)s)")
+    init.add_argument("--limit", type=nonnegative, default=DEFAULT_LIMIT,
+                      help="retry limit, 0 = unlimited (default: %(default)s)")
+    init.add_argument("--stagnation", type=nonnegative, default=STAGNATION_LIMIT,
+                      help="stagnation halt threshold, 0 = disabled (default: %(default)s)")
     status = commands.add_parser("status", help="read the ledger and attempt history")
     status.add_argument("scope", nargs="?", type=nonempty)
+
+    fed_rec = commands.add_parser(
+        "federation-record", help="record a V2 federated landing Saga event", allow_abbrev=False
+    )
+    fed_rec.add_argument("--ledger", required=False, default=argparse.SUPPRESS, type=Path,
+                         help="durable path outside worker checkouts")
+    fed_rec.add_argument("--project", required=True, type=nonempty, help="project ID")
+    fed_rec.add_argument("--ref", required=True, type=nonempty, help="landed/failed ref (branch@sha)")
+    fed_rec.add_argument("--status", required=True, choices=("landed", "failed", "reverted"))
+    fed_rec.add_argument("--detail", default="", help="optional event detail")
+
+    fed_plan = commands.add_parser(
+        "federation-plan", help="print V2 federated landing status and compensation plan", allow_abbrev=False
+    )
+    fed_plan.add_argument("--ledger", required=False, default=argparse.SUPPRESS, type=Path,
+                          help="durable path outside worker checkouts")
 
     descriptions = {
         "baseline": "record initial failures for a stable scope",
@@ -64,8 +90,10 @@ def parser():
         if name == "baseline":
             command.add_argument("--record-observed", action="store_true", help=argparse.SUPPRESS)
             command.add_argument("--operation", type=nonempty, help=argparse.SUPPRESS)
-            command.add_argument("--limit", type=positive, default=None,
-                                 help=f"retry limit when creating ledger lazily (default: {DEFAULT_LIMIT})")
+            command.add_argument("--limit", type=nonnegative, default=None,
+                                 help=f"retry limit when creating ledger lazily, 0 = unlimited (default: {DEFAULT_LIMIT})")
+            command.add_argument("--stagnation", type=nonnegative, default=None,
+                                 help=f"stagnation limit when creating ledger lazily, 0 = disabled (default: {STAGNATION_LIMIT})")
         if name in ("begin", "finish"):
             command.add_argument("--attempt", type=positive, required=True, help="retry number shown by status")
         if name == "begin":
@@ -126,13 +154,14 @@ def recurred_after_replan(episode, fingerprint):
 def view(history, limit):
     last = history[-1]
     used = sum(event["action"] == "begin" for event in history)
-    remaining = limit - used
+    remaining = None if limit == 0 else limit - used
+    can_continue = last["state"] == "ready" and (limit == 0 or remaining > 0)
     return {
         "state": last["state"],
         "reason": last["reason"],
         "used": used,
         "remaining": remaining,
-        "next_attempt": used + 1 if last["state"] == "ready" and remaining > 0 else None,
+        "next_attempt": used + 1 if can_continue else None,
         "pending_attempt": last.get("attempt") if last["state"] == "in_flight" else None,
         "block_sequence": last["sequence"] if last["action"] == "block" else None,
         "replan_pending": last["state"] == "replan" or last.get("replan_pending", False),
@@ -141,7 +170,7 @@ def view(history, limit):
     }
 
 
-def result_fields(args, scope):
+def result_fields(args, scope, stagnation_limit=STAGNATION_LIMIT):
     last = scope["history"][-1]
     if args.attempt != scope["pending_attempt"]:
         raise RecoveryError("finish requires the current pending attempt number")
@@ -187,7 +216,7 @@ def result_fields(args, scope):
         state, reason = "stopped", "failure_recurred_after_replan"
     elif scope["remaining"] == 0:
         state, reason = "stopped", "limit_reached"
-    elif stagnation >= STAGNATION_LIMIT:
+    elif stagnation_limit > 0 and stagnation >= stagnation_limit:
         state, reason = "change_strategy", "stagnation"
     elif args.assumption:
         state, reason = "replan", "assumption_invalidated"
@@ -195,7 +224,7 @@ def result_fields(args, scope):
                 replan_pending=state == "change_strategy" and args.assumption)
 
 
-def record(args, scope):
+def record(args, scope, stagnation_limit=STAGNATION_LIMIT):
     action = args.command
     if action == "baseline":
         if scope is not None:
@@ -208,7 +237,7 @@ def record(args, scope):
     state = scope["state"]
     stagnation = scope["stagnation"]
     if action == "finish":
-        return result_fields(args, scope)
+        return result_fields(args, scope, stagnation_limit=stagnation_limit)
     if action == "reopen" and state == "complete":
         fields = failure_fields(args, comparable=not args.incomparable)
         state, reason = "ready", "new_failure"
@@ -245,13 +274,98 @@ def record(args, scope):
     raise RecoveryError(f"{action} is unavailable while scope is {state} ({scope['reason']})")
 
 
-def _init_schema(db, limit):
-    db.execute("CREATE TABLE settings (attempt_limit INTEGER NOT NULL)")
-    db.execute("INSERT INTO settings VALUES (?)", (limit,))
+def _ensure_federation_table(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS federation_events (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+        project TEXT NOT NULL,
+        ref TEXT NOT NULL,
+        status TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '',
+        recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""")
+
+
+def _init_schema(db, limit, stagnation_limit=STAGNATION_LIMIT):
+    db.execute("CREATE TABLE settings (attempt_limit INTEGER NOT NULL, stagnation_limit INTEGER NOT NULL DEFAULT 2)")
+    db.execute("INSERT INTO settings (attempt_limit, stagnation_limit) VALUES (?, ?)", (limit, stagnation_limit))
     db.execute("""CREATE TABLE events (
         sequence INTEGER PRIMARY KEY, scope TEXT NOT NULL,
         recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, data TEXT NOT NULL
     )""")
+    _ensure_federation_table(db)
+
+
+def _read_settings(db):
+    cols = {row[1] for row in db.execute("PRAGMA table_info(settings)")}
+    if "stagnation_limit" in cols:
+        return db.execute("SELECT attempt_limit, stagnation_limit FROM settings").fetchone()
+    row = db.execute("SELECT attempt_limit FROM settings").fetchone()
+    return (row[0], STAGNATION_LIMIT) if row is not None else None
+
+
+def _federation_record(db, args):
+    _ensure_federation_table(db)
+    cursor = db.execute(
+        "INSERT INTO federation_events (project, ref, status, detail) VALUES (?, ?, ?, ?)",
+        (args.project, args.ref, args.status, args.detail or ""),
+    )
+    sequence = cursor.lastrowid
+    (recorded_at,) = db.execute(
+        "SELECT recorded_at FROM federation_events WHERE sequence = ?", (sequence,)
+    ).fetchone()
+    return {
+        "sequence": sequence,
+        "project": args.project,
+        "ref": args.ref,
+        "status": args.status,
+        "detail": args.detail or "",
+        "recorded_at": recorded_at,
+    }
+
+
+def _federation_plan(db):
+    exists = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'federation_events'"
+    ).fetchone()
+    if not exists:
+        return {"landed": [], "failed": [], "reverted": [], "compensation": []}
+    rows = db.execute(
+        "SELECT sequence, project, ref, status, detail, recorded_at "
+        "FROM federation_events ORDER BY sequence ASC"
+    ).fetchall()
+    latest = {}
+    order = []
+    for sequence, project, ref, status, detail, recorded_at in rows:
+        if project not in latest:
+            order.append(project)
+        latest[project] = {
+            "sequence": sequence,
+            "project": project,
+            "ref": ref,
+            "status": status,
+            "detail": detail,
+            "recorded_at": recorded_at,
+        }
+    landed = [latest[p] for p in order if latest[p]["status"] == "landed"]
+    failed = [latest[p] for p in order if latest[p]["status"] == "failed"]
+    reverted = [latest[p] for p in order if latest[p]["status"] == "reverted"]
+    compensation = []
+    if failed:
+        failed_projects = ", ".join(item["project"] for item in failed)
+        for idx, item in enumerate(reversed(landed), start=1):
+            compensation.append({
+                "order": idx,
+                "action": "revert",
+                "project": item["project"],
+                "ref": item["ref"],
+                "reason": f"compensate partial federation failure ({failed_projects})",
+            })
+    return {
+        "landed": landed,
+        "failed": failed,
+        "reverted": reverted,
+        "compensation": compensation,
+    }
 
 
 def _uninitialized_status(scope):
@@ -260,7 +374,7 @@ def _uninitialized_status(scope):
     return {"limit": None, "stagnation_limit": STAGNATION_LIMIT, "scopes": {}, "initialized": False}
 
 
-def record_mutation(args, scope):
+def record_mutation(args, scope, stagnation_limit=STAGNATION_LIMIT):
     if getattr(args, "record_observed", False):
         if args.operation:
             suffix = f" [qrt-operation:{args.operation}]"
@@ -278,27 +392,42 @@ def record_mutation(args, scope):
                 return None
     if getattr(args, "if_pending", False) and (scope is None or scope["pending_attempt"] != args.attempt):
         return None
-    return dict(record(args, scope), action=args.command, evidence=args.evidence)
+    return dict(record(args, scope, stagnation_limit=stagnation_limit), action=args.command, evidence=args.evidence)
 
 
 def run(db, args):
+    if args.command == "federation-record":
+        return _federation_record(db, args)
+    if args.command == "federation-plan":
+        return _federation_plan(db)
     if args.command == "init":
-        if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name NOT IN ('federation_events', 'sqlite_sequence') LIMIT 1"
+        ).fetchone():
             raise RecoveryError("ledger already initialized or path contains another database")
-        _init_schema(db, args.limit)
-        return {"limit": args.limit, "stagnation_limit": STAGNATION_LIMIT, "scopes": {}}
+        _init_schema(db, args.limit, args.stagnation)
+        return {"limit": args.limit, "stagnation_limit": args.stagnation, "scopes": {}}
 
-    if args.command in ("baseline", "status") and not db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+    if args.command in ("baseline", "status") and not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name NOT IN ('federation_events', 'sqlite_sequence') LIMIT 1"
+    ).fetchone():
         if args.command == "status":
             return _uninitialized_status(args.scope)
-        _init_schema(db, DEFAULT_LIMIT if args.limit is None else args.limit)
+        _init_schema(
+            db,
+            DEFAULT_LIMIT if args.limit is None else args.limit,
+            STAGNATION_LIMIT if args.stagnation is None else args.stagnation,
+        )
 
-    setting = db.execute("SELECT attempt_limit FROM settings").fetchone()
+    setting = _read_settings(db)
     if setting is None:
         raise RecoveryError("ledger has no pinned retry limit")
-    limit = setting[0]
-    if args.command == "baseline" and not args.record_observed and args.limit is not None and args.limit != limit:
-        raise RecoveryError(f"ledger already initialized with pinned limit {limit}")
+    limit, stagnation_limit = setting
+    if args.command == "baseline" and not args.record_observed:
+        if args.limit is not None and args.limit != limit:
+            raise RecoveryError(f"ledger already initialized with pinned limit {limit}")
+        if args.stagnation is not None and args.stagnation != stagnation_limit:
+            raise RecoveryError(f"ledger already initialized with pinned stagnation limit {stagnation_limit}")
     sql = "SELECT sequence, scope, recorded_at, data FROM events"
     if args.scope is None or args.all_scopes:
         rows = db.execute(sql + " ORDER BY sequence")
@@ -314,7 +443,7 @@ def run(db, args):
         if args.scope is not None and args.scope not in scopes:
             raise RecoveryError("unknown scope; check status without a scope for the original IDs")
     else:
-        event = record_mutation(args, scopes.get(args.scope))
+        event = record_mutation(args, scopes.get(args.scope), stagnation_limit=stagnation_limit)
         if event is not None:
             cursor = db.execute("INSERT INTO events (scope, data) VALUES (?, ?)", (args.scope, json.dumps(event)))
             sequence = cursor.lastrowid
@@ -322,15 +451,26 @@ def run(db, args):
             event.update(sequence=sequence, recorded_at=recorded_at)
             history = histories.get(args.scope, []) + [event]
             scopes[args.scope] = view(history, limit)
-    return {"limit": limit, "stagnation_limit": STAGNATION_LIMIT, "scopes": scopes}
+    return {"limit": limit, "stagnation_limit": stagnation_limit, "scopes": scopes}
 
 
 def main():
-    args = parser().parse_args()
-    mode = {"init": "rwc", "baseline": "rwc", "status": "ro"}.get(args.command, "rw")
+    cli = parser()
+    args = cli.parse_args()
+    if args.ledger is None:
+        cli.error("the following arguments are required: --ledger")
+    mode = {
+        "init": "rwc",
+        "baseline": "rwc",
+        "status": "ro",
+        "federation-record": "rwc",
+        "federation-plan": "ro",
+    }.get(args.command, "rw")
     try:
         if args.command == "status" and not args.ledger.exists():
             output = _uninitialized_status(args.scope)
+        elif args.command == "federation-plan" and not args.ledger.exists():
+            output = {"landed": [], "failed": [], "reverted": [], "compensation": []}
         else:
             if args.command == "baseline":
                 failure_fields(args, comparable=True)

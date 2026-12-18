@@ -25,9 +25,11 @@ prerequisites. Omit --stream to select all planned streams. Join checks all
 planned streams, integration history, and a separate combined PASS.
 
 Files use blank-line-separated records with one key: value per line.
-  Plan: id, write, read, depends (hard), read_depends (read-only).
+  Plan: id, write, read, depends (hard), read_depends (read-only),
+        project, repo, base (BRANCH@SHA), contract_depends, contract_exports.
   Stream evidence: id, ref, worktree, status, verdict_ref, verdict_base,
-                   verified_against (ID=BRANCH@SHA).
+                   verified_against (ID=BRANCH@SHA), project,
+                   contract_digest (SHA256), verified_contracts (ID=SHA256[,...]).
   Combined evidence: status, integration_ref, verdict_base, input_ref (ID=BRANCH@SHA).
 Repeat path, edge, or input fields for distinct values. Verdict bases are bare
 commit SHAs. Abbreviations must resolve unambiguously and use at least 7 hex digits.
@@ -53,6 +55,7 @@ failures=()
 scratch=""
 trap 'if [[ -n "$scratch" ]]; then rm -rf -- "$scratch"; fi' EXIT
 ownership_checker="$(dirname -- "${BASH_SOURCE[0]}")/check-ownership.sh"
+contract_checker="$(dirname -- "${BASH_SOURCE[0]}")/v2-contract.py"
 
 note_fail() {
   failures+=("$1")
@@ -87,6 +90,10 @@ valid_sha() {
   [[ "$1" =~ ^[0-9a-fA-F]{7,64}$ ]]
 }
 
+valid_sha256() {
+  [[ "$1" =~ ^[0-9a-fA-F]{64}$ ]]
+}
+
 parse_ref() {
   ref_branch="${1%@*}"
   ref_sha="${1##*@}"
@@ -109,6 +116,10 @@ normalize_pattern() {
 declare -a ids=()
 declare -A planned=() plan=() observed=() evidence=() combined=()
 declare -A edge_kind=() upstreams=() edge_refs=() join_refs=()
+declare -A verified_contract_digests=() live_contract_digests=()
+declare -A project_common=() stream_base_common=() stream_base_branch=() stream_base_sha=() stream_base_repo=()
+has_multi_repo=0
+base_common="" base_branch="" base_sha=""
 
 parse_record() {
   local source="$1" line key value attribute id
@@ -125,11 +136,21 @@ parse_record() {
       plan:id|evidence:id)
         [[ "$value" =~ ^[[:alnum:]_.-]+$ ]] || die_record "invalid stream id: $value"
         ;;
-      plan:write|plan:read)
+      plan:project|evidence:project)
+        [[ "$value" =~ ^[[:alnum:]_.-]+$ ]] || die_record "invalid project: $value"
+        ;;
+      plan:repo) ;;
+      plan:base)
+        parse_ref "$value" || die_record "invalid base: $value"
+        ;;
+      plan:write|plan:read|plan:contract_exports)
         normalize_pattern "$value"
         value="$pattern"
         ;;
-      plan:depends|plan:read_depends|evidence:worktree|evidence:verified_against|evidence:input_ref) ;;
+      plan:depends|plan:read_depends|plan:contract_depends|evidence:worktree|evidence:verified_against|evidence:verified_contracts|evidence:input_ref) ;;
+      evidence:contract_digest)
+        valid_sha256 "$value" || die_record "invalid contract_digest: $value"
+        ;;
       evidence:status)
         case "$value" in
           PASS|FAIL|'NOT RUN'|BLOCKED) ;;
@@ -145,7 +166,9 @@ parse_record() {
       *) die_record "unknown $source field: $key" ;;
     esac
     case "$key" in
-      write|read|depends|read_depends|verified_against|input_ref) attribute="$key:$value" ;;
+      write|read|depends|read_depends|contract_depends|contract_exports|verified_against|verified_contracts|input_ref)
+        attribute="$key:$value"
+        ;;
       *) attribute="$key" ;;
     esac
     [[ -z "${seen[$attribute]+x}" ]] || die_record "duplicate $source attribute: $attribute"
@@ -159,24 +182,30 @@ parse_record() {
     [[ -z "${planned[$id]+x}" ]] || die_record "duplicate planned stream: $id"
     ids+=("$id")
     planned[$id]=1
-    for key in write read depends read_depends; do
+    for key in write read depends read_depends project repo base contract_depends contract_exports; do
       plan[$id:$key]="${fields[$key]:-}"
     done
+    if [[ -n "${fields[project]:-}${fields[repo]:-}${fields[base]:-}${fields[contract_depends]:-}${fields[contract_exports]:-}" ]]; then
+      has_multi_repo=1
+    fi
   elif [[ -n "$id" ]]; then
     [[ -n "${planned[$id]+x}" ]] || die_record "evidence for unplanned stream: $id"
     [[ -z "${observed[$id]+x}" ]] || die_record "duplicate stream evidence: $id"
     [[ -z "${fields[integration_ref]+x}${fields[input_ref]+x}" ]] ||
       die_record "combined evidence fields on stream: $id"
+    if [[ -n "${fields[project]:-}" && -n "${plan[$id:project]:-}" && "${fields[project]}" != "${plan[$id:project]}" ]]; then
+      die_record "evidence project mismatch on $id: expected ${plan[$id:project]} got ${fields[project]}"
+    fi
     observed[$id]=1
-    for key in ref worktree status verdict_ref verdict_base verified_against; do
+    for key in ref worktree status verdict_ref verdict_base verified_against project contract_digest verified_contracts; do
       evidence[$id:$key]="${fields[$key]:-}"
     done
   else
     [[ -n "${fields[integration_ref]+x}" ]] || die_record "evidence record missing id or integration_ref"
     [[ -z "${combined[integration_ref]+x}" ]] || die_record "duplicate combined evidence"
-    [[ -z "${fields[ref]+x}${fields[worktree]+x}${fields[verdict_ref]+x}${fields[verified_against]+x}" ]] ||
+    [[ -z "${fields[ref]+x}${fields[worktree]+x}${fields[verdict_ref]+x}${fields[verified_against]+x}${fields[contract_digest]+x}${fields[verified_contracts]+x}" ]] ||
       die_record "stream evidence fields on combined record"
-    for key in status integration_ref verdict_base input_ref; do
+    for key in status integration_ref verdict_base input_ref project; do
       combined[$key]="${fields[$key]:-}"
     done
   fi
@@ -314,20 +343,58 @@ patterns_overlap() {
 }
 
 declare -A visited=()
-declare -a order=()
+declare -a order=() visit_stack=()
+
+is_cross_repo_cycle() {
+  local target="$1" idx=-1 k cur next first_proj
+  for ((k = 0; k < ${#visit_stack[@]}; k++)); do
+    if [[ "${visit_stack[$k]}" == "$target" ]]; then
+      idx=$k
+      break
+    fi
+  done
+  (( idx >= 0 )) || return 1
+  first_proj="${plan[$target:project]:-}"
+  for ((k = idx; k < ${#visit_stack[@]}; k++)); do
+    cur="${visit_stack[$k]}"
+    if (( k + 1 < ${#visit_stack[@]} )); then
+      next="${visit_stack[$((k + 1))]}"
+    else
+      next="$target"
+    fi
+    if [[ "${edge_kind[$cur:$next]:-}" == contract_depends ]]; then
+      return 0
+    fi
+    if [[ "${plan[$cur:project]:-}" != "$first_proj" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
 
 visit() {
   local id="$1" path="$2" upstream
   case "${visited[$id]:-}" in
     done) return 0 ;;
-    active) note_fail "cycle: $path$id"; return 1 ;;
+    active)
+      if is_cross_repo_cycle "$id"; then
+        die_record "cross-repo cycle: $path$id"
+      fi
+      note_fail "cycle: $path$id"
+      return 1
+      ;;
   esac
   local -a inputs
   split_fields "${upstreams[$id]:-}" inputs
   visited[$id]=active
+  visit_stack+=("$id")
   for upstream in "${inputs[@]}"; do
-    visit "$upstream" "$path$id -> " || return 1
+    if ! visit "$upstream" "$path$id -> "; then
+      unset 'visit_stack[-1]'
+      return 1
+    fi
   done
+  unset 'visit_stack[-1]'
   visited[$id]=done
   order+=("$id")
 }
@@ -336,13 +403,19 @@ validate_graph() {
   local id kind upstream writer write read left right
   local -a edges writes reads left_writes right_writes
   for id in "${ids[@]}"; do
-    for kind in depends read_depends; do
+    for kind in depends read_depends contract_depends; do
       split_fields "${plan[$id:$kind]}" edges
       for upstream in "${edges[@]}"; do
         if [[ -z "${planned[$upstream]+x}" ]]; then
           note_fail "unknown $kind edge: $id -> $upstream"
         elif [[ -n "${edge_kind[$id:$upstream]+x}" ]]; then
-          note_fail "edge declared as hard and read-only: $id -> $upstream"
+          if [[ "$kind" == contract_depends || "${edge_kind[$id:$upstream]}" == contract_depends ]]; then
+            note_fail "conflicting edge kinds: $id -> $upstream"
+          else
+            note_fail "edge declared as hard and read-only: $id -> $upstream"
+          fi
+        elif [[ "$kind" != contract_depends && "${plan[$id:project]:-}" != "${plan[$upstream:project]:-}" ]]; then
+          note_fail "cross-repo $kind requires contract_depends: $id (${plan[$id:project]:-default}) -> $upstream (${plan[$upstream:project]:-default})"
         else
           edge_kind[$id:$upstream]="$kind"
           upstreams[$id]="${upstreams[$id]:+${upstreams[$id]}$'\n'}$upstream"
@@ -361,6 +434,7 @@ validate_graph() {
     split_fields "${plan[$left:write]}" left_writes
     for ((j = i + 1; j < ${#ids[@]}; j++)); do
       right="${ids[$j]}"
+      [[ "${plan[$left:project]:-}" == "${plan[$right:project]:-}" ]] || continue
       split_fields "${plan[$right:write]}" right_writes
       for write in "${left_writes[@]}"; do
         for read in "${right_writes[@]}"; do
@@ -375,6 +449,7 @@ validate_graph() {
     split_fields "${plan[$id:read]}" reads
     for writer in "${ids[@]}"; do
       [[ "$writer" != "$id" && -z "${edge_kind[$id:$writer]+x}" ]] || continue
+      [[ "${plan[$id:project]:-}" == "${plan[$writer:project]:-}" ]] || continue
       split_fields "${plan[$writer:write]}" writes
       for read in "${reads[@]}"; do
         for write in "${writes[@]}"; do
@@ -408,6 +483,57 @@ validate_input_refs() {
     [[ -z "${refs[$key]+x}" ]] || die_record "duplicate input ref: $stream -> $id"
     refs[$key]="$ref"
   done
+}
+
+validate_verified_contracts() {
+  local stream="$1" values="$2" line raw_entry entry id digest
+  local -a lines entries
+  split_fields "$values" lines
+  for line in "${lines[@]}"; do
+    [[ "$line" != *, ]] || die_record "invalid verified_contracts on $stream: $line"
+    IFS=',' read -r -a entries <<< "$line"
+    for raw_entry in "${entries[@]}"; do
+      trim "$raw_entry"
+      entry="$trimmed"
+      id="${entry%%=*}"
+      digest="${entry#*=}"
+      trim "$id"
+      id="$trimmed"
+      trim "$digest"
+      digest="$trimmed"
+      [[ -n "$id" && "$entry" == *=* ]] && valid_sha256 "$digest" ||
+        die_record "invalid verified_contracts on $stream: $raw_entry"
+      [[ -n "${planned[$id]+x}" ]] || die_record "verified_contracts for unplanned stream: $stream -> $id"
+      [[ "${edge_kind[$stream:$id]:-}" == contract_depends ]] ||
+        die_record "verified_contracts for undeclared contract_depends edge: $stream -> $id"
+      [[ -z "${verified_contract_digests[$stream:$id]+x}" ]] ||
+        die_record "duplicate verified_contracts: $stream -> $id"
+      verified_contract_digests[$stream:$id]="${digest,,}"
+    done
+  done
+}
+
+compute_live_contract_digest() {
+  local upstream="$1" up_wt="$2" out digest g
+  local -a exports export_args=()
+  if [[ -n "${live_contract_digests[$upstream]+x}" ]]; then
+    live_digest="${live_contract_digests[$upstream]}"
+    return 0
+  fi
+  split_fields "${plan[$upstream:contract_exports]:-}" exports
+  for g in "${exports[@]}"; do
+    export_args+=(--export "$g")
+  done
+  if ! out="$(python3 "$contract_checker" digest --worktree "$up_wt" --allow-empty "${export_args[@]}" 2>/dev/null)"; then
+    return 1
+  fi
+  if [[ "$out" =~ ^CONTRACT_DIGEST[[:space:]]+([0-9a-fA-F]{64})$ ]]; then
+    digest="${BASH_REMATCH[1],,}"
+    live_contract_digests[$upstream]="$digest"
+    live_digest="$digest"
+    return 0
+  fi
+  return 1
 }
 
 resolve_commit() {
@@ -466,7 +592,7 @@ check_worktree_clean() {
 
 # On success, expose the branch and commit of the bound worktree.
 check_checkout() {
-  local label="$1" dir="$2" ref="$3" top common
+  local label="$1" dir="$2" ref="$3" expected_common="${4:-$base_common}" top common
   checkout_branch="" checkout_head=""
   if [[ -z "$dir" ]] || ! top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" ||
     [[ ! "$top" -ef "$dir" ]]; then
@@ -474,7 +600,7 @@ check_checkout() {
     return 1
   fi
   if ! common="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ||
-    [[ ! "$common" -ef "$base_common" ]]; then
+    { [[ -n "$expected_common" ]] && [[ ! "$common" -ef "$expected_common" ]]; }; then
     note_fail "$label worktree repository differs from base repository: $dir"
     return 1
   fi
@@ -499,9 +625,9 @@ check_current_ref() {
 }
 
 check_verdict_base() {
-  local checked_base
-  if ! checked_base="$(resolve_commit "$2" "$3")" || [[ "$checked_base" != "$base_sha" ]]; then
-    note_fail "$1 verdict BASE mismatch: expected $base_sha got ${3:-missing}"
+  local expected_sha="${4:-$base_sha}" checked_base
+  if ! checked_base="$(resolve_commit "$2" "$3")" || [[ "$checked_base" != "$expected_sha" ]]; then
+    note_fail "$1 verdict BASE mismatch: expected $expected_sha got ${3:-missing}"
   fi
 }
 
@@ -539,9 +665,9 @@ check_read_diff() {
 }
 
 check_owned_patch() {
-  local id="$1" dir="$2" head="$3" detail first_line
-  if ! git -C "$dir" merge-base --is-ancestor "$base_sha" "$head"; then
-    note_fail "stream $id ownership baseline is outside stream ancestry: $base_sha"
+  local id="$1" dir="$2" head="$3" eff_base="${4:-$base_sha}" detail first_line
+  if ! git -C "$dir" merge-base --is-ancestor "$eff_base" "$head"; then
+    note_fail "stream $id ownership baseline is outside stream ancestry: $eff_base"
     return 1
   fi
   local -a writes
@@ -550,7 +676,7 @@ check_owned_patch() {
     note_fail "stream $id has no declared write ownership"
     return 1
   fi
-  if ! detail="$(run_ownership --repo "$dir" --base "$base_sha" --head "$head" --commits --require-changes -- "${writes[@]}" 2>&1)"; then
+  if ! detail="$(run_ownership --repo "$dir" --base "$eff_base" --head "$head" --commits --require-changes -- "${writes[@]}" 2>&1)"; then
     first_line="${detail%%$'\n'*}"
     case "$first_line" in
       'ownership-range: commit '*)
@@ -579,9 +705,85 @@ require_stream() {
   done
 }
 
+resolve_stream_context() {
+  local id="$1" s_repo s_common s_base_sha s_proj tip
+  if (( ! has_multi_repo )) || [[ -z "${plan[$id:project]:-}${plan[$id:repo]:-}${plan[$id:base]:-}" ]]; then
+    stream_base_common[$id]="$base_common"
+    stream_base_sha[$id]="$base_sha"
+    return 0
+  fi
+  s_repo="${plan[$id:repo]:-${evidence[$id:worktree]:-}}"
+  if [[ -z "$s_repo" ]] || ! s_common="$(git -C "$s_repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+    note_fail "stream $id repository unavailable: ${s_repo:-missing}"
+    return 1
+  fi
+  s_proj="${plan[$id:project]:-}"
+  if [[ -n "$s_proj" ]]; then
+    if [[ -n "${project_common[$s_proj]+x}" && ! "$s_common" -ef "${project_common[$s_proj]}" ]]; then
+      note_fail "stream $id worktree repository differs from project $s_proj repository: $s_repo"
+      return 1
+    fi
+    project_common[$s_proj]="$s_common"
+  fi
+  if [[ -n "${plan[$id:base]:-}" ]]; then
+    parse_ref "${plan[$id:base]}" || die_record "invalid base on $id: ${plan[$id:base]}"
+    if ! tip="$(git -C "$s_repo" show-ref --verify --hash "refs/heads/$ref_branch" 2>/dev/null)"; then
+      note_fail "stream $id base branch unavailable: $ref_branch"
+      return 1
+    fi
+    if ! s_base_sha="$(resolve_commit "$s_repo" "$ref_sha")" || [[ "$s_base_sha" != "$tip" ]]; then
+      note_fail "stream $id base ref stale: expected ${plan[$id:base]} got $ref_branch@$tip"
+      return 1
+    fi
+    stream_base_repo[$id]="$s_repo"
+    stream_base_branch[$id]="$ref_branch"
+  elif [[ -n "$base_common" && "$s_common" -ef "$base_common" ]]; then
+    s_base_sha="$base_sha"
+  else
+    if ! s_base_sha="$(resolve_commit "$s_repo" "${evidence[$id:verdict_base]:-}")"; then
+      note_fail "stream $id verdict BASE unavailable in repository: ${evidence[$id:verdict_base]:-missing}"
+      return 1
+    fi
+  fi
+  stream_base_common[$id]="$s_common"
+  stream_base_sha[$id]="$s_base_sha"
+}
+
 check_edge() {
   local id="$1" upstream="$2" ref="${edge_refs[$1:$2]:-}"
   local kind="${edge_kind[$id:$upstream]}" dir="${evidence[$upstream:worktree]:-}" old
+  local up_base="${stream_base_sha[$upstream]:-$base_sha}" current_digest expected_digest
+  if [[ "$kind" == contract_depends ]]; then
+    if [[ -z "${valid[$upstream]+x}" ]]; then
+      note_fail "stale: $id -> $upstream has no current PASS"
+      return 1
+    fi
+    if [[ -n "$dir" && -n "${plan[$upstream:contract_exports]:-}" ]]; then
+      if ! compute_live_contract_digest "$upstream" "$dir"; then
+        note_fail "stale: $id -> $upstream cannot compute live contract_digest"
+        return 1
+      fi
+      current_digest="$live_digest"
+    elif [[ -n "${evidence[$upstream:contract_digest]:-}" ]]; then
+      current_digest="${evidence[$upstream:contract_digest],,}"
+    else
+      note_fail "missing contract_digest: $id -> $upstream"
+      return 1
+    fi
+    if [[ -n "${verified_contract_digests[$id:$upstream]+x}" ]]; then
+      expected_digest="${verified_contract_digests[$id:$upstream]}"
+    elif [[ -n "${evidence[$upstream:contract_digest]:-}" ]]; then
+      expected_digest="${evidence[$upstream:contract_digest],,}"
+    else
+      note_fail "missing verified_contracts: $id -> $upstream"
+      return 1
+    fi
+    if [[ "$current_digest" != "$expected_digest" ]]; then
+      note_fail "stale: $id -> $upstream contract_digest changed (expected $expected_digest, current $current_digest)"
+      return 1
+    fi
+    return 0
+  fi
   if [[ -z "$ref" ]]; then
     note_fail "missing verified_against: $id -> $upstream ($kind)"
   elif [[ -z "${valid[$upstream]+x}" ]]; then
@@ -597,7 +799,7 @@ check_edge() {
     elif [[ "$old" != "${heads[$upstream]}" ]]; then
       if ! git -C "$dir" merge-base --is-ancestor "$old" "${heads[$upstream]}"; then
         note_fail "stale: $id -> $upstream historical read ref $ref is outside upstream ancestry"
-      elif ! git -C "$dir" merge-base --is-ancestor "$base_sha" "$old"; then
+      elif ! git -C "$dir" merge-base --is-ancestor "$up_base" "$old"; then
         note_fail "stale: $id -> $upstream historical read ref $ref predates BASE"
       else
         check_read_diff "$id" "$upstream" "$dir" "$old" "${heads[$upstream]}" || return 1
@@ -606,8 +808,22 @@ check_edge() {
   fi
 }
 
+check_ready_contracts() {
+  local id upstream
+  local -a cdeps
+  for id in "${ids[@]}"; do
+    [[ -z "$selected" || "$id" == "$selected" ]] || continue
+    split_fields "${plan[$id:contract_depends]:-}" cdeps
+    for upstream in "${cdeps[@]}"; do
+      if [[ -n "${valid[$upstream]+x}" && -z "${evidence[$upstream:contract_digest]:-}" ]]; then
+        note_fail "missing contract_digest: $id -> $upstream"
+      fi
+    done
+  done
+}
+
 check_streams() {
-  local id dir ref upstream before
+  local id dir ref upstream before eff_common eff_base
   local -a inputs
   for id in "${order[@]}"; do
     [[ -n "${required[$id]+x}" ]] || continue
@@ -615,17 +831,20 @@ check_streams() {
       note_fail "stream not PASS: $id (status: ${evidence[$id:status]:-missing})"
       continue
     fi
+    resolve_stream_context "$id" || continue
+    eff_common="${stream_base_common[$id]}"
+    eff_base="${stream_base_sha[$id]}"
     dir="${evidence[$id:worktree]:-}"
     ref="${evidence[$id:ref]:-}"
-    check_checkout "stream $id" "$dir" "$ref" || continue
+    check_checkout "stream $id" "$dir" "$ref" "$eff_common" || continue
     heads[$id]="$checkout_head"
     branches[$id]="$checkout_branch"
     before=${#failures[@]}
     if ! matches_ref "$dir" "${evidence[$id:verdict_ref]:-}" "$checkout_branch" "$checkout_head"; then
       note_fail "stream $id verdict REF mismatch: expected $checkout_branch@$checkout_head got ${evidence[$id:verdict_ref]:-missing}"
     fi
-    check_verdict_base "stream $id" "$dir" "${evidence[$id:verdict_base]:-}"
-    check_owned_patch "$id" "$dir" "$checkout_head" || continue
+    check_verdict_base "stream $id" "$dir" "${evidence[$id:verdict_base]:-}" "$eff_base"
+    check_owned_patch "$id" "$dir" "$checkout_head" "$eff_base" || continue
     split_fields "${upstreams[$id]:-}" inputs
     for upstream in "${inputs[@]}"; do
       check_edge "$id" "$upstream" || continue
@@ -788,8 +1007,8 @@ selected="${options[--stream]:-}"
 integration_ref="${options[--integration-ref]:-}"
 integration_worktree="${options[--integration-worktree]:-}"
 [[ -n "$plan_file" ]] || die_usage "--plan is required"
-[[ -n "$base_ref" ]] || die_usage "--base-ref is required"
 if [[ "$command" == join ]]; then
+  [[ -n "$base_ref" ]] || die_usage "--base-ref is required"
   [[ -z "$selected" ]] || die_usage "--stream is only valid with ready and invalidate"
   [[ -n "$integration_ref" ]] || die_usage "--integration-ref is required for join"
   [[ -n "$integration_worktree" ]] || die_usage "--integration-worktree is required for join"
@@ -800,11 +1019,17 @@ fi
 [[ ! "$plan_file" -ef "$1" ]] || die_usage "plan and evidence must be separate files"
 parse_file plan "$plan_file"
 (( ${#ids[@]} )) || die_record "plan has no stream records"
+if [[ -z "$base_ref" ]]; then
+  for id in "${ids[@]}"; do
+    [[ -n "${plan[$id:base]:-}" ]] || die_usage "--base-ref is required"
+  done
+fi
 [[ -z "$selected" || -n "${planned[$selected]+x}" ]] || die_usage "unknown --stream: $selected"
 validate_graph
 parse_file evidence "$1"
 for id in "${ids[@]}"; do
   validate_input_refs "$id" "${evidence[$id:verified_against]:-}" edge_refs
+  validate_verified_contracts "$id" "${evidence[$id:verified_contracts]:-}"
 done
 validate_input_refs '(join)' "${combined[input_ref]:-}" join_refs
 
@@ -819,16 +1044,50 @@ for id in "${ids[@]}"; do
     require_stream "$id"
   fi
 done
-if [[ -z "$repo_dir" ]]; then
-  repo_dir="$integration_worktree"
-  for id in "${order[@]}"; do
-    [[ -z "$repo_dir" ]] || break
-    if [[ -n "${required[$id]+x}" && -n "${evidence[$id:worktree]:-}" ]]; then
-      repo_dir="${evidence[$id:worktree]}"
-    fi
-  done
+need_global_base=0
+if (( ! has_multi_repo )) || [[ "$command" == join ]]; then
+  need_global_base=1
+elif [[ -n "$base_ref" ]]; then
+  if [[ -n "$repo_dir" ]]; then
+    need_global_base=1
+  else
+    for id in "${order[@]}"; do
+      if [[ -n "${required[$id]+x}" && -z "${plan[$id:base]:-}" ]]; then
+        need_global_base=1
+        break
+      fi
+    done
+  fi
 fi
-check_base "${repo_dir:-.}"
+if (( need_global_base )); then
+  if [[ -z "$repo_dir" ]]; then
+    repo_dir="$integration_worktree"
+    if [[ -z "$repo_dir" && -n "$selected" ]]; then
+      if [[ -n "${plan[$selected:repo]:-}" ]]; then
+        repo_dir="${plan[$selected:repo]}"
+      elif [[ -n "${evidence[$selected:worktree]:-}" ]]; then
+        repo_dir="${evidence[$selected:worktree]}"
+      fi
+    fi
+    for id in "${order[@]}"; do
+      [[ -z "$repo_dir" ]] || break
+      if [[ -n "${required[$id]+x}" && -z "${plan[$id:base]:-}" ]]; then
+        if [[ -n "${plan[$id:repo]:-}" ]]; then
+          repo_dir="${plan[$id:repo]}"
+        elif [[ -n "${evidence[$id:worktree]:-}" ]]; then
+          repo_dir="${evidence[$id:worktree]}"
+        fi
+      fi
+    done
+    for id in "${order[@]}"; do
+      [[ -z "$repo_dir" ]] || break
+      if [[ -n "${required[$id]+x}" && -n "${evidence[$id:worktree]:-}" ]]; then
+        repo_dir="${evidence[$id:worktree]}"
+      fi
+    done
+  fi
+  check_base "${repo_dir:-.}"
+fi
 scratch_root="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)" || die_usage "temporary directory is unavailable"
 if git -C "$scratch_root" rev-parse --git-dir >/dev/null 2>&1; then
   die_usage "temporary directory must be outside Git repositories: $scratch_root"
@@ -836,19 +1095,29 @@ fi
 scratch="$(mktemp -d "$scratch_root/quintet-graph.XXXXXXXX")"
 git_output="$scratch/git-output"
 check_streams
-if [[ "$command" == join ]]; then
+if [[ "$command" == ready ]]; then
+  check_ready_contracts
+elif [[ "$command" == join ]]; then
   check_join || finish
 fi
 if (( ${#failures[@]} == 0 )); then
   for id in "${order[@]}"; do
     [[ -n "${valid[$id]+x}" ]] || continue
     check_current_ref "stream $id" "${evidence[$id:worktree]}" "${branches[$id]}" "${heads[$id]}"
+    if [[ -n "${stream_base_repo[$id]:-}" && -n "${stream_base_branch[$id]:-}" ]]; then
+      if ! tip="$(git -C "${stream_base_repo[$id]}" show-ref --verify --hash "refs/heads/${stream_base_branch[$id]}" 2>/dev/null)" ||
+        [[ "$tip" != "${stream_base_sha[$id]}" ]]; then
+        note_fail "stream $id base ref stale: expected ${plan[$id:base]} got ${stream_base_branch[$id]}@${tip:-unknown}"
+      fi
+    fi
   done
   if [[ "$command" == join ]]; then
     check_current_ref integration "$integration_worktree" "$checkout_branch" "$checkout_head"
   fi
-  if ! tip="$(git -C "${repo_dir:-.}" show-ref --verify --hash "refs/heads/$base_branch")" || [[ "$tip" != "$base_sha" ]]; then
-    note_fail "base ref stale: expected $base_ref got $base_branch@${tip:-unknown}"
+  if (( need_global_base )); then
+    if ! tip="$(git -C "${repo_dir:-.}" show-ref --verify --hash "refs/heads/$base_branch")" || [[ "$tip" != "$base_sha" ]]; then
+      note_fail "base ref stale: expected $base_ref got $base_branch@${tip:-unknown}"
+    fi
   fi
 fi
 finish

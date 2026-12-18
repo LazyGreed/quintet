@@ -39,9 +39,10 @@ the [decision records](adr/README.md). Open issues are in
 
 ```text
 quintet-rt (CLI, short-lived)
-  config.py      runtime.json v1: validation, global + project merge, route rule, cwd guard
+  config.py      runtime.json v1: validation, global + project merge, route rule, cwd guard, limits
   policy.py      cwd and linked-worktree guards, host environment, redaction inputs
   state.py       state dir, session store, flock leases, pid + start-time identity tokens
+  quota.py       host-wide flock + SQLite WAL GlobalResourcePool (0 = unlimited)
   events.py      normalized event schema and validation
   supervisor.py  detached per-session process entrypoint; coordinates supervisor_* helpers:
     supervisor_process.py   launch validation, process lookup, owned-child teardown
@@ -49,7 +50,7 @@ quintet-rt (CLI, short-lived)
     supervisor_output.py    harness output capture, redaction, terminal journal publication
     supervisor_cancel.py    cancellation requests and harness shutdown deadlines
     supervisor_recovery.py  recovery of abandoned sessions after harness/lease exit
-  notify.py      Unix socket wakeups for wait and event followers
+  notify.py      Unix socket wakeups for wait, wait-multi, and event followers
   dag.py         task orchestration facade; coordinates dag_* helpers:
     dag_spec.py             task spec validation and dependency ordering
     dag_state.py            task locking, shared checkout checks, status projections
@@ -68,8 +69,10 @@ quintet-rt (CLI, short-lived)
 
 `dispatch` validates, takes leases, writes the session record, and starts a
 supervisor (`python -I -B -c ...` in its own session) that outlives the CLI process.
-`wait` and `events --follow` use a Unix socket to wake on journal updates or
-supervisor exit. Session metadata and the event journal remain on disk. Older
+`wait`, `wait-multi`, and `events --follow` use Unix sockets to wake on journal updates or
+supervisor exit (`wait-multi` multiplexes across multiple project stores in one
+`DefaultSelector` loop; `status-multi` reconciles and summarizes multiple project stores).
+Session metadata and the event journal remain on disk. Older
 sessions without a reachable socket use a timed state recheck.
 
 Task commands advance stages under a per-task lock and reconcile session results
@@ -95,6 +98,15 @@ remain available for recovery after interruption.
   are all null, and its permissions are `role`. Explicit bypass routes the role.
 - Felix is the write role. Other roles receive read-only instructions. The harness
   applies its controls according to the permission binding.
+- Optional `"limits"` block declares 9 non-negative integer knobs (`max_workers`,
+  `max_per_project`, `max_per_account`, `cpu_cap_pct`, `max_memory_mb`,
+  `cooldown_sec`, `timeout_sec`, `max_output_bytes`, `max_stderr_bytes`). Every
+  knob defaults to `0` (`0` = unlimited/disabled; negative values are rejected;
+  project keys merge over global keys). Host-wide admission uses `quota.py`
+  (`GlobalResourcePool`, flock + SQLite WAL at
+  `~/.local/state/quintet/global/quota.sqlite3`) with `acquire`, `release`,
+  `reclaim_stale`, and `status`; zero-valued limits bypass enforcement while
+  retaining active-slot observability.
 
 ### Host execution and guards
 
@@ -281,9 +293,11 @@ From each adapter's `capabilities()` and `tool_restriction()` at the time of wri
   adapter thread after `3*GRACE`. `GRACE` defaults to 5 s
   (`QUINTET_RT_GRACE`). The status is `cancelled`, even when the harness completes
   during the grace period.
-- **Timeout.** `--timeout` (default 3600 s, positive and finite, so `0` is rejected)
-  starts the same sequence with status `timeout`.
-- **Crash.** `status`, `wait`, `result` and `reconcile` detect supervisor loss using
+- **Timeout.** Launch commands (`dispatch`, `resume`, `task`) require a positive,
+  finite `--timeout` (default 3600 s) and start the same sequence with status
+  `timeout`. `wait` and `wait-multi` accept `--timeout 0` (or omitted) for an
+  unlimited wait and reject negative or non-finite values.
+- **Crash.** `status`, `status-multi`, `wait`, `wait-multi`, `result` and `reconcile` detect supervisor loss using
   its PID and start-time token (from `/proc` or `ps`). Automatic termination of an
   orphaned harness group requires a live leader that matches its recorded process
   identity and Linux process-group pidfd support exposed through Python. The runtime
@@ -324,5 +338,5 @@ reported on stdout as `{"status":"blocked","reason":...}`.
 - [Runtime guide](../runtime/README.md)
 - [Runtime security](runtime-security.md)
 - [Runtime compatibility](runtime-compatibility.md)
-- [Architecture decision records](adr/README.md)
+- [Architecture decision records](adr/README.md) ([ADR 0009](adr/0009-multi-project-federation.md))
 - [Glossary](glossary.md)

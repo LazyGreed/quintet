@@ -10,6 +10,18 @@ ACCESS = {"felix": "write", "vera": "read", "iris": "read", "nora": "read"}  # f
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 KEYS = ("harness", "model", "effort", "account", "permissions")
 PERMISSIONS = ("role", "bypass")
+LIMIT_KEYS = (
+    "max_workers",
+    "max_per_project",
+    "max_per_account",
+    "cpu_cap_pct",
+    "max_memory_mb",
+    "cooldown_sec",
+    "timeout_sec",
+    "max_output_bytes",
+    "max_stderr_bytes",
+)
+DEFAULT_LIMITS = {k: 0 for k in LIMIT_KEYS}
 
 
 class ConfigError(ValueError):
@@ -51,11 +63,25 @@ def _binding(obj, where):
             "permissions": permissions}
 
 
+def _limits(obj, where):
+    if not isinstance(obj, dict):
+        raise ConfigError("%s: limits must be an object" % where)
+    extra = sorted(set(obj) - set(LIMIT_KEYS))
+    if extra:
+        raise ConfigError("%s: unknown limit keys %s" % (where, extra))
+    out = {}
+    for k, v in obj.items():
+        if type(v) is not int or v < 0:
+            raise ConfigError("%s.%s: must be a non-negative integer (0 = unlimited), got %r" % (where, k, v))
+        out[k] = v
+    return out
+
+
 def validate(obj, where="config", allow_accounts=True):
     """Validate one runtime.json document; returns a normalized (possibly partial) dict."""
     if not isinstance(obj, dict):
         raise ConfigError("%s: must be an object" % where)
-    extra = sorted(set(obj) - {"version", "main", "agents", "accounts"})
+    extra = sorted(set(obj) - {"version", "main", "agents", "accounts", "limits"})
     if extra:
         raise ConfigError("%s: unknown keys %s" % (where, extra))
     if type(obj.get("version")) is not int or obj["version"] != 1:
@@ -78,6 +104,8 @@ def validate(obj, where="config", allow_accounts=True):
         if not isinstance(accts, list):
             raise ConfigError("%s.accounts must be an array of paths" % where)
         out["accounts"] = [_account_path(a, "%s.accounts[%d]" % (where, i)) for i, a in enumerate(accts)]
+    if "limits" in obj:
+        out["limits"] = _limits(obj["limits"], where + ".limits")
     return out
 
 
@@ -85,6 +113,7 @@ def merge(*parts):
     """Merge validated documents in increasing precedence, per agent. Absent agents default to native."""
     main, agents, accounts = None, {}, []
     has_accounts = False
+    merged_limits, has_limits = dict(DEFAULT_LIMITS), False
     for p in parts:
         main = p.get("main", main)
         agents.update(p.get("agents", {}))
@@ -93,6 +122,9 @@ def merge(*parts):
             for a in p["accounts"]:
                 if a not in accounts:
                     accounts.append(a)
+        if "limits" in p:
+            has_limits = True
+            merged_limits.update(p["limits"])
     if main is None:
         raise ConfigError("a 'main' binding is required in the global or project config")
     full = {r: agents.get(r) or dict(main, model=None, effort=None, account=None, permissions="role")
@@ -100,6 +132,16 @@ def merge(*parts):
     out = {"version": 1, "main": main, "agents": full}
     if has_accounts:
         out["accounts"] = accounts
+    if has_limits:
+        out["limits"] = merged_limits
+    return out
+
+
+def limits(cfg):
+    """Return effective limits dict with all keys defaulted to 0 (unlimited/disabled)."""
+    out = dict(DEFAULT_LIMITS)
+    if cfg and isinstance(cfg.get("limits"), dict):
+        out.update(cfg["limits"])
     return out
 
 

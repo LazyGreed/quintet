@@ -117,6 +117,7 @@ For a runtime-managed task, use `task submit`, event-driven `task run` (or `task
 - For parallel or dependent streams, require actual clean committed `REF` (`branch@sha`), target `BASE`, `VERIFIED_AGAINST` for every direct upstream, ownership checks, and independent read-only Vera review. Bind verdicts and observed checks to the exact revisions. Recheck stale dependencies and verify dependent changes in clean trials. Never attach a verdict without its evidence.
 - For parallel or dependent streams, require current ready and invalidate gates, then a separate combined check and join gate for DAG integration. Bind the combined verdict to `INTEGRATION_REF`, `BASE`, and all `INPUT_REFS`.
 - On a failed or stale gate, keep the original stream ID and recovery ledger, bound attempts, and verify the proposed recovery before advancing. Route edits to the owner, use a separate integration scope for combined recovery, and stop on exhaustion or a documented blocker.
+- For multi-project V2 work (disconnected or connected repos), follow `workflows/v2.md` (`v2-workspace.py`, `v2-contract.py`, `v2-gate.py join-federated`, and `0 = unlimited` across recovery, wait, and runtime limits).
 - On every path, require native approval for target merge, push, deployment, and publication.
 <!-- QUINTET ROUTED WORKFLOW END -->
 
