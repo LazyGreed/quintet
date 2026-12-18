@@ -14,6 +14,7 @@ source "$root/tests/install-e2e/identity.sh"
 source "$root/tests/install-e2e/rollback.sh"
 source "$root/tests/install-e2e/instruction-budget.sh"
 source "$root/tests/install-e2e/routing.sh"
+source "$root/tests/install-e2e/v4-workflow.sh"
 
 setup_install_fixtures
 test_pi_claude_project_install
@@ -32,6 +33,7 @@ test_install_rollback
 test_codex_install_and_workflow_links
 test_instruction_size_limits
 test_codex_agent_rollback
+test_v4_workflow_install
 
 setup_routing_fixtures
 test_runtime_routing

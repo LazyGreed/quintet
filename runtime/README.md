@@ -1,7 +1,7 @@
 # quintet-rt
 
 `quintet-rt` launches routed workers as trusted processes under the operator's
-account and records normalized events. It also provides optional V3 task orchestration
+account and records normalized events. It also provides optional, experimental V3 task orchestration
 for the V2 workflow gates.
 
 > [!CAUTION]

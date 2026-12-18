@@ -83,6 +83,16 @@ observer's report. The runtime verifies its bindings and the checkout snapshot,
 while the observer runs the acceptance checks. Linked worktrees and task records
 remain available for recovery after interruption.
 
+For native coordinator installs (`--workflow v1|v2|v4`, default `v2`), opt-in
+[Workflow v4](../workflows/v4.md) ([ADR 0010](adr/0010-colored-workflow-net-orchestration.md))
+adds a pure-stdlib Colored Workflow Net execution kernel alongside `quota.py` and
+`notify.py`: `skills/verification/scripts/v4-net.py` compiles V2 manifests and runs
+polynomial pre-flight soundness checks, `skills/verification/scripts/v4-ledger.py`
+persists the append-only `flock` JSONL marking journal and crash replay, and
+`skills/verification/scripts/v4-driver.py` executes transitions with early-cutoff
+contract invalidation, `0 = unlimited` permit semantics, `notify.py wait-multi`
+re-attachment, and two-phase federated Saga landing.
+
 ### Configuration
 
 `runtime.json` version 1 binds `main` and optionally `felix`, `vera`, `iris` and
@@ -338,5 +348,6 @@ reported on stdout as `{"status":"blocked","reason":...}`.
 - [Runtime guide](../runtime/README.md)
 - [Runtime security](runtime-security.md)
 - [Runtime compatibility](runtime-compatibility.md)
-- [Architecture decision records](adr/README.md) ([ADR 0009](adr/0009-multi-project-federation.md))
+- [Architecture decision records](adr/README.md) ([ADR 0009](adr/0009-multi-project-federation.md), [ADR 0010](adr/0010-colored-workflow-net-orchestration.md))
+- [Workflow v4 instructions](../workflows/v4.md)
 - [Glossary](glossary.md)

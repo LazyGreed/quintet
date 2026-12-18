@@ -44,7 +44,7 @@ In a terminal, use the arrow keys and Enter or Space to select the harness,
 scope and workflow. Installer revision `2826937` includes Codex alongside Pi,
 Claude Code and Antigravity CLI. Review the choices before the installer writes.
 
-For scripts, pass flags. Omitting `--workflow` selects `v2`.
+For scripts, pass flags (`--workflow v1|v2|v4`). Omitting `--workflow` selects `v2`.
 
 ```sh
 ./install.sh --harness pi --scope global --workflow v1
@@ -60,7 +60,7 @@ For scripts, pass flags. Omitting `--workflow` selects `v2`.
 | `--harness pi,claude,antigravity,codex` | Install any comma-separated subset. |
 | `--scope global` | Apply across projects. |
 | `--scope project --target PATH` | Apply to one project. `--target` defaults to `.`. Git subdirectories and linked checkouts resolve to the primary checkout. |
-| `--workflow v1` or `--workflow v2` | Select the workflow. Default `v2`. |
+| `--workflow v1`, `v2`, or `v4` | Select the workflow (`--workflow v1\|v2\|v4`). Default `v2`. `v4` (experimental) installs [Workflow v4](../workflows/v4.md) with the Colored Workflow Net execution kernel (`v4-net.py`, `v4-ledger.py`, `v4-driver.py`; [ADR 0010](adr/0010-colored-workflow-net-orchestration.md)). |
 | `--with-web` / `--no-web` | Add (default) or omit web tool grants in worker profiles. |
 | `--dry-run` | Print the planned writes without writing files. |
 | `--refresh-personality` | Update the personality in existing coordinator instructions. |
@@ -137,7 +137,7 @@ writes `PROJECT/CLAUDE.md` and the same worker profiles and skills under
 
 ## Antigravity CLI
 
-Both workflows install the global `quintet` plugin at
+All workflows install the global `quintet` plugin at
 `~/.gemini/config/plugins/quintet`. A project install uses `PROJECT/.agents`.
 The coordinator loads through `rules/AGENTS.md`.
 

@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""Unit tests for skills/verification/scripts/v4-ledger.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+def _locate_ledger_script() -> Path:
+    repo_candidate = Path(__file__).resolve().parent.parent / "skills" / "verification" / "scripts" / "v4-ledger.py"
+    if repo_candidate.is_file():
+        return repo_candidate
+    local_candidate = Path(__file__).resolve().parent / "v4-ledger.py"
+    if local_candidate.is_file():
+        return local_candidate
+    raise FileNotFoundError(f"v4-ledger.py not found at {repo_candidate} or {local_candidate}")
+
+
+SCRIPT_PATH = _locate_ledger_script()
+
+_SPEC = importlib.util.spec_from_file_location("v4_ledger", SCRIPT_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+v4_ledger = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(v4_ledger)
+
+
+def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", str(SCRIPT_PATH), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+class TestV4Ledger(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.state_dir = self.root / "state"
+        self.net_path = self.root / "net.json"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write_net(self, spec: dict) -> Path:
+        self.net_path.write_text(json.dumps(spec), encoding="utf-8")
+        return self.net_path
+
+    def test_status_uninitialized_does_not_create_files(self) -> None:
+        missing_dir = self.root / "never_created"
+        proc = _run_cli("status", "--state-dir", str(missing_dir))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), {"initialized": False})
+        self.assertFalse(missing_dir.exists())
+
+    def test_init_creates_0600_files_and_fail_closed_reinit(self) -> None:
+        self._write_net(
+            {
+                "project": "backend",
+                "tokens": ["P_pending:api", "P_permit:global", "P_lock:backend:src/a.py"],
+                "streams": ["api"],
+            }
+        )
+        proc = _run_cli("init", "--state-dir", str(self.state_dir), "--net", str(self.net_path))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        init_evt = json.loads(proc.stdout)
+        self.assertEqual(init_evt["seq"], 1)
+        self.assertEqual(init_evt["tx"], "T_init")
+
+        events_path = self.state_dir / "net-events.jsonl"
+        marking_path = self.state_dir / "net-marking.json"
+        self.assertTrue(events_path.is_file())
+        self.assertTrue(marking_path.is_file())
+        self.assertEqual(stat.S_IMODE(events_path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(marking_path.stat().st_mode), 0o600)
+
+        # Fail-closed without --force
+        proc_dup = _run_cli("init", "--state-dir", str(self.state_dir), "--net", str(self.net_path))
+        self.assertEqual(proc_dup.returncode, 1)
+        self.assertIn("already initialized", proc_dup.stderr)
+
+        # Allowed with --force
+        proc_force = _run_cli(
+            "init", "--state-dir", str(self.state_dir), "--net", str(self.net_path), "--force"
+        )
+        self.assertEqual(proc_force.returncode, 0, proc_force.stderr)
+
+    def test_valid_append_token_conservation_and_metadata(self) -> None:
+        self._write_net(
+            {
+                "tokens": ["P_pending:api", "P_permit:global", "P_lock:backend:src/a.py"],
+                "streams": ["api"],
+            }
+        )
+        ledger = v4_ledger.NetLedger(self.state_dir)
+        ledger.init(self.net_path)
+
+        evt = ledger.append(
+            tx="T_claim",
+            stream="api",
+            project="backend",
+            consumed=["P_pending:api", "P_permit:global", "P_lock:backend:src/a.py"],
+            produced=["P_active:api"],
+            meta={"attempt": 1, "pid": os.getpid(), "base_sha": "abc1234"},
+        )
+        self.assertEqual(evt["seq"], 2)
+        marking = ledger.status()
+        self.assertEqual(marking["seq"], 2)
+        self.assertEqual(marking["tokens"], ["P_active:api"])
+        self.assertEqual(marking["streams"]["api"]["attempt"], 1)
+        self.assertEqual(marking["streams"]["api"]["base_sha"], "abc1234")
+
+        evt3 = ledger.append(
+            tx="T_commit",
+            stream="api",
+            project="backend",
+            consumed=["P_active:api"],
+            produced=["P_saga_commit:api", "P_permit:global", "P_lock:backend:src/a.py"],
+            meta={"verdict": "pass", "landed_sha": "def5678", "pid": None},
+        )
+        self.assertEqual(evt3["seq"], 3)
+        marking = ledger.status()
+        self.assertEqual(
+            marking["tokens"],
+            sorted(["P_saga_commit:api", "P_permit:global", "P_lock:backend:src/a.py"]),
+        )
+        self.assertEqual(marking["streams"]["api"]["verdict"], "pass")
+        self.assertEqual(marking["streams"]["api"]["landed_sha"], "def5678")
+        self.assertEqual(marking["streams"]["api"]["held_tokens"], [])
+
+    def test_fail_closed_double_consume_and_missing_token(self) -> None:
+        self._write_net({"tokens": ["P_pending:api", "P_permit:global"]})
+        ledger = v4_ledger.NetLedger(self.state_dir)
+        ledger.init(self.net_path)
+
+        # Missing token rejected via CLI with exit 1
+        proc_missing = _run_cli(
+            "append",
+            "--state-dir",
+            str(self.state_dir),
+            "--tx",
+            "T_claim",
+            "--stream",
+            "api",
+            "--consumed",
+            "P_pending:api,P_lock:backend:missing.py",
+            "--produced",
+            "P_active:api",
+        )
+        self.assertEqual(proc_missing.returncode, 1)
+        self.assertIn("missing token", proc_missing.stderr)
+        self.assertEqual(ledger.status()["seq"], 1)
+
+        # Double-consume of single token in same transition rejected
+        proc_double = _run_cli(
+            "append",
+            "--state-dir",
+            str(self.state_dir),
+            "--tx",
+            "T_claim",
+            "--stream",
+            "api",
+            "--consumed",
+            "P_permit:global,P_permit:global",
+            "--produced",
+            "P_active:api",
+        )
+        self.assertEqual(proc_double.returncode, 1)
+        self.assertEqual(ledger.status()["seq"], 1)
+
+        # Consume once succeeds, second consume fails
+        ledger.append(
+            tx="T_claim",
+            stream="api",
+            consumed=["P_pending:api", "P_permit:global"],
+            produced=["P_active:api"],
+        )
+        with self.assertRaises(v4_ledger.TokenConservationError):
+            ledger.append(
+                tx="T_claim_again",
+                stream="api",
+                consumed=["P_permit:global"],
+                produced=["P_active:api"],
+            )
+        self.assertEqual(ledger.status()["seq"], 2)
+
+    def test_unlimited_capacity_bypass_no_block_no_leak(self) -> None:
+        self._write_net(
+            {
+                "tokens": ["P_pending:s1", "P_pending:s2"],
+                "capacities": {"P_permit:global": 0},
+            }
+        )
+        ledger = v4_ledger.NetLedger(self.state_dir)
+        ledger.init(self.net_path)
+
+        marking = ledger.status()
+        self.assertEqual(marking["unlimited_places"], ["P_permit:global"])
+        self.assertNotIn("P_permit:global", marking["tokens"])
+
+        # Multiple streams consume unlimited permit without blocking
+        ledger.append(
+            tx="T_start",
+            stream="s1",
+            consumed=["P_pending:s1", "P_permit:global"],
+            produced=["P_active:s1"],
+        )
+        ledger.append(
+            tx="T_start",
+            stream="s2",
+            consumed=["P_pending:s2", "P_permit:global"],
+            produced=["P_active:s2"],
+        )
+        # Releasing unlimited permit does not leak into tokens list
+        ledger.append(
+            tx="T_done",
+            stream="s1",
+            consumed=["P_active:s1"],
+            produced=["P_saga_commit:s1", "P_permit:global"],
+        )
+        marking = ledger.status()
+        self.assertNotIn("P_permit:global", marking["tokens"])
+        self.assertEqual(marking["tokens"], sorted(["P_active:s2", "P_saga_commit:s1"]))
+
+        # Negative and boolean capacities rejected per ADR 0010
+        bad_net = self.root / "bad_net.json"
+        bad_net.write_text(json.dumps({"capacities": {"P_permit:global": -1}}), encoding="utf-8")
+        with self.assertRaises(v4_ledger.LedgerError):
+            v4_ledger.NetLedger(self.root / "bad_state1").init(bad_net)
+
+        bad_net.write_text(json.dumps({"capacities": {"P_permit:global": True}}), encoding="utf-8")
+        with self.assertRaises(v4_ledger.LedgerError):
+            v4_ledger.NetLedger(self.root / "bad_state2").init(bad_net)
+
+    def test_deterministic_replay_recovers_deleted_and_corrupted_marking(self) -> None:
+        self._write_net(
+            {
+                "tokens": ["P_pending:api", "P_permit:global", "P_contract:proto->api"],
+                "streams": ["api"],
+            }
+        )
+        ledger = v4_ledger.NetLedger(self.state_dir)
+        ledger.init(self.net_path)
+        ledger.append(
+            tx="T_start",
+            stream="api",
+            consumed=["P_pending:api", "P_permit:global", "P_contract:proto->api"],
+            produced=["P_active:api"],
+            meta={"attempt": 1, "digests": {"spec": "sha256:aaa"}},
+        )
+        expected = ledger.status()
+
+        # Case 1: Delete net-marking.json
+        marking_path = self.state_dir / "net-marking.json"
+        marking_path.unlink()
+        self.assertEqual(ledger.status(), {"initialized": False})
+
+        rebuilt = ledger.replay()
+        self.assertEqual(rebuilt, expected)
+        self.assertEqual(stat.S_IMODE(marking_path.stat().st_mode), 0o600)
+
+        # Case 2: Corrupt net-marking.json
+        marking_path.write_text("{corrupted json", encoding="utf-8")
+        proc = _run_cli("replay", "--state-dir", str(self.state_dir))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), expected)
+
+        # Case 3: Tampered journal fails integrity verification
+        events_path = self.state_dir / "net-events.jsonl"
+        tampered = events_path.read_text(encoding="utf-8").replace("T_start", "T_tampered")
+        events_path.write_text(tampered, encoding="utf-8")
+        proc_bad = _run_cli("replay", "--state-dir", str(self.state_dir))
+        self.assertEqual(proc_bad.returncode, 1)
+        self.assertIn("hash mismatch", proc_bad.stderr)
+
+    def test_replay_reclaim_dead_pids(self) -> None:
+        self._write_net(
+            {
+                "tokens": [
+                    "P_pending:api",
+                    "P_pending:web",
+                    "P_permit:global",
+                    "P_permit:global",
+                    "P_lock:backend:src/a.py",
+                    "P_lock:frontend:src/b.ts",
+                ],
+                "streams": ["api", "web"],
+            }
+        )
+        ledger = v4_ledger.NetLedger(self.state_dir)
+        ledger.init(self.net_path)
+
+        # Spawn and wait for a short-lived subprocess to obtain a guaranteed-dead PID
+        exited = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_pid = exited.pid
+        exited.wait(timeout=5)
+
+        ledger.append(
+            tx="T_start",
+            stream="api",
+            consumed=["P_pending:api", "P_permit:global", "P_lock:backend:src/a.py"],
+            produced=["P_active:api"],
+            meta={"attempt": 1, "pid": dead_pid},
+        )
+        ledger.append(
+            tx="T_start",
+            stream="web",
+            consumed=["P_pending:web", "P_permit:global", "P_lock:frontend:src/b.ts"],
+            produced=["P_active:web"],
+            meta={"attempt": 1, "pid": os.getpid()},
+        )
+
+        proc = _run_cli("replay", "--state-dir", str(self.state_dir), "--reclaim-dead-pids")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rebuilt = json.loads(proc.stdout)
+
+        self.assertEqual(rebuilt["seq"], 4)
+        self.assertEqual(
+            rebuilt["tokens"],
+            sorted(["P_recovering:api", "P_active:web", "P_permit:global", "P_lock:backend:src/a.py"]),
+        )
+        self.assertIsNone(rebuilt["streams"]["api"]["pid"])
+        self.assertEqual(rebuilt["streams"]["api"]["reclaimed_pid"], dead_pid)
+        self.assertEqual(rebuilt["streams"]["api"]["held_tokens"], [])
+        # Live PID stream untouched
+        self.assertEqual(rebuilt["streams"]["web"]["pid"], os.getpid())
+        self.assertEqual(
+            rebuilt["streams"]["web"]["held_tokens"],
+            sorted(["P_permit:global", "P_lock:frontend:src/b.ts"]),
+        )
+
+        # Journal contains T_reclaim event at seq=4 and replays cleanly again
+        lines = (self.state_dir / "net-events.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(json.loads(lines[3])["tx"], "T_reclaim")
+        self.assertEqual(ledger.replay(reclaim_dead_pids=True), rebuilt)
+
+    def test_concurrent_multiprocess_flock_appends_no_lost_events(self) -> None:
+        worker_count = 6
+        per_worker = 5
+        total_appends = worker_count * per_worker
+
+        init_tokens = [f"P_pending:w{w}_{i}" for w in range(worker_count) for i in range(per_worker)]
+        self._write_net({"tokens": init_tokens, "unlimited_places": ["P_permit:global"]})
+        ledger = v4_ledger.NetLedger(self.state_dir)
+        ledger.init(self.net_path)
+
+        worker_code = """
+import subprocess, sys
+script, state_dir, worker_id, count = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+for i in range(count):
+    tok_in = f"P_pending:w{worker_id}_{i}"
+    tok_out = f"P_done:w{worker_id}_{i}"
+    p = subprocess.run(
+        [
+            sys.executable, "-B", script, "append",
+            "--state-dir", state_dir,
+            "--tx", "T_step",
+            "--stream", f"w{worker_id}",
+            "--consumed", f"{tok_in},P_permit:global",
+            "--produced", tok_out,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if p.returncode != 0:
+        sys.stderr.write(p.stderr)
+        sys.exit(p.returncode)
+"""
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", worker_code, str(SCRIPT_PATH), str(self.state_dir), str(w), str(per_worker)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for w in range(worker_count)
+        ]
+        for proc in procs:
+            _, stderr = proc.communicate(timeout=30)
+            self.assertEqual(proc.returncode, 0, stderr)
+
+        # Verify zero lost events and valid monotonic seq/hash chain
+        rebuilt = ledger.replay()
+        self.assertEqual(rebuilt["seq"], 1 + total_appends)
+        expected_tokens = sorted(
+            f"P_done:w{w}_{i}" for w in range(worker_count) for i in range(per_worker)
+        )
+        self.assertEqual(rebuilt["tokens"], expected_tokens)
+
+
+if __name__ == "__main__":
+    unittest.main()

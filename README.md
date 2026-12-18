@@ -37,7 +37,7 @@ cd quintet
 
 Choose harness, scope and workflow (`v2` is the default) in the terminal UI. For scripts,
 pass `--harness pi|claude|antigravity|codex`, `--scope global|project` and
-`--workflow v1|v2`, and add `--dry-run` to preview. Restart the harness afterward. Pi
+`--workflow v1|v2|v4`, and add `--dry-run` to preview. Restart the harness afterward. Pi
 needs Pi 1.1.0 or later, Python 3 and two pinned packages. Options, paths, Pi
 prerequisites and rollback are in [Install Quintet](docs/install.md). Name, project
 identity, and the optional private profile are in
@@ -97,10 +97,11 @@ your explicit approval.*
 | Routine single stream | Either | Felix implements. Review is by risk. |
 | Coordinator-sequenced work | [V1](workflows/v1.md) | The native coordinator sequences named handoffs and checks actual diffs. |
 | Adaptive verification (default) | [V2](workflows/v2.md) | The native coordinator uses a single-stream fast path, whole-plan gates for independent streams, or dependency gates and scoped recovery as needed. Supports disconnected and connected multi-project repos ([ADR 0009](docs/adr/0009-multi-project-federation.md)). |
-| Runtime-managed tasks (optional) | [V3](runtime/README.md#v3-task-orchestration) | `quintet-rt task` advances stages and runs V2 gates. The coordinator launches any native roles and attaches their evidence. |
+| Runtime-managed tasks (experimental) | [V3](runtime/README.md#v3-task-orchestration) | Experimental: `quintet-rt task` advances stages and runs V2 gates. The coordinator launches any native roles and attaches their evidence. |
+| Colored Workflow Net (experimental) | [V4](workflows/v4.md) | Experimental: compiles V2 stream manifests into a Colored Workflow Net with polynomial pre-flight soundness (`v4-net.py`), an append-only marking ledger (`v4-ledger.py`), early-cutoff contract invalidation, and federated Saga landing (`v4-driver.py`; [ADR 0010](docs/adr/0010-colored-workflow-net-orchestration.md)). |
 
-The installer accepts `--workflow v1` or `--workflow v2`. V3 is available through
-`--with-runtime` or a routed install. All three workflows place linked checkouts
+The installer accepts `--workflow v1|v2|v4` (`v2` is the default; `v4` is experimental). V3 (experimental) is available through
+`--with-runtime` or a routed install. All workflows place linked checkouts
 under `<primary-project>/.wt/<task-id>/`. See [Checkout placement](docs/workflow.md#checkout-placement)
 and [Model guide](docs/model-guide.md).
 

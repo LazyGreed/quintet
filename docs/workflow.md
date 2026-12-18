@@ -1,6 +1,6 @@
 # Workflow
 
-Quintet installs two native coordinator workflows, V1 and V2.
+Quintet installs three native coordinator workflows: V1, V2 (default), and V4 (opt-in).
 
 > [!NOTE]
 > **TL;DR**
@@ -8,6 +8,10 @@ Quintet installs two native coordinator workflows, V1 and V2.
 > - V1 sequences named handoffs in the native coordinator.
 > - V2 (the default) adapts from a single-stream fast path to whole-plan or dependency
 >   gates, with revision-bound verification and per-scope recovery.
+> - V4 (opt-in) compiles V2 manifests into a Colored Workflow Net execution kernel
+>   (`v4-net.py`, `v4-ledger.py`, `v4-driver.py`) with polynomial soundness checks,
+>   early-cutoff contract tokens, and federated Saga landing
+>   (ADR 0010, `docs/adr/0010-colored-workflow-net-orchestration.md`).
 > - Live workflow comparisons and validation of V2 retry defaults are `NOT RUN`.
 >   See the [README status section](../README.md#status).
 
@@ -29,6 +33,7 @@ Terms used here:
   - [Ready, invalidate and join](workflow.md#ready-invalidate-and-join)
 - [Blockers and recovery](workflow.md#blockers-and-recovery)
   - [v2 recovery](workflow.md#v2-recovery)
+- [v4 Colored Workflow Net](workflow.md#v4-colored-workflow-net)
 - [Specialized skills](workflow.md#specialized-skills)
 - [v2 evaluation](workflow.md#v2-evaluation)
 - [Harness notes](workflow.md#harness-notes)
@@ -37,16 +42,16 @@ Terms used here:
 
 ## Select a workflow
 
-Use the installer's **Workflow** selector or pass `--workflow v1` or `--workflow v2`.
+Use the installer's **Workflow** selector or pass `--workflow v1|v2|v4`.
 The installer defaults to `v2`. Rerun it at the same scope and restart the harness to
 switch. Each managed block contains the shared contract, one workflow and the
 coordinator personality.
 
-| | `v1` | `v2` |
-| --- | --- | --- |
-| Coordination | The coordinator schedules dependent work by hand once a handoff is available. | A fast path for one isolated writer, whole-plan gates for independent streams and a full directed acyclic graph (DAG) for dependent streams. |
-| Recovery | A retry cap. | A SQLite ledger with per-scope limits, created on the first failure that needs recovery. |
-| Definition | [v1 instructions](../workflows/v1.md) | [v2 instructions](../workflows/v2.md) |
+| | `v1` | `v2` (default) | `v4` (experimental) |
+| --- | --- | --- | --- |
+| Coordination | The coordinator schedules dependent work by hand once a handoff is available. | A fast path for one isolated writer, whole-plan gates for independent streams and a full directed acyclic graph (DAG) for dependent streams. | Compiles the V2 manifest into a Colored Workflow Net (`v4-net.py`, `v4-driver.py`) with polynomial pre-flight checks, early-cutoff contract invalidation, and two-phase federated Saga landing. |
+| Recovery | A retry cap. | A SQLite ledger with per-scope limits, created on the first failure that needs recovery. | Append-only `flock` JSONL marking ledger (`v4-ledger.py`) with crash replay, orphan lock/permit reclamation, and `0 = unlimited` semantics. |
+| Definition | [v1 instructions](../workflows/v1.md) | [v2 instructions](../workflows/v2.md) | [v4 instructions](../workflows/v4.md) (ADR 0010) |
 
 For each harness, the project workflow takes precedence over the global workflow when
 both are loaded.
@@ -69,7 +74,7 @@ both are loaded.
 
 When working directly in Quintet with no project installation, the root
 [AGENTS.md](../AGENTS.md) points to the default [v2 workflow](../workflows/v2.md). The
-coordinator puts `WORKFLOW: v1` or `WORKFLOW: v2` in workstream briefs so Felix and Vera
+coordinator puts `WORKFLOW: v1`, `WORKFLOW: v2`, or `WORKFLOW: v4` in workstream briefs so Felix and Vera
 use the task's evidence rules even if both scopes are loaded.
 
 ## Task flow
@@ -83,7 +88,7 @@ use the task's evidence rules even if both scopes are loaded.
 5. Report `DONE`, `PARTIAL` or `BLOCKED` with observed results. Mark unrun checks
    `NOT RUN`.
 
-Both workflows use risk-based review for routine single-stream work. For parallel work:
+All native workflows use risk-based review for routine single-stream work. For parallel work:
 
 - Give each writer exclusive ownership and an isolated native checkout.
 - Assign shared and planned files, including lockfiles and generated outputs, to one
@@ -99,7 +104,7 @@ Both workflows use risk-based review for routine single-stream work. For paralle
 
 ## Checkout placement
 
-The coordinator prepares native V1 and V2 checkouts. V3 uses the same layout
+The coordinator prepares native V1, V2, and V4 checkouts. V3 uses the same layout
 under the target repository's primary checkout:
 
 | Checkout | Path relative to the primary checkout |
@@ -133,7 +138,7 @@ creation. An operator may authorize an external `create --root DIR` outside
 existing checkouts. Git scratch indexes, plans and evidence can use temporary
 storage outside worker checkouts.
 
-For native V1 and V2, remove a completed checkout only after its workers and
+For native V1, V2, and V4, remove a completed checkout only after its workers and
 verification have finished, the clean checkout still matches its pinned ref, and
 the landed or authorized integration contains that tip. Run
 `git -C "$checkout" ls-files --others` without exclusion flags to check for
@@ -363,6 +368,24 @@ coordinator and verifier substantiate evidence, scope identity, comparability an
 claims. Continue to require independent review and applicable ownership, `ready`,
 `invalidate` and `join` gates. See the [v2 workflow](../workflows/v2.md#recovery).
 
+## v4 Colored Workflow Net
+
+Workflow v4 (experimental; `--workflow v4`, defined in [v4 instructions](../workflows/v4.md) and
+ADR 0010, `docs/adr/0010-colored-workflow-net-orchestration.md`) compiles the standard V2
+stream manifest, `workspaces.json`, and `quota.py` limits into a Colored Workflow Net
+execution kernel with zero extra manifest authoring tax:
+
+- `skills/verification/scripts/v4-net.py`: compiles the net and runs four polynomial
+  pre-flight checks (dependency acyclicity, canonical lock-order deadlock-freedom,
+  permit-pool starvation, and sink reachability with `0 = unlimited` bypass).
+- `skills/verification/scripts/v4-ledger.py`: maintains the append-only `flock` JSONL
+  marking journal (`0o600`), materializes marking snapshots, and replays state after
+  coordinator crash or compaction.
+- `skills/verification/scripts/v4-driver.py`: drives net transitions (`T_spawn`,
+  `T_verify`, `T_accept`, `T_early_cutoff`, `T_invalidate`, `T_recover`, `T_halt`,
+  `T_preflight_all`, `T_land`, `T_compensate`) with Salsa-style early-cutoff contract
+  tokens and reverse-topological Saga compensation.
+
 ## Specialized skills
 
 [Alien Science Ideation](../skills/alien-science-ideation/SKILL.md) requires an explicit
@@ -417,4 +440,4 @@ the Quintet source repository. The benchmark script is `tests/live-graph.py`.
 - [Peer messaging by harness](peer-messaging.md)
 - [Read-only verification](read-only-verification.md)
 - [Installation (README)](../README.md#install)
-- [v1 instructions](../workflows/v1.md) and [v2 instructions](../workflows/v2.md)
+- [v1 instructions](../workflows/v1.md), [v2 instructions](../workflows/v2.md), and [v4 instructions](../workflows/v4.md) (ADR 0010)

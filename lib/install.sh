@@ -40,7 +40,7 @@ usage() {
 Usage: ./install.sh                       # interactive Pi/Claude Code/Antigravity CLI TUI
        ./install.sh --tui                 # force interactive TUI
        ./install.sh --harness pi|claude|antigravity|codex --scope global|project
-                    [--workflow v1|v2] [--target PROJECT_DIR] [--with-web|--no-web]
+                    [--workflow v1|v2|v4] [--target PROJECT_DIR] [--with-web|--no-web]
                     [--dry-run] [--no-tui]
                     [--coordinator H] [--felix H] [--vera H] [--iris H] [--nora H]
                     [--model ROLE=MODEL] [--effort ROLE=LEVEL] [--account ROLE=DIR]
@@ -49,7 +49,7 @@ Usage: ./install.sh                       # interactive Pi/Claude Code/Antigravi
                     --refresh-personality [--migrate-personality] [--dry-run]
 
 Use arrows and Enter/Space to configure the TUI; preview before installing.
-Workflow: v1 sequences coordinator handoffs; v2 (default) uses revision-bound review.
+Workflow: v1 sequences coordinator handoffs; v2 (default) uses revision-bound review; v4 uses the Colored Workflow Net kernel.
 Main-agent personality: PERSONALITY.md beside this repository's AGENTS.md.
 A full project install creates PROJECT/PERSONALITY.md when absent.
 --refresh-personality updates the personality in installed coordinator instructions.
@@ -136,8 +136,8 @@ while (($#)); do
     --workflow)
       [[ $# -ge 2 ]] || { usage >&2; exit 2; }
       case "$2" in
-        v1|v2) workflow="$2" ;;
-        *) printf 'Invalid workflow: %s (expected v1 or v2)\n' "$2" >&2; exit 2 ;;
+        v1|v2|v4) workflow="$2" ;;
+        *) printf 'Invalid workflow: %s (expected v1, v2, or v4)\n' "$2" >&2; exit 2 ;;
       esac
       explicit_args=1; shift 2 ;;
     --target) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; target="$2"; explicit_args=1; shift 2 ;;
@@ -1230,7 +1230,7 @@ install_skills() {
     done < <(find "$source_dir/skills/$skill" -type f -print0 | sort -z)
   done
   # Keep workflow and harness references with the installed checkers.
-  for rel in workflows/v1.md workflows/v2.md docs/read-only-verification.md docs/peer-messaging.md; do
+  for rel in workflows/v1.md workflows/v2.md workflows/v4.md docs/read-only-verification.md docs/peer-messaging.md; do
     put "$source_dir/$rel" "$references/${rel##*/}" || return 1
   done
   put_relinked_markdown "$source_dir/docs/workflow.md" "$references/workflow.md" \
