@@ -495,6 +495,108 @@ for i in range(count):
                 produced=["P_active:s1"],
             )
 
+    def test_run_locked_transaction_atomic_commit_and_on_persist_rollback(self) -> None:
+        self._write_net({"tokens": ["P_pending:s1", "P_permit:global"], "streams": ["s1"]})
+        ledger = v4_ledger.NetLedger(self.state_dir)
+        ledger.init(self.net_path)
+
+        before_events = (self.state_dir / "net-events.jsonl").read_text(encoding="utf-8")
+        before_status = ledger.status()
+
+        # 1. If on_persist fails, journal is truncated back and marking is untouched
+        def _txn_fail(ctx: v4_ledger.TransactionContext) -> str:
+            ctx.emit(
+                tx="T_spawn",
+                stream="s1",
+                consumed=["P_pending:s1", "P_permit:global"],
+                produced=["P_active:s1"],
+            )
+            return "will-fail"
+
+        def _persist_boom(_m: dict, _evts: list, _res: str) -> None:
+            raise OSError("simulated persist failure")
+
+        with self.assertRaises(OSError):
+            ledger.run_locked_transaction(_txn_fail, on_persist=_persist_boom)
+
+        self.assertEqual((self.state_dir / "net-events.jsonl").read_text(encoding="utf-8"), before_events)
+        self.assertEqual(ledger.status(), before_status)
+        self.assertEqual(ledger.replay(), before_status)
+
+        # 2. Successful multi-event locked transaction commits atomically
+        def _txn_ok(ctx: v4_ledger.TransactionContext) -> str:
+            ctx.emit(
+                tx="T_spawn",
+                stream="s1",
+                consumed=["P_pending:s1", "P_permit:global"],
+                produced=["P_active:s1"],
+            )
+            ctx.emit(
+                tx="T_verify",
+                stream="s1",
+                consumed=["P_active:s1"],
+                produced=["P_verifying:s1"],
+            )
+            return "done"
+
+        emitted, res = ledger.run_locked_transaction(_txn_ok)
+        self.assertEqual(res, "done")
+        self.assertEqual([e["tx"] for e in emitted], ["T_spawn", "T_verify"])
+        self.assertEqual(ledger.status()["seq"], 3)
+        self.assertIn("P_verifying:s1", ledger.status()["tokens"])
+        self.assertEqual(ledger.replay(), ledger.status())
+
+    def test_typed_failure_classes_validation_and_recovery_hints(self) -> None:
+        self.assertEqual(
+            v4_ledger.VALID_FAILURE_CLASSES,
+            ("ownership", "test_fail", "contract_drift", "merge_conflict", "flake", "unknown"),
+        )
+        self._write_net({"tokens": ["P_active:s1"], "streams": ["s1"]})
+        ledger = v4_ledger.NetLedger(self.state_dir)
+        ledger.init(self.net_path)
+
+        # Invalid failure_class fails closed without mutating journal/marking
+        before_events = (self.state_dir / "net-events.jsonl").read_text(encoding="utf-8")
+        with self.assertRaises(v4_ledger.LedgerError) as ctx:
+            ledger.append(
+                tx="T_fail",
+                stream="s1",
+                consumed=["P_active:s1"],
+                produced=["P_recovering:s1"],
+                meta={"failure_class": "bogus_class", "error_hash": "eh1"},
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertEqual((self.state_dir / "net-events.jsonl").read_text(encoding="utf-8"), before_events)
+
+        # Valid failure_class populates failure_class, error_hash, and recovery_hint across replay
+        ledger.append(
+            tx="T_fail",
+            stream="s1",
+            consumed=["P_active:s1"],
+            produced=["P_recovering:s1"],
+            meta={"failure_class": "ownership", "error_hash": "eh_own", "last_failure": "edited outside scope"},
+        )
+        status = ledger.status()
+        s1 = status["streams"]["s1"]
+        self.assertEqual(s1["failure_class"], "ownership")
+        self.assertEqual(s1["error_hash"], "eh_own")
+        self.assertEqual(s1["recovery_hint"], v4_ledger.recovery_hint_for("ownership"))
+        self.assertEqual(s1["last_failure"], "edited outside scope")
+        self.assertEqual(ledger.replay(), status)
+
+        # Clearing failure_class=None clears recovery_hint too
+        ledger.append(
+            tx="T_accept",
+            stream="s1",
+            consumed=["P_recovering:s1"],
+            produced=["P_ready_to_land:s1"],
+            meta={"failure_class": None, "error_hash": None, "last_failure": None},
+        )
+        cleared = ledger.status()["streams"]["s1"]
+        self.assertIsNone(cleared["failure_class"])
+        self.assertIsNone(cleared["recovery_hint"])
+        self.assertIsNone(cleared["error_hash"])
+
 
 if __name__ == "__main__":
     unittest.main()

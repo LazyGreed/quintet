@@ -91,12 +91,25 @@ class V2ContractTests(unittest.TestCase):
         self.assertEqual(data["exported_files"], ["proto/order.proto", "proto/user.proto"])
         self.assertEqual(data["exports"], ["proto/*.proto"])
 
-        # Independent manual sha256 verification.
-        h = hashlib.sha256()
+        # Independent manual sha256 verification (default semantic normalization for .proto).
+        h_sem = hashlib.sha256()
+        for rel, norm in (
+            ("proto/order.proto", b'syntax="proto3";message Order{}'),
+            ("proto/user.proto", b'syntax="proto3";message User{}'),
+        ):
+            h_sem.update(rel.encode() + b"\0" + b"100644" + b"\0" + norm + b"\0")
+        self.assertEqual(digest1, h_sem.hexdigest())
+
+        # --raw-bytes hashes exact raw bytes verbatim.
+        p_raw = _run_cli("digest", "--worktree", str(self.wt), "--export", "proto/*.proto", "--raw-bytes")
+        self.assertEqual(p_raw.returncode, 0, p_raw.stderr)
+        raw_digest = p_raw.stdout.strip().split(" ", 1)[1]
+        h_raw = hashlib.sha256()
         for rel in ("proto/order.proto", "proto/user.proto"):
             content = (self.wt / rel).read_bytes()
-            h.update(rel.encode() + b"\0" + b"100644" + b"\0" + content + b"\0")
-        self.assertEqual(digest1, h.hexdigest())
+            h_raw.update(rel.encode() + b"\0" + b"100644" + b"\0" + content + b"\0")
+        self.assertEqual(raw_digest, h_raw.hexdigest())
+        self.assertNotEqual(digest1, raw_digest)
 
         # Repeated run produces identical digest.
         p3 = _run_cli("digest", "--worktree", str(self.wt), "--export", "proto/*.proto")
@@ -334,6 +347,247 @@ class V2ContractTests(unittest.TestCase):
             env_override={"GIT_DIR": "/nonexistent/git/dir", "GIT_WORK_TREE": "/nonexistent"},
         )
         self.assertEqual(p.returncode, 0, p.stderr)
+
+    def _digest(self, export_glob: str, *extra: str) -> str:
+        p = _run_cli("digest", "--worktree", str(self.wt), "--export", export_glob, *extra)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return p.stdout.strip().split(" ", 1)[1]
+
+    def test_semantic_python_comments_whitespace_and_code_changes(self) -> None:
+        api_dir = self.wt / "api"
+        api_dir.mkdir()
+        py_file = api_dir / "schema.py"
+        py_file.write_text(
+            "from typing import List\n\n"
+            "URL = 'https://example.com/#frag'\n"
+            "def get_users(limit: int = 10) -> List[str]:\n"
+            "    return [URL]\n",
+            encoding="utf-8",
+        )
+        base = self._digest("api/*.py")
+        base_raw = self._digest("api/*.py", "--raw-bytes")
+
+        # Comments, blank lines, CRLF, indentation/formatting, quote style -> SAME semantic digest.
+        py_file.write_bytes(
+            b"# Leading header comment\r\n"
+            b"from typing import List  # inline comment\r\n"
+            b"\r\n\r\n"
+            b'URL = "https://example.com/#frag"\r\n'
+            b"def get_users(\r\n"
+            b"    limit: int = 10,\r\n"
+            b") -> List[str]:\r\n"
+            b"        # body comment\r\n"
+            b"        return [URL]\r\n"
+        )
+        self.assertEqual(self._digest("api/*.py"), base)
+        self.assertNotEqual(self._digest("api/*.py", "--raw-bytes"), base_raw)
+
+        # Changing string literal (including '#'-containing text) -> DIFFERENT digest.
+        py_file.write_text(
+            "from typing import List\n\n"
+            "URL = 'https://example.com/#other'\n"
+            "def get_users(limit: int = 10) -> List[str]:\n"
+            "    return [URL]\n",
+            encoding="utf-8",
+        )
+        self.assertNotEqual(self._digest("api/*.py"), base)
+
+        # Changing type annotation -> DIFFERENT digest.
+        py_file.write_text(
+            "from typing import List\n\n"
+            "URL = 'https://example.com/#frag'\n"
+            "def get_users(limit: str = 10) -> List[str]:\n"
+            "    return [URL]\n",
+            encoding="utf-8",
+        )
+        self.assertNotEqual(self._digest("api/*.py"), base)
+
+    def test_semantic_proto_comments_whitespace_and_string_literals(self) -> None:
+        user_proto = self.wt / "proto" / "user.proto"
+        user_proto.write_text(
+            'syntax = "proto3";\n'
+            'message User {\n'
+            '  string id = 1;\n'
+            '  string url = 2 [default = "https://example.com/a//b/*c*/\\"q\\""];\n'
+            "  string note = 3 [default = 'escaped\\' // keep\\\\'];\n"
+            '}\n',
+            encoding="utf-8",
+        )
+        manifest_path = self.tmp / "proto-manifest.json"
+        emit = _run_cli(
+            "emit-manifest",
+            "--worktree", str(self.wt),
+            "--stream", "schema",
+            "--project", "proto",
+            "--ref", f"main@{self.head}",
+            "--export", "proto/user.proto",
+            "--out", str(manifest_path),
+        )
+        self.assertEqual(emit.returncode, 0, emit.stderr)
+        base = json.loads(manifest_path.read_text(encoding="utf-8"))["contract_digest"]
+
+        # Reformat with // comments, /* */ block comments, and extra whitespace -> SAME digest & PASS.
+        user_proto.write_text(
+            '// File header comment\n'
+            'syntax="proto3";\n\n'
+            '/* Multi-line\n'
+            '   block comment */\n'
+            'message   User{string id=1;/*inline*/\n'
+            '  string   url = 2 [ default = "https://example.com/a//b/*c*/\\"q\\"" ] ; // trailing\n'
+            "  string note=3[default='escaped\\' // keep\\\\'];\n"
+            '}\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(self._digest("proto/user.proto"), base)
+        ver = _run_cli("verify-manifest", "--manifest", str(manifest_path), "--worktree", str(self.wt))
+        self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+
+        # Changing text after // INSIDE a string literal -> DIFFERENT digest (not treated as comment!).
+        user_proto.write_text(
+            'syntax = "proto3";\n'
+            'message User {\n'
+            '  string id = 1;\n'
+            '  string url = 2 [default = "https://example.com/a//CHANGED/*c*/\\"q\\""];\n'
+            "  string note = 3 [default = 'escaped\\' // keep\\\\'];\n"
+            '}\n',
+            encoding="utf-8",
+        )
+        self.assertNotEqual(self._digest("proto/user.proto"), base)
+
+        # Changing a field number -> DIFFERENT digest.
+        user_proto.write_text(
+            'syntax = "proto3";\n'
+            'message User {\n'
+            '  string id = 9;\n'
+            '  string url = 2 [default = "https://example.com/a//b/*c*/\\"q\\""];\n'
+            "  string note = 3 [default = 'escaped\\' // keep\\\\'];\n"
+            '}\n',
+            encoding="utf-8",
+        )
+        self.assertNotEqual(self._digest("proto/user.proto"), base)
+
+    def test_semantic_dts_comments_whitespace_and_template_literals(self) -> None:
+        types_dir = self.wt / "types"
+        types_dir.mkdir()
+        dts = types_dir / "api.d.ts"
+        dts.write_text(
+            "export interface User {\n"
+            "  readonly id: string;\n"
+            "  endpoint: `https://api.example.com/${string}`;\n"
+            "  tag: 'alpha // beta';\n"
+            '  esc: `raw \\` // keep`;\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        base = self._digest("types/*.d.ts")
+
+        # JSDoc, line comments, spacing, line breaks -> SAME semantic digest.
+        dts.write_text(
+            "/**\n * Public User contract.\n */\n"
+            "export interface User{\n"
+            "  // identifier\n"
+            "  readonly   id : string ; /* trailing */\n"
+            "  endpoint:`https://api.example.com/${string}`;\n"
+            "  tag : 'alpha // beta' ;\n"
+            '  esc:`raw \\` // keep`;\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self._digest("types/*.d.ts"), base)
+
+        # Changing // inside backtick template literal -> DIFFERENT digest.
+        dts.write_text(
+            "export interface User {\n"
+            "  readonly id: string;\n"
+            "  endpoint: `https://api.example.com/${string}`;\n"
+            "  tag: 'alpha // beta';\n"
+            '  esc: `raw \\` // CHANGED`;\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        self.assertNotEqual(self._digest("types/*.d.ts"), base)
+
+        # Changing type signature (removing readonly) -> DIFFERENT digest.
+        dts.write_text(
+            "export interface User {\n"
+            "  id: string;\n"
+            "  endpoint: `https://api.example.com/${string}`;\n"
+            "  tag: 'alpha // beta';\n"
+            '  esc: `raw \\` // keep`;\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        self.assertNotEqual(self._digest("types/*.d.ts"), base)
+
+    def test_semantic_fallback_on_invalid_syntax_unterminated_and_other_extensions(self) -> None:
+        misc = self.wt / "misc"
+        misc.mkdir()
+
+        # 1. Invalid Python syntax falls back cleanly to raw bytes.
+        bad_py = misc / "broken.py"
+        raw_bad_py = b"def broken(:\n    # comment\n    pass\n"
+        bad_py.write_bytes(raw_bad_py)
+        expected_bad_py = hashlib.sha256(b"misc/broken.py\0" + b"100644\0" + raw_bad_py + b"\0").hexdigest()
+        self.assertEqual(self._digest("misc/broken.py"), expected_bad_py)
+
+        # 2. Invalid UTF-8 bytes in .py and .proto fall back cleanly to raw bytes.
+        bin_py = misc / "invalid_utf8.py"
+        raw_bin = b"\xff\xfe\x00\x01binary"
+        bin_py.write_bytes(raw_bin)
+        expected_bin_py = hashlib.sha256(b"misc/invalid_utf8.py\0" + b"100644\0" + raw_bin + b"\0").hexdigest()
+        self.assertEqual(self._digest("misc/invalid_utf8.py"), expected_bin_py)
+
+        # 3. Unterminated string and unterminated block comment in .proto / .d.ts fall back to raw bytes.
+        unterm_proto = misc / "unterm.proto"
+        raw_unterm_proto = b'message Broken { /* unterminated comment\n'
+        unterm_proto.write_bytes(raw_unterm_proto)
+        expected_unterm_proto = hashlib.sha256(
+            b"misc/unterm.proto\0" + b"100644\0" + raw_unterm_proto + b"\0"
+        ).hexdigest()
+        self.assertEqual(self._digest("misc/unterm.proto"), expected_unterm_proto)
+
+        unterm_dts = misc / "unterm.d.ts"
+        raw_unterm_dts = b"export type X = 'unterminated\n"
+        unterm_dts.write_bytes(raw_unterm_dts)
+        expected_unterm_dts = hashlib.sha256(
+            b"misc/unterm.d.ts\0" + b"100644\0" + raw_unterm_dts + b"\0"
+        ).hexdigest()
+        self.assertEqual(self._digest("misc/unterm.d.ts"), expected_unterm_dts)
+
+        # 4. Non-semantic extensions (.txt, .ts, .bin) hash raw bytes as before.
+        plain_ts = misc / "impl.ts"
+        plain_ts.write_text("export const x = 1;\n", encoding="utf-8")
+        ts_base = self._digest("misc/impl.ts")
+        plain_ts.write_text("// comment\nexport const x = 1;\n", encoding="utf-8")
+        self.assertNotEqual(self._digest("misc/impl.ts"), ts_base)
+
+        raw_blob = misc / "data.bin"
+        blob_bytes = b"\x00\x01\x02\x03//not a comment"
+        raw_blob.write_bytes(blob_bytes)
+        expected_blob = hashlib.sha256(b"misc/data.bin\0" + b"100644\0" + blob_bytes + b"\0").hexdigest()
+        self.assertEqual(self._digest("misc/data.bin"), expected_blob)
+
+    def test_manifest_raw_bytes_mode_roundtrip(self) -> None:
+        manifest_path = self.tmp / "raw-manifest.json"
+        emit = _run_cli(
+            "emit-manifest",
+            "--worktree", str(self.wt),
+            "--stream", "schema",
+            "--project", "proto",
+            "--ref", f"main@{self.head}",
+            "--export", "proto/user.proto",
+            "--raw-bytes",
+            "--out", str(manifest_path),
+        )
+        self.assertEqual(emit.returncode, 0, emit.stderr)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest.get("hash_mode"), "raw")
+
+        # Comment-only edit in raw-bytes manifest MUST cause DRIFT even without passing --raw-bytes to verify.
+        user_proto = self.wt / "proto" / "user.proto"
+        user_proto.write_text("// comment\n" + user_proto.read_text(encoding="utf-8"), encoding="utf-8")
+        ver = _run_cli("verify-manifest", "--manifest", str(manifest_path), "--worktree", str(self.wt))
+        self.assertEqual(ver.returncode, 1, ver.stdout + ver.stderr)
 
 
 if __name__ == "__main__":

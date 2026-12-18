@@ -9,7 +9,14 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import tempfile
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from _quintet_common import clean_git_env  # noqa: E402
 
 
 TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
@@ -18,8 +25,7 @@ EXCLUDE_LINE = b"/.wt/"
 
 
 def run_git(cwd, *args, check=True, binary=False):
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    env.update(LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1")
+    env = clean_git_env(drop_all_git=True)
     result = subprocess.run(["git", "-C", cwd, *args], env=env, capture_output=True)
     if check and result.returncode:
         raise RuntimeError("git %s failed in %s: %s" % (

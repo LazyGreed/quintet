@@ -10,7 +10,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
-import fnmatch
+import ast
 import hashlib
 import json
 import os
@@ -19,36 +19,30 @@ import re
 import stat
 import subprocess
 import sys
-import tempfile
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from _quintet_common import (  # noqa: E402
+    atomic_write_text as _atomic_write,
+    clean_git_env as _clean_git_env,
+    has_control_chars as _has_control_chars,
+    match_glob,
+    split_glob_components,
+)
 
 SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 CHUNK_SIZE = 65536
+HASH_MODES = ("semantic", "raw")
 
 
 class ContractError(Exception):
     def __init__(self, message: str, code: int = 2) -> None:
         super().__init__(message)
         self.code = code
-
-
-def _clean_git_env() -> Dict[str, str]:
-    drop = {
-        "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE",
-        "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_QUARANTINE_PATH", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_SHALLOW_FILE",
-        "GIT_REPLACE_REF_BASE", "GIT_CONFIG", "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
-        "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_EXTERNAL_DIFF",
-    }
-    env = {k: v for k, v in os.environ.items() if k not in drop}
-    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", GIT_ADVICE="0")
-    return env
-
-
-def _has_control_chars(text: str) -> bool:
-    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
 
 
 def validate_export_glob(pattern: str) -> Tuple[str, ...]:
@@ -63,37 +57,10 @@ def validate_export_glob(pattern: str) -> Tuple[str, ...]:
     raw_parts = norm.split("/")
     if any(part == ".." for part in raw_parts):
         raise ContractError(f"export glob must not contain '..': {pattern!r}", code=2)
-    while norm.startswith("./"):
-        norm = norm[2:]
-    if norm.endswith("/"):
-        norm += "**"
-    comps = tuple(c for c in norm.split("/") if c not in ("", "."))
+    comps = split_glob_components(pattern)
     if not comps:
         raise ContractError(f"export glob resolves to empty path: {pattern!r}", code=2)
     return comps
-
-
-def match_glob(relpath: str, pat_comps: Tuple[str, ...]) -> bool:
-    """Match a relative file path against validated glob components."""
-    path_comps = [c for c in relpath.replace("\\", "/").split("/") if c not in ("", ".")]
-    memo: Dict[Tuple[int, int], bool] = {}
-
-    def _match(i: int, j: int) -> bool:
-        key = (i, j)
-        if key in memo:
-            return memo[key]
-        if i == len(pat_comps) and j == len(path_comps):
-            ans = True
-        elif i < len(pat_comps) and pat_comps[i] == "**":
-            ans = _match(i + 1, j) or (j < len(path_comps) and _match(i, j + 1))
-        elif i < len(pat_comps) and j < len(path_comps) and fnmatch.fnmatchcase(path_comps[j], pat_comps[i]):
-            ans = _match(i + 1, j + 1)
-        else:
-            ans = False
-        memo[key] = ans
-        return ans
-
-    return _match(0, 0)
 
 
 def _validate_field(name: str, value: str) -> str:
@@ -166,13 +133,149 @@ def _check_within_worktree(wt_real: str, full_path: str, relpath: str) -> None:
         raise ContractError(f"symlink escapes worktree root: {relpath} -> {resolved}", code=2)
 
 
+def _normalize_python(raw: bytes) -> bytes:
+    """Normalize Python source via AST dump; fall back to raw bytes on error."""
+    try:
+        src = raw.decode("utf-8")
+        tree = ast.parse(src)
+        return ast.dump(tree, include_attributes=False).encode("utf-8")
+    except (UnicodeDecodeError, SyntaxError, ValueError, TypeError):
+        return raw
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch in ("_", "$")
+
+
+def _tokenize_c_like(src: str) -> Optional[List[Tuple[str, str]]]:
+    """Tokenize .proto / .d.ts source, stripping comments and outside-string whitespace.
+
+    Preserves single-quoted, double-quoted, and backtick string literals verbatim
+    (with backslash escapes) so comment markers inside strings are never stripped.
+    Returns None on unterminated string literals or unterminated block comments.
+    """
+    tokens: List[Tuple[str, str]] = []
+    i = 0
+    n = len(src)
+
+    while i < n:
+        ch = src[i]
+
+        # Skip outside-string whitespace.
+        if ch.isspace():
+            i += 1
+            continue
+
+        # Line comment: //...
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+
+        # Block comment: /*...*/
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            i += 2
+            closed = False
+            while i + 1 < n:
+                if src[i] == "*" and src[i + 1] == "/":
+                    i += 2
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return None
+            continue
+
+        # String literal: '...', "...", or `...`
+        if ch in ("'", '"', "`"):
+            quote = ch
+            start = i
+            i += 1
+            closed = False
+            while i < n:
+                cur = src[i]
+                if cur == "\\":
+                    if i + 1 >= n:
+                        return None
+                    i += 2
+                    continue
+                if cur == quote:
+                    i += 1
+                    closed = True
+                    break
+                if quote in ("'", '"') and cur in ("\n", "\r"):
+                    return None
+                i += 1
+            if not closed:
+                return None
+            tokens.append(("STR", src[start:i]))
+            continue
+
+        # Word token (identifier, keyword, or number).
+        if _is_word_char(ch):
+            start = i
+            i += 1
+            while i < n and _is_word_char(src[i]):
+                i += 1
+            tokens.append(("WORD", src[start:i]))
+            continue
+
+        # Single punctuation / operator character.
+        tokens.append(("PUNCT", ch))
+        i += 1
+
+    return tokens
+
+
+def _normalize_c_like(raw: bytes) -> bytes:
+    """Normalize .proto / .d.ts source; fall back to raw bytes on decode/lexer error."""
+    try:
+        src = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+    tokens = _tokenize_c_like(src)
+    if tokens is None:
+        return raw
+    parts: List[str] = []
+    prev_kind = ""
+    for kind, text in tokens:
+        if prev_kind == "WORD" and kind == "WORD":
+            parts.append(" ")
+        parts.append(text)
+        prev_kind = kind
+    return "".join(parts).encode("utf-8")
+
+
+def _uses_semantic_normalization(relpath: str, hash_mode: str) -> bool:
+    if hash_mode != "semantic":
+        return False
+    lower = relpath.lower()
+    return lower.endswith(".py") or lower.endswith(".proto") or lower.endswith(".d.ts")
+
+
+def normalize_contract_bytes(relpath: str, raw: bytes, hash_mode: str = "semantic") -> bytes:
+    """Return normalized bytes for semantic-aware contract files, or raw bytes."""
+    if hash_mode != "semantic":
+        return raw
+    lower = relpath.lower()
+    if lower.endswith(".py"):
+        return _normalize_python(raw)
+    if lower.endswith(".proto") or lower.endswith(".d.ts"):
+        return _normalize_c_like(raw)
+    return raw
+
+
 def compute_contract_digest(
     worktree: str | Path,
     exports: Sequence[str],
     *,
     allow_empty: bool = False,
+    hash_mode: str = "semantic",
 ) -> Dict[str, Any]:
     """Compute deterministic sha256 contract digest for matching files in a git worktree."""
+    if hash_mode not in HASH_MODES:
+        raise ContractError(f"unsupported hash_mode: {hash_mode!r}", code=2)
     if not exports:
         raise ContractError("at least one --export glob is required", code=2)
     export_list = list(exports)
@@ -222,12 +325,17 @@ def compute_contract_digest(
             hasher.update(mode.encode("ascii"))
             hasher.update(b"\0")
             try:
-                with open(full_path, "rb") as fh:
-                    while True:
-                        chunk = fh.read(CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        hasher.update(chunk)
+                if _uses_semantic_normalization(relpath, hash_mode):
+                    with open(full_path, "rb") as fh:
+                        raw_bytes = fh.read()
+                    hasher.update(normalize_contract_bytes(relpath, raw_bytes, hash_mode=hash_mode))
+                else:
+                    with open(full_path, "rb") as fh:
+                        while True:
+                            chunk = fh.read(CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            hasher.update(chunk)
             except OSError as exc:
                 raise ContractError(f"cannot read exported file {relpath}: {exc}", code=2) from exc
             hasher.update(b"\0")
@@ -242,24 +350,6 @@ def compute_contract_digest(
     }
 
 
-def _atomic_write(path: str | Path, content: str) -> None:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.tmp-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, target)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
 def emit_manifest(
     *,
     worktree: str | Path,
@@ -269,13 +359,14 @@ def emit_manifest(
     exports: Sequence[str],
     out_path: str | Path,
     allow_empty: bool = False,
+    hash_mode: str = "semantic",
 ) -> Dict[str, Any]:
     """Compute contract digest and atomically emit a JSON manifest."""
     stream_id = _validate_field("stream", stream)
     project_id = _validate_field("project", project)
     bound_ref = _validate_ref(ref)
-    result = compute_contract_digest(worktree, exports, allow_empty=allow_empty)
-    manifest = {
+    result = compute_contract_digest(worktree, exports, allow_empty=allow_empty, hash_mode=hash_mode)
+    manifest: Dict[str, Any] = {
         "project": project_id,
         "stream": stream_id,
         "ref": bound_ref,
@@ -284,11 +375,18 @@ def emit_manifest(
         "exported_files": result["exported_files"],
         "contract_digest": result["contract_digest"],
     }
+    if hash_mode != "semantic":
+        manifest["hash_mode"] = hash_mode
     _atomic_write(out_path, json.dumps(manifest, indent=2) + "\n")
     return manifest
 
 
-def verify_manifest(manifest_path: str | Path, worktree: str | Path) -> Tuple[int, Dict[str, Any]]:
+def verify_manifest(
+    manifest_path: str | Path,
+    worktree: str | Path,
+    *,
+    hash_mode: Optional[str] = None,
+) -> Tuple[int, Dict[str, Any]]:
     """Recompute digest over a manifest's exports and compare to recorded contract_digest."""
     p = Path(manifest_path)
     if not p.is_file():
@@ -310,7 +408,11 @@ def verify_manifest(manifest_path: str | Path, worktree: str | Path) -> Tuple[in
     if not isinstance(expected, str) or not SHA256_RE.fullmatch(expected):
         raise ContractError(f"manifest missing valid sha256 'contract_digest': {manifest_path}", code=2)
 
-    computed = compute_contract_digest(worktree, exports, allow_empty=True)
+    effective_mode = hash_mode if hash_mode is not None else data.get("hash_mode", "semantic")
+    if not isinstance(effective_mode, str) or effective_mode not in HASH_MODES:
+        raise ContractError(f"manifest has invalid 'hash_mode': {effective_mode!r}", code=2)
+
+    computed = compute_contract_digest(worktree, exports, allow_empty=True, hash_mode=effective_mode)
     actual = computed["contract_digest"]
     matched = actual == expected
     payload = {
@@ -325,7 +427,13 @@ def verify_manifest(manifest_path: str | Path, worktree: str | Path) -> Tuple[in
 
 
 def cmd_digest(args: argparse.Namespace) -> int:
-    res = compute_contract_digest(args.worktree, args.export, allow_empty=args.allow_empty)
+    hash_mode = "raw" if args.raw_bytes else "semantic"
+    res = compute_contract_digest(
+        args.worktree,
+        args.export,
+        allow_empty=args.allow_empty,
+        hash_mode=hash_mode,
+    )
     if args.json:
         out = {
             "contract_digest": res["contract_digest"],
@@ -339,6 +447,7 @@ def cmd_digest(args: argparse.Namespace) -> int:
 
 
 def cmd_emit_manifest(args: argparse.Namespace) -> int:
+    hash_mode = "raw" if args.raw_bytes else "semantic"
     manifest = emit_manifest(
         worktree=args.worktree,
         stream=args.stream,
@@ -347,13 +456,15 @@ def cmd_emit_manifest(args: argparse.Namespace) -> int:
         exports=args.export,
         out_path=args.out,
         allow_empty=args.allow_empty,
+        hash_mode=hash_mode,
     )
     print(json.dumps(manifest, indent=2))
     return 0
 
 
 def cmd_verify_manifest(args: argparse.Namespace) -> int:
-    rc, payload = verify_manifest(args.manifest, args.worktree)
+    hash_mode = "raw" if args.raw_bytes else None
+    rc, payload = verify_manifest(args.manifest, args.worktree, hash_mode=hash_mode)
     if args.json:
         print(json.dumps(payload, indent=2))
     elif rc == 0:
@@ -373,6 +484,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_dig.add_argument("--worktree", required=True, help="git worktree root directory")
     p_dig.add_argument("--export", action="append", required=True, help="export glob pattern (repeatable)")
     p_dig.add_argument("--allow-empty", action="store_true", help="allow zero matching files")
+    p_dig.add_argument(
+        "--raw-bytes",
+        action="store_true",
+        help="hash raw file bytes instead of semantic normalization for .py/.proto/.d.ts",
+    )
     p_dig.add_argument("--json", action="store_true", help="emit JSON output")
 
     p_emit = sub.add_parser("emit-manifest", help="atomically emit a JSON contract manifest")
@@ -383,10 +499,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_emit.add_argument("--export", action="append", required=True, help="export glob pattern (repeatable)")
     p_emit.add_argument("--out", required=True, type=Path, help="output manifest JSON path")
     p_emit.add_argument("--allow-empty", action="store_true", help="allow zero matching files")
+    p_emit.add_argument(
+        "--raw-bytes",
+        action="store_true",
+        help="hash raw file bytes instead of semantic normalization for .py/.proto/.d.ts",
+    )
 
     p_ver = sub.add_parser("verify-manifest", help="verify a worktree against a contract manifest")
     p_ver.add_argument("--manifest", required=True, type=Path, help="manifest JSON path")
     p_ver.add_argument("--worktree", required=True, help="git worktree root directory")
+    p_ver.add_argument(
+        "--raw-bytes",
+        action="store_true",
+        help="hash raw file bytes instead of semantic normalization for .py/.proto/.d.ts",
+    )
     p_ver.add_argument("--json", action="store_true", help="emit JSON output")
 
     return parser

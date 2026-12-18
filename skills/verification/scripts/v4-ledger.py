@@ -14,12 +14,38 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from _quintet_common import (  # noqa: E402
+    atomic_write_json as _common_atomic_write_json,
+)
 
 ZERO_HASH = "0" * 64
 EVENTS_FILENAME = "net-events.jsonl"
 MARKING_FILENAME = "net-marking.json"
 LOCK_FILENAME = "net.lock"
+
+VALID_FAILURE_CLASSES = (
+    "ownership",
+    "test_fail",
+    "contract_drift",
+    "merge_conflict",
+    "flake",
+    "unknown",
+)
+
+RECOVERY_HINTS: dict[str, str] = {
+    "flake": "Immediate retry allowed (transient flake).",
+    "ownership": "Revert out-of-scope edits to match WRITE OWNERSHIP before retry.",
+    "contract_drift": "Re-verify or update upstream contract bindings/manifest before retry.",
+    "merge_conflict": "Rebase or re-integrate against the latest target branch tip before retry.",
+    "test_fail": "Fix the failing test or lint check before retry.",
+    "unknown": "Inspect the last failure detail and root cause before retry.",
+}
 
 STREAM_META_DEFAULTS: dict[str, Any] = {
     "attempt": 0,
@@ -27,6 +53,9 @@ STREAM_META_DEFAULTS: dict[str, Any] = {
     "digests": {},
     "verdict": None,
     "error_hash": None,
+    "failure_class": None,
+    "recovery_hint": None,
+    "last_failure": None,
     "landed_sha": None,
     "base_sha": None,
 }
@@ -81,6 +110,29 @@ def _is_reclaimable_token(token: str) -> bool:
     return token.startswith(RECLAIMABLE_PREFIXES)
 
 
+def validate_failure_class(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise LedgerError(
+            f"invalid failure_class {value!r}; expected one of {', '.join(VALID_FAILURE_CLASSES)}",
+            code=2,
+        )
+    normalized = value.strip().lower()
+    if normalized not in VALID_FAILURE_CLASSES:
+        raise LedgerError(
+            f"invalid failure_class {value!r}; expected one of {', '.join(VALID_FAILURE_CLASSES)}",
+            code=2,
+        )
+    return normalized
+
+
+def recovery_hint_for(failure_class: str | None) -> str | None:
+    if not failure_class:
+        return None
+    return RECOVERY_HINTS.get(failure_class, RECOVERY_HINTS["unknown"])
+
+
 def _validate_non_negative_int(value: Any, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise LedgerError(f"{label} must be a non-negative integer, got {value!r}")
@@ -88,30 +140,7 @@ def _validate_non_negative_int(value: Any, label: str) -> int:
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    serialized = json.dumps(data, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(path.parent),
-            prefix=f".{path.name}.tmp-",
-            delete=False,
-        ) as tmp:
-            tmp_path = tmp.name
-            os.fchmod(tmp.fileno(), 0o600)
-            tmp.write(serialized)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+    _common_atomic_write_json(path, data, sort_keys=True, indent=2, mode=0o600)
 
 
 def _append_jsonl_lines(path: Path, records: list[dict[str, Any]]) -> None:
@@ -337,8 +366,56 @@ def _apply_event_to_marking(marking: dict[str, Any], event: dict[str, Any]) -> N
                     merged = dict(entry["digests"])
                     merged.update(v)
                     entry["digests"] = merged
+                elif k == "failure_class":
+                    fc = validate_failure_class(v)
+                    entry["failure_class"] = fc
+                    if "recovery_hint" not in meta:
+                        entry["recovery_hint"] = recovery_hint_for(fc)
                 elif k != "held_tokens":
                     entry[k] = v
+
+
+class TransactionContext:
+    """Mutable transaction handle yielded inside `NetLedger.run_locked_transaction`."""
+
+    def __init__(self, marking: dict[str, Any]) -> None:
+        self.marking = marking
+        self._events: list[dict[str, Any]] = []
+
+    @property
+    def events(self) -> list[dict[str, Any]]:
+        return list(self._events)
+
+    def emit(
+        self,
+        tx: str,
+        stream: str,
+        project: str | None = None,
+        consumed: list[str] | None = None,
+        produced: list[str] | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if not tx or not isinstance(tx, str):
+            raise LedgerError("event.tx must be a non-empty string")
+        if not stream or not isinstance(stream, str):
+            raise LedgerError("event.stream must be a non-empty string")
+        if meta is not None and not isinstance(meta, dict):
+            raise LedgerError("event.meta must be a JSON object")
+        event: dict[str, Any] = {
+            "seq": int(self.marking["seq"]) + 1,
+            "ts": _utc_now_iso(),
+            "tx": tx,
+            "stream": stream,
+            "project": project,
+            "consumed": list(consumed or []),
+            "produced": list(produced or []),
+            "meta": dict(meta or {}),
+            "prev_hash": self.marking["last_hash"],
+        }
+        event["hash"] = _compute_event_hash(event)
+        _apply_event_to_marking(self.marking, event)
+        self._events.append(event)
+        return event
 
 
 class NetLedger:
@@ -462,6 +539,46 @@ class NetLedger:
         if not self.events_path.is_file():
             raise LedgerNotInitializedError(f"ledger not initialized in {self.state_dir}")
         return self._replay_journal_unlocked()
+
+    def run_locked_transaction(
+        self,
+        callback: Callable[[TransactionContext], Any],
+        *,
+        on_persist: Callable[[dict[str, Any], list[dict[str, Any]], Any], None] | None = None,
+    ) -> tuple[list[dict[str, Any]], Any]:
+        """Run a read-compute-commit transition atomically under the ledger flock.
+
+        If `on_persist` raises after journal lines were appended, the journal is
+        truncated back to its prior byte offset before releasing the lock so
+        side-effect files and the journal never desynchronize.
+        """
+        with self._locked():
+            marking = self._sync_marking_unlocked()
+            working = copy.deepcopy(marking)
+            ctx = TransactionContext(working)
+            result = callback(ctx)
+            emitted = list(ctx._events)
+            if emitted:
+                orig_size = self.events_path.stat().st_size if self.events_path.exists() else 0
+                _append_jsonl_lines(self.events_path, emitted)
+                try:
+                    if on_persist is not None:
+                        on_persist(working, emitted, result)
+                    _atomic_write_json(self.marking_path, working)
+                except BaseException:
+                    try:
+                        fd = os.open(str(self.events_path), os.O_WRONLY)
+                        try:
+                            os.ftruncate(fd, orig_size)
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+                    except OSError:
+                        pass
+                    raise
+            elif on_persist is not None:
+                on_persist(working, emitted, result)
+            return emitted, result
 
     def append_batch(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Validate and append multiple transition events atomically under one flock."""

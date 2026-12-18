@@ -428,6 +428,161 @@ class TestV4Net(unittest.TestCase):
         updated2 = json.loads(net_path.read_text(encoding="utf-8"))
         self.assertIn("s3", updated2["streams"])
 
+    def test_extend_net_preserves_workspaces_and_reports_newly_constrained(self) -> None:
+        ws_path = self._write_file(
+            "fed_workspaces.json",
+            json.dumps(
+                {
+                    "version": 1,
+                    "projects": [
+                        {
+                            "project_id": "alpha",
+                            "repo_root": "/tmp/repos/alpha",
+                            "common_dir": "/tmp/repos/alpha/.git",
+                            "default_branch": "main",
+                        },
+                        {
+                            "project_id": "beta",
+                            "repo_root": "/tmp/repos/beta",
+                            "common_dir": "/tmp/repos/beta/.git",
+                            "default_branch": "develop",
+                        },
+                    ],
+                }
+            ),
+        )
+        plan_path = self._write_file(
+            "fed_plan.json",
+            json.dumps(
+                {
+                    "streams": [
+                        {"id": "a1", "project": "alpha", "write": ["src/a.py"]},
+                        {"id": "b1", "project": "beta", "write": ["src/b.py"]},
+                    ]
+                }
+            ),
+        )
+        parsed = v4_net.parse_plan(plan_path, workspaces_path=ws_path)
+        net = v4_net.compile_net(parsed)
+        self.assertIn("workspaces", net)
+        net["federation_meta"] = {"owner": "ops"}
+
+        updated, report = v4_net.extend_net(
+            net,
+            add_edges=["a1:b1"],
+            add_streams=[{"id": "b2", "project": "beta", "write": ["src/b2.py"], "depends": ["b1"]}],
+        )
+        self.assertTrue(report["ok"])
+        self.assertEqual(updated["workspaces"], net["workspaces"])
+        self.assertEqual(updated["federation_meta"], {"owner": "ops"})
+        self.assertEqual(updated["streams"]["b2"]["repo"], "/tmp/repos/beta")
+        self.assertEqual(updated["streams"]["b2"]["base"], "develop")
+        self.assertEqual(report["newly_constrained_streams"], ["b1"])
+
+        # Re-adding an already-present edge should not report newly constrained streams
+        updated2, report2 = v4_net.extend_net(updated, add_edges=["a1:b1"])
+        self.assertEqual(updated2["workspaces"], net["workspaces"])
+        self.assertEqual(report2["newly_constrained_streams"], [])
+
+        # Adding a stream for an undeclared workspace project must fail validation
+        with self.assertRaises(v4_net.ValidationError):
+            v4_net.extend_net(
+                updated,
+                add_streams=[{"id": "g1", "project": "gamma", "write": ["src/g.py"]}],
+            )
+
+    def test_t_invariant_catches_retry_cycle_and_non_shortest_compensate_violations(self) -> None:
+        base_plan = {
+            "streams": [
+                {"id": "s1", "project": "p1", "write": ["a.py"]},
+            ]
+        }
+
+        # 1. Retry cycle permit violation: T_retry:s1 erroneously releases an extra permit
+        net_retry_permit = v4_net.compile_net(base_plan, limits={"max_workers": 2})
+        for t in net_retry_permit["transitions"]:
+            if t["id"] == "T_retry:s1":
+                t["outputs"]["P_permit"] = {"global": 1}
+        rep_retry_permit = v4_net.verify_net(net_retry_permit)
+        self.assertFalse(rep_retry_permit["ok"])
+        self.assertFalse(rep_retry_permit["checks"]["sink_reachability_and_t_invariant"])
+        self.assertTrue(
+            any(
+                e["code"] == "permit_t_invariant_violation" and e.get("transition") == "T_retry:s1"
+                for e in rep_retry_permit["errors"]
+            ),
+            rep_retry_permit["errors"],
+        )
+
+        # 2. Retry cycle lock violation: T_recover:s1 releases lock without T_retry:s1 re-acquiring
+        net_retry_lock = v4_net.compile_net(base_plan, limits={"max_workers": 2})
+        for t in net_retry_lock["transitions"]:
+            if t["id"] == "T_recover:s1":
+                t["outputs"]["P_lock"] = [["p1", "a.py"]]
+        rep_retry_lock = v4_net.verify_net(net_retry_lock)
+        self.assertFalse(rep_retry_lock["ok"])
+        self.assertFalse(rep_retry_lock["checks"]["sink_reachability_and_t_invariant"])
+        self.assertTrue(
+            any(
+                e["code"] == "lock_t_invariant_violation" and e.get("transition") == "T_retry:s1"
+                for e in rep_retry_lock["errors"]
+            ),
+            rep_retry_lock["errors"],
+        )
+
+        # 3. Non-shortest compensate path lock leak: shorter shortcut conserves locks,
+        #    while longer P_saga_compensate -> P_compensated leaks P_lock
+        net_comp_lock = v4_net.compile_net(base_plan, limits={"max_workers": 2})
+        net_comp_lock["transitions"].append(
+            {
+                "id": "T_fast_compensate:s1",
+                "kind": "compensate",
+                "stream": "s1",
+                "inputs": {"P_saga_commit": ["s1"]},
+                "outputs": {"P_compensated": ["s1"], "P_lock": [["p1", "a.py"]]},
+            }
+        )
+        for t in net_comp_lock["transitions"]:
+            if t["id"] == "T_compensate:s1":
+                t["outputs"]["P_lock"] = []
+        rep_comp_lock = v4_net.verify_net(net_comp_lock)
+        self.assertFalse(rep_comp_lock["ok"])
+        self.assertFalse(rep_comp_lock["checks"]["sink_reachability_and_t_invariant"])
+        self.assertTrue(
+            any(
+                e["code"] == "lock_t_invariant_violation" and e.get("transition") == "T_compensate:s1"
+                for e in rep_comp_lock["errors"]
+            ),
+            rep_comp_lock["errors"],
+        )
+
+        # 4. Non-shortest compensate path permit over-release: alternate compensate transition
+        #    erroneously releases an extra permit token
+        net_comp_permit = v4_net.compile_net(base_plan, limits={"max_workers": 2})
+        net_comp_permit["transitions"].append(
+            {
+                "id": "T_alt_compensate:s1",
+                "kind": "compensate",
+                "stream": "s1",
+                "inputs": {"P_saga_compensate": ["s1"]},
+                "outputs": {
+                    "P_compensated": ["s1"],
+                    "P_lock": [["p1", "a.py"]],
+                    "P_permit": {"global": 1},
+                },
+            }
+        )
+        rep_comp_permit = v4_net.verify_net(net_comp_permit)
+        self.assertFalse(rep_comp_permit["ok"])
+        self.assertFalse(rep_comp_permit["checks"]["sink_reachability_and_t_invariant"])
+        self.assertTrue(
+            any(
+                e["code"] == "permit_t_invariant_violation" and e.get("transition") == "T_alt_compensate:s1"
+                for e in rep_comp_permit["errors"]
+            ),
+            rep_comp_permit["errors"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

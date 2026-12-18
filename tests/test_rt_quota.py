@@ -16,7 +16,12 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "runtime"))
 
-from quintet_rt.quota import GlobalResourcePool, QuotaLimits  # noqa: E402
+from quintet_rt.quota import (  # noqa: E402
+    GlobalResourcePool,
+    QuotaLimits,
+    read_cpu_usage_pct,
+    read_memory_usage_mb,
+)
 
 CHECKER = ROOT / "skills/verification/scripts/check-recovery.py"
 
@@ -178,6 +183,249 @@ class QuotaPoolTests(unittest.TestCase):
             "s3", "repo-b", harness="codex", account="acct-1", limits=QuotaLimits(cooldown_sec=1)
         )
         self.assertTrue(allowed["acquired"])
+
+    def test_cpu_cap_pct_enforced_and_zero_bypasses(self):
+        calls = []
+        current_cpu = [45.0]
+
+        def cpu_probe():
+            calls.append(current_cpu[0])
+            return current_cpu[0]
+
+        pool = GlobalResourcePool(self.db_path, cpu_probe=cpu_probe)
+
+        # cpu_cap_pct=0 (unlimited) bypasses probe completely even when CPU is high.
+        current_cpu[0] = 99.5
+        unlimited = pool.acquire("cpu-0", "repo-a", limits=QuotaLimits(cpu_cap_pct=0))
+        self.assertTrue(unlimited["acquired"])
+        self.assertEqual(calls, [])
+
+        # Below cap -> allowed.
+        current_cpu[0] = 69.9
+        ok = pool.acquire("cpu-1", "repo-a", limits=QuotaLimits(cpu_cap_pct=70))
+        self.assertTrue(ok["acquired"])
+        self.assertEqual(ok["reason"], "ok")
+        self.assertEqual(ok["active"], 2)
+        self.assertEqual(len(calls), 1)
+
+        # Equal to cap -> rejected without mutating active_slots.
+        current_cpu[0] = 70.0
+        at_cap = pool.acquire("cpu-2", "repo-a", limits=QuotaLimits(cpu_cap_pct=70))
+        self.assertFalse(at_cap["acquired"])
+        self.assertEqual(at_cap["reason"], "cpu_cap_pct")
+        self.assertEqual(at_cap["cpu_pct"], 70.0)
+        self.assertEqual(at_cap["active"], 2)
+
+        # Above cap -> rejected.
+        current_cpu[0] = 92.345
+        over_cap = pool.acquire("cpu-3", "repo-a", limits=QuotaLimits(cpu_cap_pct=70))
+        self.assertFalse(over_cap["acquired"])
+        self.assertEqual(over_cap["reason"], "cpu_cap_pct")
+        self.assertEqual(over_cap["cpu_pct"], 92.34)
+        self.assertEqual(over_cap["active"], 2)
+        self.assertEqual(pool.status()["active"], 2)
+
+    def test_max_memory_mb_enforced_and_zero_bypasses(self):
+        calls = []
+        current_mem = [1024.0]
+
+        def mem_probe():
+            calls.append(current_mem[0])
+            return current_mem[0]
+
+        pool = GlobalResourcePool(self.db_path, memory_probe=mem_probe)
+
+        # max_memory_mb=0 (unlimited) bypasses probe completely.
+        current_mem[0] = 65536.0
+        unlimited = pool.acquire("mem-0", "repo-a", limits=QuotaLimits(max_memory_mb=0))
+        self.assertTrue(unlimited["acquired"])
+        self.assertEqual(calls, [])
+
+        # Below cap -> allowed.
+        current_mem[0] = 4095.5
+        ok = pool.acquire("mem-1", "repo-a", limits=QuotaLimits(max_memory_mb=4096))
+        self.assertTrue(ok["acquired"])
+        self.assertEqual(ok["reason"], "ok")
+        self.assertEqual(ok["active"], 2)
+        self.assertEqual(len(calls), 1)
+
+        # Equal to cap -> rejected without mutating active_slots.
+        current_mem[0] = 4096.0
+        at_cap = pool.acquire("mem-2", "repo-a", limits=QuotaLimits(max_memory_mb=4096))
+        self.assertFalse(at_cap["acquired"])
+        self.assertEqual(at_cap["reason"], "max_memory_mb")
+        self.assertEqual(at_cap["memory_mb"], 4096.0)
+        self.assertEqual(at_cap["active"], 2)
+
+        # Above cap -> rejected.
+        current_mem[0] = 8192.25
+        over_cap = pool.acquire("mem-3", "repo-a", limits=QuotaLimits(max_memory_mb=4096))
+        self.assertFalse(over_cap["acquired"])
+        self.assertEqual(over_cap["reason"], "max_memory_mb")
+        self.assertEqual(over_cap["memory_mb"], 8192.25)
+        self.assertEqual(over_cap["active"], 2)
+        self.assertEqual(pool.status()["active"], 2)
+
+    def test_combined_cpu_and_memory_limits_and_probe_validation(self):
+        with self.assertRaises(ValueError):
+            GlobalResourcePool(self.db_path, cpu_probe="not-callable")
+        with self.assertRaises(ValueError):
+            GlobalResourcePool(self.db_path, memory_probe=123)
+
+        mem_calls = []
+        state = {"cpu": 90.0, "mem": 1000.0}
+        pool = GlobalResourcePool(
+            self.db_path,
+            cpu_probe=lambda: state["cpu"],
+            memory_probe=lambda: (mem_calls.append(1) or state["mem"]),
+        )
+        limits = QuotaLimits(cpu_cap_pct=80, max_memory_mb=2048)
+
+        # CPU fails first -> memory probe not even called.
+        r1 = pool.acquire("s1", "repo-a", limits=limits)
+        self.assertFalse(r1["acquired"])
+        self.assertEqual(r1["reason"], "cpu_cap_pct")
+        self.assertEqual(mem_calls, [])
+
+        # CPU passes, memory fails -> rejected on max_memory_mb.
+        state["cpu"] = 50.0
+        state["mem"] = 3000.0
+        r2 = pool.acquire("s1", "repo-a", limits=limits)
+        self.assertFalse(r2["acquired"])
+        self.assertEqual(r2["reason"], "max_memory_mb")
+        self.assertEqual(len(mem_calls), 1)
+
+        # Both pass -> acquired.
+        state["mem"] = 1024.0
+        r3 = pool.acquire("s1", "repo-a", limits=limits)
+        self.assertTrue(r3["acquired"])
+        self.assertEqual(r3["reason"], "ok")
+        self.assertEqual(r3["active"], 1)
+
+    def test_unreadable_or_invalid_probes_degrade_gracefully(self):
+        def broken_probe():
+            raise OSError("unreadable /proc")
+
+        for bad_val in (None, float("nan"), float("inf"), -5.0, True, "bad"):
+            pool = GlobalResourcePool(
+                self.db_path,
+                cpu_probe=(lambda v=bad_val: v),
+                memory_probe=(lambda v=bad_val: v),
+            )
+            res = pool.acquire(
+                f"graceful-{bad_val}",
+                "repo-a",
+                limits=QuotaLimits(cpu_cap_pct=50, max_memory_mb=512),
+            )
+            self.assertTrue(res["acquired"], (bad_val, res))
+
+        os_err_pool = GlobalResourcePool(
+            self.db_path,
+            cpu_probe=broken_probe,
+            memory_probe=broken_probe,
+        )
+        res_err = os_err_pool.acquire(
+            "graceful-oserror",
+            "repo-a",
+            limits=QuotaLimits(cpu_cap_pct=10, max_memory_mb=128),
+        )
+        self.assertTrue(res_err["acquired"])
+
+    def test_proc_and_cgroup_v2_readers_deterministic(self):
+        base = Path(self.tmpdir.name) / "fakefs"
+        cg_root = base / "cgroup"
+        cg_leaf = cg_root / "kubepods" / "pod1"
+        cg_leaf.mkdir(parents=True)
+        cg_self = base / "self_cgroup"
+        cg_self.write_text("0::/kubepods/pod1\n", encoding="utf-8")
+
+        meminfo = base / "meminfo"
+        meminfo.write_text(
+            "MemTotal:       16384000 kB\n"
+            "MemFree:         2048000 kB\n"
+            "MemAvailable:    6144000 kB\n"
+            "Buffers:          512000 kB\n"
+            "Cached:          3584000 kB\n",
+            encoding="utf-8",
+        )
+
+        # Capped cgroup v2 memory.max -> uses memory.current (512 MiB).
+        (cg_leaf / "memory.current").write_text(str(512 * 1024 * 1024) + "\n", encoding="utf-8")
+        (cg_leaf / "memory.max").write_text(str(2048 * 1024 * 1024) + "\n", encoding="utf-8")
+        self.assertAlmostEqual(
+            read_memory_usage_mb(str(meminfo), str(cg_self), str(cg_root)),
+            512.0,
+            places=2,
+        )
+
+        # Uncapped cgroup v2 (memory.max = max) -> uses /proc/meminfo (16384000 - 6144000) / 1024 = 10000 MiB.
+        (cg_leaf / "memory.max").write_text("max\n", encoding="utf-8")
+        self.assertAlmostEqual(
+            read_memory_usage_mb(str(meminfo), str(cg_self), str(cg_root)),
+            10000.0,
+            places=2,
+        )
+
+        # /proc/meminfo without MemAvailable falls back to MemFree + Buffers + Cached.
+        meminfo_legacy = base / "meminfo_legacy"
+        meminfo_legacy.write_text(
+            "MemTotal:       10240000 kB\n"
+            "MemFree:         2048000 kB\n"
+            "Buffers:         1024000 kB\n"
+            "Cached:          2048000 kB\n",
+            encoding="utf-8",
+        )
+        self.assertAlmostEqual(
+            read_memory_usage_mb(str(meminfo_legacy), str(cg_self), str(cg_root)),
+            5000.0,
+            places=2,
+        )
+
+        # Missing /proc/meminfo + missing cgroup -> graceful None.
+        self.assertIsNone(
+            read_memory_usage_mb(str(base / "missing"), str(base / "no_cg"), str(cg_root))
+        )
+
+        # /proc/stat delta calculation: busy_delta=75, total_delta=100 -> 75.0%.
+        proc_stat = base / "stat"
+        proc_stat.write_text("cpu  150 0 25 225 0 0 0 0 0 0\n", encoding="utf-8")
+        self.assertAlmostEqual(
+            read_cpu_usage_pct(proc_stat=str(proc_stat), prev_stat=(100, 300)),
+            75.0,
+            places=2,
+        )
+
+        # loadavg normalized by cgroup v2 cpu.max (200000/100000 = 2.0 CPUs on an 8-CPU host).
+        (cg_leaf / "cpu.max").write_text("200000 100000\n", encoding="utf-8")
+        self.assertAlmostEqual(
+            read_cpu_usage_pct(
+                cgroup_self=str(cg_self),
+                cgroup_root=str(cg_root),
+                loadavg_fn=lambda: (1.5, 1.0, 0.8),
+                cpu_count_fn=lambda: 8,
+            ),
+            75.0,
+            places=2,
+        )
+
+        # Uncapped cpu.max -> normalizes by host cpu_count (8 CPUs: 2.0 / 8 * 100 = 25.0%).
+        (cg_leaf / "cpu.max").write_text("max 100000\n", encoding="utf-8")
+        self.assertAlmostEqual(
+            read_cpu_usage_pct(
+                cgroup_self=str(cg_self),
+                cgroup_root=str(cg_root),
+                loadavg_fn=lambda: (2.0, 1.0, 0.8),
+                cpu_count_fn=lambda: 8,
+            ),
+            25.0,
+            places=2,
+        )
+
+        # Unavailable loadavg -> graceful None.
+        def no_loadavg():
+            raise OSError("unsupported")
+
+        self.assertIsNone(read_cpu_usage_pct(loadavg_fn=no_loadavg))
 
 
 class RecoveryUnlimitedAndSagaTests(unittest.TestCase):

@@ -10,19 +10,29 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, deque
-import copy
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 from typing import Any
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from _quintet_common import (  # noqa: E402
+    GIT_ENV_DROP as _GIT_ENV_DROP,
+    atomic_write_json as _common_atomic_write_json,
+    clean_git_env as _clean_git_env,
+)
+
 NET_FILENAME = "net.json"
 LEDGER_NET_FILENAME = "ledger-net.json"
 
@@ -30,29 +40,6 @@ _V2_WORKSPACE_SCRIPT = _SCRIPTS_DIR / "v2-workspace.py"
 _WORKTREE_PLACEMENT_SCRIPT = _SCRIPTS_DIR / "worktree-placement.py"
 _V2_CONTRACT_SCRIPT = _SCRIPTS_DIR / "v2-contract.py"
 _V2_GATE_SCRIPT = _SCRIPTS_DIR / "v2-gate.py"
-
-_GIT_ENV_DROP = frozenset({
-    "GIT_DIR",
-    "GIT_COMMON_DIR",
-    "GIT_WORK_TREE",
-    "GIT_IMPLICIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_QUARANTINE_PATH",
-    "GIT_NAMESPACE",
-    "GIT_PREFIX",
-    "GIT_SHALLOW_FILE",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_CONFIG",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_CEILING_DIRECTORIES",
-    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-    "GIT_EXTERNAL_DIFF",
-})
 
 
 def _load_sibling(module_name: str, filename: str) -> Any:
@@ -77,17 +64,6 @@ class DriverError(Exception):
         super().__init__(message)
         self.code = code
         self.payload = payload
-
-
-def _clean_git_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_DROP}
-    env.update(
-        LC_ALL="C",
-        GIT_OPTIONAL_LOCKS="0",
-        GIT_NO_REPLACE_OBJECTS="1",
-        GIT_ADVICE="0",
-    )
-    return env
 
 
 def _run_subprocess(cmd: list[str], *, cwd: str | Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -214,6 +190,427 @@ def _worktree_checked_out_branch(repo_root: str, target_branch: str) -> tuple[bo
     return primary_on_target, other_wt
 
 
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_JOIN_LINE_RE = re.compile(r"^\s*(?:[-*]\s+)?`?JOIN;\s*(.+?)\s*`?$", re.MULTILINE)
+
+
+def _cleanup_spawn_worktree(repo_root: str, wt_path: str | None, branch: str | None) -> None:
+    """Best-effort cleanup of a newly created worktree and branch after a failed spawn."""
+    if wt_path:
+        _run_git(repo_root, "worktree", "remove", "--force", wt_path, check=False)
+        if os.path.exists(wt_path):
+            shutil.rmtree(wt_path, ignore_errors=True)
+    if branch:
+        _run_git(repo_root, "branch", "-D", branch, check=False)
+    _run_git(repo_root, "worktree", "prune", check=False)
+
+
+def _parse_join_verdict_text(
+    text: str,
+    *,
+    source: str,
+    default_project: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Parse one or more Vera JOIN verdict lines from text."""
+    verdicts: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    matches = _JOIN_LINE_RE.findall(text)
+    if not matches:
+        errors.append(
+            {
+                "reason": "invalid_join_verdict",
+                "source": source,
+                "detail": "no JOIN verdict line found",
+            }
+        )
+        return verdicts, errors
+
+    for line_idx, body in enumerate(matches, start=1):
+        fields: dict[str, str] = {}
+        bad_field: str | None = None
+        for raw_seg in body.split(";"):
+            seg = raw_seg.strip()
+            if not seg:
+                continue
+            m = re.match(r"^([A-Z_]+):?\s+(.+)$", seg)
+            if not m:
+                bad_field = f"malformed segment {seg!r}"
+                break
+            key, val = m.group(1), m.group(2).strip()
+            if key in fields:
+                bad_field = f"duplicate field {key!r}"
+                break
+            fields[key] = val
+        if bad_field is not None:
+            errors.append(
+                {
+                    "reason": "invalid_join_verdict",
+                    "source": source,
+                    "line": line_idx,
+                    "detail": bad_field,
+                }
+            )
+            continue
+
+        missing = [k for k in ("VERDICT", "INTEGRATION_REF", "BASE", "INPUT_REFS") if k not in fields]
+        if missing:
+            errors.append(
+                {
+                    "reason": "invalid_join_verdict",
+                    "source": source,
+                    "line": line_idx,
+                    "detail": f"missing required JOIN fields: {', '.join(missing)}",
+                }
+            )
+            continue
+
+        status = fields["VERDICT"].strip()
+        if status not in ("PASS", "FAIL", "NOT RUN", "BLOCKED"):
+            errors.append(
+                {
+                    "reason": "invalid_join_verdict",
+                    "source": source,
+                    "line": line_idx,
+                    "detail": f"invalid VERDICT value {status!r}",
+                }
+            )
+            continue
+
+        iref = fields["INTEGRATION_REF"].strip()
+        int_branch, sep, int_sha = iref.rpartition("@")
+        if not sep or not int_branch or not _SHA_RE.fullmatch(int_sha):
+            errors.append(
+                {
+                    "reason": "invalid_join_verdict",
+                    "source": source,
+                    "line": line_idx,
+                    "detail": f"malformed INTEGRATION_REF {iref!r}",
+                }
+            )
+            continue
+
+        base = fields["BASE"].strip()
+        if not _SHA_RE.fullmatch(base):
+            errors.append(
+                {
+                    "reason": "invalid_join_verdict",
+                    "source": source,
+                    "line": line_idx,
+                    "detail": f"malformed BASE {base!r}",
+                }
+            )
+            continue
+
+        raw_inputs = [item.strip() for item in fields["INPUT_REFS"].split(",") if item.strip()]
+        input_refs: dict[str, str] = {}
+        input_err: str | None = None
+        if not raw_inputs:
+            input_err = "empty INPUT_REFS"
+        else:
+            for item in raw_inputs:
+                if "=" not in item:
+                    input_err = f"malformed INPUT_REFS entry {item!r}"
+                    break
+                sid_part, _, ref_part = item.partition("=")
+                sid_clean = sid_part.strip()
+                ref_clean = ref_part.strip()
+                if not sid_clean or not ref_clean:
+                    input_err = f"malformed INPUT_REFS entry {item!r}"
+                    break
+                if "@" in ref_clean:
+                    _, _, ref_sha_part = ref_clean.rpartition("@")
+                else:
+                    ref_sha_part = ref_clean
+                if not _SHA_RE.fullmatch(ref_sha_part):
+                    input_err = f"invalid SHA in INPUT_REFS entry {item!r}"
+                    break
+                if sid_clean in input_refs:
+                    input_err = f"duplicate stream {sid_clean!r} in INPUT_REFS"
+                    break
+                input_refs[sid_clean] = ref_clean
+        if input_err is not None:
+            errors.append(
+                {
+                    "reason": "invalid_join_verdict",
+                    "source": source,
+                    "line": line_idx,
+                    "detail": input_err,
+                }
+            )
+            continue
+
+        contract_digests: dict[str, str] | None = None
+        if "CONTRACT_DIGESTS" in fields:
+            raw_cd = fields["CONTRACT_DIGESTS"].strip()
+            if raw_cd.lower() == "none":
+                contract_digests = {}
+            else:
+                contract_digests = {}
+                cd_err: str | None = None
+                for item in (part.strip() for part in raw_cd.split(",") if part.strip()):
+                    if "=" not in item:
+                        cd_err = f"malformed CONTRACT_DIGESTS entry {item!r}"
+                        break
+                    sid_part, _, dig_part = item.partition("=")
+                    sid_clean = sid_part.strip()
+                    dig_clean = dig_part.strip().lower()
+                    if not sid_clean or not _SHA256_RE.fullmatch(dig_clean):
+                        cd_err = f"invalid digest in CONTRACT_DIGESTS entry {item!r}"
+                        break
+                    if sid_clean in contract_digests:
+                        cd_err = f"duplicate stream {sid_clean!r} in CONTRACT_DIGESTS"
+                        break
+                    contract_digests[sid_clean] = dig_clean
+                if cd_err is not None or not contract_digests:
+                    errors.append(
+                        {
+                            "reason": "invalid_join_verdict",
+                            "source": source,
+                            "line": line_idx,
+                            "detail": cd_err or "empty CONTRACT_DIGESTS",
+                        }
+                    )
+                    continue
+
+        project = fields.get("PROJECT") or default_project
+        verdicts.append(
+            {
+                "source": source,
+                "project": project,
+                "verdict": status,
+                "integration_ref": iref,
+                "integration_branch": int_branch,
+                "integration_sha_raw": int_sha.lower(),
+                "base": base.lower(),
+                "input_refs": input_refs,
+                "contract_digests": contract_digests,
+            }
+        )
+
+    return verdicts, errors
+
+
+def _split_tagged_path(raw: str) -> tuple[str | None, Path]:
+    if "=" in raw:
+        tag, _, rest = raw.partition("=")
+        if tag and "/" not in tag and "\\" not in tag and not os.path.exists(raw):
+            return tag.strip(), Path(rest.strip())
+    return None, Path(raw)
+
+
+def _load_join_verdicts(
+    state_dir: Path,
+    explicit_paths: list[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    entries: list[tuple[str | None, Path]] = []
+    if explicit_paths:
+        for raw in explicit_paths:
+            entries.append(_split_tagged_path(raw))
+    else:
+        for name in ("join-verdict.txt", "join-verdicts.txt"):
+            cand = state_dir / name
+            if cand.is_file():
+                entries.append((None, cand))
+        verdicts_dir = state_dir / "verdicts"
+        if verdicts_dir.is_dir():
+            for cand in sorted(verdicts_dir.iterdir()):
+                if cand.is_file() and cand.suffix in (".txt", ".md"):
+                    entries.append((None, cand))
+
+    parsed: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for tag, path in entries:
+        if not path.is_file():
+            errors.append(
+                {
+                    "reason": "missing_join_verdict_file",
+                    "source": str(path),
+                    "detail": f"JOIN verdict file not found: {path}",
+                }
+            )
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(
+                {
+                    "reason": "invalid_join_verdict",
+                    "source": str(path),
+                    "detail": f"cannot read JOIN verdict file: {exc}",
+                }
+            )
+            continue
+        vlist, verrs = _parse_join_verdict_text(text, source=str(path), default_project=tag)
+        parsed.extend(vlist)
+        errors.extend(verrs)
+    return parsed, errors
+
+
+def _load_contract_manifests(
+    state_dir: Path,
+    explicit_paths: list[str],
+) -> tuple[dict[str, tuple[Path, dict[str, Any]]], list[dict[str, Any]]]:
+    entries: list[tuple[str | None, Path]] = []
+    if explicit_paths:
+        for raw in explicit_paths:
+            entries.append(_split_tagged_path(raw))
+    else:
+        for dirname in ("contracts", "contract-manifests"):
+            cdir = state_dir / dirname
+            if cdir.is_dir():
+                for cand in sorted(cdir.glob("*.json")):
+                    if cand.is_file():
+                        entries.append((None, cand))
+
+    manifests: dict[str, tuple[Path, dict[str, Any]]] = {}
+    errors: list[dict[str, Any]] = []
+    for tag, path in entries:
+        if not path.is_file():
+            errors.append(
+                {
+                    "reason": "contract_manifest_invalid",
+                    "source": str(path),
+                    "detail": f"contract manifest not found: {path}",
+                }
+            )
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            errors.append(
+                {
+                    "reason": "contract_manifest_invalid",
+                    "source": str(path),
+                    "detail": f"malformed contract manifest: {exc}",
+                }
+            )
+            continue
+        if not isinstance(data, dict):
+            errors.append(
+                {
+                    "reason": "contract_manifest_invalid",
+                    "source": str(path),
+                    "detail": "contract manifest must be a JSON object",
+                }
+            )
+            continue
+        sid = tag or data.get("stream")
+        if not isinstance(sid, str) or not sid.strip():
+            errors.append(
+                {
+                    "reason": "contract_manifest_invalid",
+                    "source": str(path),
+                    "detail": "contract manifest missing valid 'stream' field",
+                }
+            )
+            continue
+        sid = sid.strip()
+        if sid in manifests:
+            errors.append(
+                {
+                    "reason": "contract_manifest_invalid",
+                    "stream": sid,
+                    "source": str(path),
+                    "detail": f"duplicate contract manifest for stream {sid!r}",
+                }
+            )
+            continue
+        manifests[sid] = (path, data)
+    return manifests, errors
+
+
+def _verify_contract_manifest_real(
+    manifest_path: Path,
+    worktree: str,
+) -> tuple[bool, dict[str, Any] | None, str | None]:
+    cmd = [
+        sys.executable,
+        str(_V2_CONTRACT_SCRIPT),
+        "verify-manifest",
+        "--manifest",
+        str(manifest_path),
+        "--worktree",
+        str(worktree),
+        "--json",
+    ]
+    proc = _run_subprocess(cmd)
+    payload: dict[str, Any] | None = None
+    if proc.stdout.strip():
+        try:
+            payload = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            payload = None
+    if proc.returncode == 0 and isinstance(payload, dict) and payload.get("ok") is True:
+        return True, payload, None
+    detail = (proc.stderr or proc.stdout or f"exit:{proc.returncode}").strip()
+    return False, payload, detail
+
+
+def _integrate_streams_in_temp_worktree(
+    repo_root: str,
+    target_branch: str,
+    base_sha: str,
+    stream_refs: list[tuple[str, str]],
+) -> str:
+    """Integrate 2+ streams onto a single commit in a temporary detached worktree.
+
+    Always removes the temporary worktree in a `finally` block.
+    """
+    tmp_parent = tempfile.mkdtemp(prefix="quintet-v4-integrate-")
+    tmp_wt = os.path.join(tmp_parent, "wt")
+    try:
+        _run_git(repo_root, "worktree", "add", "--detach", tmp_wt, base_sha)
+        for sid, ref_sha in stream_refs:
+            cur_head = _run_git(tmp_wt, "rev-parse", "--verify", "HEAD").stdout.strip()
+            if (
+                _run_git(tmp_wt, "merge-base", "--is-ancestor", cur_head, ref_sha, check=False).returncode
+                == 0
+            ):
+                _run_git(tmp_wt, "merge", "--ff-only", ref_sha)
+            else:
+                msg = f"Merge stream {sid} ({ref_sha[:12]}) into {target_branch}"
+                merge_proc = _run_git(
+                    tmp_wt,
+                    "-c",
+                    "user.name=Quintet Integration",
+                    "-c",
+                    "user.email=quintet@local",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "merge",
+                    "--no-ff",
+                    "--no-edit",
+                    "-m",
+                    msg,
+                    ref_sha,
+                    check=False,
+                )
+                if merge_proc.returncode != 0:
+                    _run_git(tmp_wt, "merge", "--abort", check=False)
+                    detail = (merge_proc.stderr or merge_proc.stdout).strip()
+                    raise DriverError(
+                        f"integration merge conflict on stream {sid!r} into {target_branch!r}: {detail}",
+                        code=1,
+                    )
+        integration_sha = _run_git(tmp_wt, "rev-parse", "--verify", "HEAD").stdout.strip()
+        if (
+            _run_git(
+                repo_root, "merge-base", "--is-ancestor", base_sha, integration_sha, check=False
+            ).returncode
+            != 0
+        ):
+            raise DriverError(
+                f"integration commit {integration_sha} is not a descendant of {target_branch}@{base_sha}",
+                code=1,
+            )
+        return integration_sha
+    finally:
+        _run_git(repo_root, "worktree", "remove", "--force", tmp_wt, check=False)
+        shutil.rmtree(tmp_parent, ignore_errors=True)
+        _run_git(repo_root, "worktree", "prune", check=False)
+
+
 def _compute_real_contract_digest(worktree: str, export_globs: list[str]) -> str:
     cmd = [
         sys.executable,
@@ -323,31 +720,7 @@ def _validate_workspaces_real(
 
 
 def _atomic_write_json_0600(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(data, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(path.parent),
-            prefix=f".{path.name}.tmp-",
-            delete=False,
-        ) as tmp:
-            tmp_path = tmp.name
-            os.fchmod(tmp.fileno(), 0o600)
-            tmp.write(serialized)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+    _common_atomic_write_json(path, data, sort_keys=True, indent=2, mode=0o600)
 
 
 def _load_net(state_dir: Path) -> dict[str, Any]:
@@ -394,6 +767,9 @@ def _build_ledger_net_spec(net: dict[str, Any]) -> dict[str, Any]:
             "digests": {},
             "verdict": None,
             "error_hash": None,
+            "failure_class": None,
+            "recovery_hint": None,
+            "last_failure": None,
             "landed_sha": None,
             "base_sha": stream.get("base") or None,
         }
@@ -520,105 +896,139 @@ def _cmd_init(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
 def _cmd_spawn(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     state_dir = Path(args.state_dir)
-    net = _load_net(state_dir)
-    stream = _require_stream(net, args.stream)
-    sid = stream["id"]
-
     ledger = v4_ledger.NetLedger(state_dir)
-    marking = _require_initialized_marking(ledger)
-    tokens = marking.get("tokens") or []
+    _require_initialized_marking(ledger)
 
-    pending_tok = f"P_pending:{sid}"
-    if pending_tok not in tokens:
-        raise DriverError(f"stream {sid!r} is not in P_pending", code=1)
+    created_wt: tuple[str, str, str] | None = None
 
-    _, parents, _ = _dependency_maps(net)
-    upstream_digests: dict[str, str] = {}
-    for up in parents.get(sid, []):
-        up_ready = f"P_ready_to_land:{up}" in tokens or f"P_landed:{up}" in tokens
-        contract_tok = f"P_contract:{up}->{sid}"
-        if not up_ready or contract_tok not in tokens:
-            raise DriverError(
-                f"upstream dependency {up!r} for stream {sid!r} is not satisfied "
-                f"(ready={up_ready}, contract={contract_tok in tokens})",
-                code=1,
+    def _txn(ctx: Any) -> dict[str, Any]:
+        nonlocal created_wt
+        net = _load_net(state_dir)
+        stream = _require_stream(net, args.stream)
+        sid = stream["id"]
+
+        marking = ctx.marking
+        tokens = marking.get("tokens") or []
+        unlimited_set = set(marking.get("unlimited_places") or [])
+
+        pending_tok = f"P_pending:{sid}"
+        if pending_tok not in tokens:
+            raise DriverError(f"stream {sid!r} is not in P_pending", code=1)
+
+        _, parents, _ = _dependency_maps(net)
+        upstream_digests: dict[str, str] = {}
+        for up in parents.get(sid, []):
+            up_ready = f"P_ready_to_land:{up}" in tokens or f"P_landed:{up}" in tokens
+            contract_tok = f"P_contract:{up}->{sid}"
+            if not up_ready or contract_tok not in tokens:
+                raise DriverError(
+                    f"upstream dependency {up!r} for stream {sid!r} is not satisfied "
+                    f"(ready={up_ready}, contract={contract_tok in tokens})",
+                    code=1,
+                )
+            up_meta = (marking.get("streams") or {}).get(up, {})
+            up_export = (up_meta.get("digests") or {}).get("export")
+            if up_export:
+                upstream_digests[f"upstream:{up}"] = up_export
+
+        locks = _stream_lock_tokens(stream)
+        permits = _stream_permit_tokens(stream, net["limits"])
+        consumed = [pending_tok] + locks + permits
+        produced = [f"P_active:{sid}"]
+
+        # Verify all required tokens are available before creating any worktree on disk.
+        avail = Counter(tokens)
+        req = Counter(tok for tok in consumed if tok not in unlimited_set)
+        for tok, needed in req.items():
+            if avail[tok] < needed:
+                raise v4_ledger.TokenConservationError(
+                    f"transition 'T_spawn' cannot consume missing token {tok!r}"
+                )
+
+        meta: dict[str, Any] = {"pid": args.pid}
+        if upstream_digests:
+            meta["digests"] = upstream_digests
+
+        wt_meta: dict[str, Any] = {}
+        if args.repo_root:
+            repo_root = os.path.realpath(args.repo_root)
+            ws_default_branch = (
+                ((net.get("workspaces") or {}).get(stream["project"]) or {}).get("default_branch")
+                or None
             )
-        up_meta = (marking.get("streams") or {}).get(up, {})
-        up_export = (up_meta.get("digests") or {}).get("export")
-        if up_export:
-            upstream_digests[f"upstream:{up}"] = up_export
+            base_branch, base_sha = _parse_base_spec(
+                repo_root,
+                args.base or stream.get("base") or None,
+                default_branch=ws_default_branch,
+            )
+            task_id = (
+                _sanitize_task_id(args.task_id)
+                if args.task_id
+                else _sanitize_task_id(state_dir.name)
+            )
+            wt_cmd = [
+                sys.executable,
+                str(_WORKTREE_PLACEMENT_SCRIPT),
+                "--repo",
+                repo_root,
+                "create",
+                "stream",
+                "--task",
+                task_id,
+                "--stream",
+                sid,
+                "--commit",
+                base_sha,
+            ]
+            wt_proc = _run_subprocess(wt_cmd)
+            if wt_proc.returncode != 0:
+                detail = (wt_proc.stderr or wt_proc.stdout).strip()
+                raise DriverError(
+                    f"worktree-placement.py create failed for {sid!r}: {detail}", code=1
+                )
+            try:
+                wt_info = json.loads(wt_proc.stdout)
+            except json.JSONDecodeError as exc:
+                raise DriverError(
+                    f"malformed JSON from worktree-placement.py: {exc}", code=1
+                ) from exc
+            created_wt = (repo_root, wt_info["worktree"], wt_info["branch"])
+            wt_meta = {
+                "repo_root": repo_root,
+                "worktree_path": wt_info["worktree"],
+                "base_branch": base_branch,
+                "target_branch": base_branch,
+                "base_sha": base_sha,
+                "stream_branch": wt_info["branch"],
+            }
+            meta.update(wt_meta)
 
-    locks = _stream_lock_tokens(stream)
-    permits = _stream_permit_tokens(stream, net["limits"])
-    consumed = [pending_tok] + locks + permits
-    produced = [f"P_active:{sid}"]
-
-    meta: dict[str, Any] = {"pid": args.pid}
-    if upstream_digests:
-        meta["digests"] = upstream_digests
-
-    wt_meta: dict[str, Any] = {}
-    if args.repo_root:
-        repo_root = os.path.realpath(args.repo_root)
-        ws_default_branch = (
-            ((net.get("workspaces") or {}).get(stream["project"]) or {}).get("default_branch")
-            or None
+        evt = ctx.emit(
+            tx="T_spawn",
+            stream=sid,
+            project=stream["project"],
+            consumed=consumed,
+            produced=produced,
+            meta=meta,
         )
-        base_branch, base_sha = _parse_base_spec(
-            repo_root,
-            args.base or stream.get("base") or None,
-            default_branch=ws_default_branch,
-        )
-        task_id = _sanitize_task_id(args.task_id) if args.task_id else _sanitize_task_id(state_dir.name)
-        wt_cmd = [
-            sys.executable,
-            str(_WORKTREE_PLACEMENT_SCRIPT),
-            "--repo",
-            repo_root,
-            "create",
-            "stream",
-            "--task",
-            task_id,
-            "--stream",
-            sid,
-            "--commit",
-            base_sha,
-        ]
-        wt_proc = _run_subprocess(wt_cmd)
-        if wt_proc.returncode != 0:
-            detail = (wt_proc.stderr or wt_proc.stdout).strip()
-            raise DriverError(f"worktree-placement.py create failed for {sid!r}: {detail}", code=1)
-        try:
-            wt_info = json.loads(wt_proc.stdout)
-        except json.JSONDecodeError as exc:
-            raise DriverError(f"malformed JSON from worktree-placement.py: {exc}", code=1) from exc
-        wt_meta = {
-            "repo_root": repo_root,
-            "worktree_path": wt_info["worktree"],
-            "base_branch": base_branch,
-            "target_branch": base_branch,
-            "base_sha": base_sha,
-            "stream_branch": wt_info["branch"],
+        resp: dict[str, Any] = {
+            "ok": True,
+            "stream": sid,
+            "transition": "T_spawn",
+            "state": f"P_active:{sid}",
+            "pid": args.pid,
+            "event": evt,
         }
-        meta.update(wt_meta)
+        resp.update(wt_meta)
+        return resp
 
-    evt = ledger.append(
-        tx="T_spawn",
-        stream=sid,
-        project=stream["project"],
-        consumed=consumed,
-        produced=produced,
-        meta=meta,
-    )
-    resp: dict[str, Any] = {
-        "ok": True,
-        "stream": sid,
-        "transition": "T_spawn",
-        "state": f"P_active:{sid}",
-        "pid": args.pid,
-        "event": evt,
-    }
-    resp.update(wt_meta)
+    try:
+        _, resp = ledger.run_locked_transaction(_txn)
+    except BaseException:
+        if created_wt is not None:
+            _cleanup_spawn_worktree(*created_wt)
+        raise
+
     return 0, resp
 
 
@@ -630,6 +1040,236 @@ def _stream_state_token(tokens: list[str], sid: str, states: tuple[str, ...]) ->
     return None
 
 
+def _classify_failure(
+    detail: str | None,
+    *,
+    explicit: str | None = None,
+    default: str = "unknown",
+) -> str:
+    if explicit is not None:
+        validated = v4_ledger.validate_failure_class(explicit)
+        if validated is not None:
+            return validated
+    text = (detail or "").lower()
+    if text:
+        if any(
+            kw in text
+            for kw in (
+                "merge conflict",
+                "conflict",
+                "non-fast-forward",
+                "not fast-forward",
+                "not a descendant",
+                "does not descend",
+                "base ref stale",
+            )
+        ):
+            return "merge_conflict"
+        if any(kw in text for kw in ("contract", "digest", "manifest")):
+            return "contract_drift"
+        if any(
+            kw in text
+            for kw in (
+                "ownership",
+                "out of scope",
+                "out-of-scope",
+                "readonly",
+                "is not clean",
+                "linear commits",
+            )
+        ):
+            return "ownership"
+        if any(kw in text for kw in ("flake", "flaky", "timeout", "timed out")):
+            return "flake"
+        if any(kw in text for kw in ("test", "lint", "pytest", "unittest", "assert")):
+            return "test_fail"
+    validated_default = v4_ledger.validate_failure_class(default)
+    return validated_default or "unknown"
+
+
+def _run_shell_gate_cmd(cmd: str, cwd: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        shell=True,
+        cwd=cwd,
+        env=_clean_git_env(),
+        capture_output=True,
+        text=True,
+        errors="surrogateescape",
+    )
+
+
+def _run_mechanical_gates(
+    *,
+    sid: str,
+    project: str | None,
+    worktree: str,
+    base_arg: str,
+    writes: list[str],
+    export_globs: list[str],
+    contract_manifest: str | None,
+    lint_cmds: list[str],
+    test_cmds: list[str],
+    mech_cmds: list[str],
+) -> dict[str, Any]:
+    """Stage 1 deterministic mechanical gates (always run before Vera)."""
+    checks: list[dict[str, Any]] = []
+    computed_digest: str | None = None
+
+    # 1a. Ownership & worktree hygiene via v2-gate.py (NO Vera verdict flags)
+    gate_cmd = [
+        sys.executable,
+        str(_V2_GATE_SCRIPT),
+        "verify-stream",
+        "--stream",
+        sid,
+        "--worktree",
+        worktree,
+        "--base",
+        base_arg,
+    ]
+    for w in writes:
+        gate_cmd.extend(["--write", w])
+    if project:
+        gate_cmd.extend(["--project", project])
+
+    gate_proc = _run_subprocess(gate_cmd)
+    if gate_proc.returncode != 0:
+        detail = (gate_proc.stderr or gate_proc.stdout or f"exit:{gate_proc.returncode}").strip()
+        fc = _classify_failure(detail, default="ownership")
+        checks.append(
+            {
+                "name": "v2-gate:ownership",
+                "ok": False,
+                "returncode": gate_proc.returncode,
+                "failure_class": fc,
+                "detail": detail,
+            }
+        )
+        return {
+            "ok": False,
+            "checks": checks,
+            "failure_class": fc,
+            "detail": detail,
+            "error_hash": hashlib.sha256(detail.encode("utf-8", errors="replace")).hexdigest(),
+            "computed_digest": None,
+        }
+    checks.append({"name": "v2-gate:ownership", "ok": True, "returncode": 0})
+
+    # 1b. Contract manifest verification (if provided)
+    if contract_manifest:
+        mpath = Path(contract_manifest)
+        if not mpath.is_file():
+            detail = f"contract manifest not found: {mpath}"
+            checks.append(
+                {
+                    "name": "v2-contract:verify-manifest",
+                    "ok": False,
+                    "failure_class": "contract_drift",
+                    "detail": detail,
+                }
+            )
+            return {
+                "ok": False,
+                "checks": checks,
+                "failure_class": "contract_drift",
+                "detail": detail,
+                "error_hash": hashlib.sha256(detail.encode("utf-8", errors="replace")).hexdigest(),
+                "computed_digest": None,
+            }
+        ok_m, _mpayload, mdetail = _verify_contract_manifest_real(mpath, worktree)
+        if not ok_m:
+            detail = mdetail or f"contract manifest verification failed: {mpath}"
+            checks.append(
+                {
+                    "name": "v2-contract:verify-manifest",
+                    "ok": False,
+                    "failure_class": "contract_drift",
+                    "detail": detail,
+                }
+            )
+            return {
+                "ok": False,
+                "checks": checks,
+                "failure_class": "contract_drift",
+                "detail": detail,
+                "error_hash": hashlib.sha256(detail.encode("utf-8", errors="replace")).hexdigest(),
+                "computed_digest": None,
+            }
+        checks.append({"name": "v2-contract:verify-manifest", "ok": True})
+
+    # 1c. Contract export digest verification (if export globs declared)
+    if export_globs:
+        try:
+            computed_digest = _compute_real_contract_digest(worktree, export_globs)
+            checks.append({"name": "v2-contract:digest", "ok": True, "digest": computed_digest})
+        except DriverError as exc:
+            detail = str(exc)
+            checks.append(
+                {
+                    "name": "v2-contract:digest",
+                    "ok": False,
+                    "failure_class": "contract_drift",
+                    "detail": detail,
+                }
+            )
+            return {
+                "ok": False,
+                "checks": checks,
+                "failure_class": "contract_drift",
+                "detail": detail,
+                "error_hash": hashlib.sha256(detail.encode("utf-8", errors="replace")).hexdigest(),
+                "computed_digest": None,
+            }
+
+    # 1d. Optional repeatable lint / test / mechanical commands inside worktree
+    cmd_queue: list[tuple[str, str]] = (
+        [("lint", c) for c in lint_cmds]
+        + [("test", c) for c in test_cmds]
+        + [("mech", c) for c in mech_cmds]
+    )
+    for kind, cmd_str in cmd_queue:
+        proc = _run_shell_gate_cmd(cmd_str, worktree)
+        if proc.returncode != 0:
+            out = (proc.stderr or proc.stdout or f"exit:{proc.returncode}").strip()
+            detail = f"{kind} command failed (exit {proc.returncode}): {cmd_str}\n{out}".strip()
+            checks.append(
+                {
+                    "name": f"cmd:{kind}",
+                    "cmd": cmd_str,
+                    "ok": False,
+                    "returncode": proc.returncode,
+                    "failure_class": "test_fail",
+                    "detail": out,
+                }
+            )
+            return {
+                "ok": False,
+                "checks": checks,
+                "failure_class": "test_fail",
+                "detail": detail,
+                "error_hash": hashlib.sha256(detail.encode("utf-8", errors="replace")).hexdigest(),
+                "computed_digest": computed_digest,
+            }
+        checks.append(
+            {
+                "name": f"cmd:{kind}",
+                "cmd": cmd_str,
+                "ok": True,
+                "returncode": 0,
+            }
+        )
+
+    return {
+        "ok": True,
+        "checks": checks,
+        "failure_class": None,
+        "detail": None,
+        "error_hash": None,
+        "computed_digest": computed_digest,
+    }
+
+
 def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     state_dir = Path(args.state_dir)
     net = _load_net(state_dir)
@@ -638,7 +1278,6 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     ledger = v4_ledger.NetLedger(state_dir)
     marking = _require_initialized_marking(ledger)
-    tokens = marking.get("tokens") or []
     smeta = (marking.get("streams") or {}).get(sid, {})
 
     active_tok = f"P_active:{sid}"
@@ -646,7 +1285,17 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     verifying_tok = f"P_verifying:{sid}"
     inflight_states = ("P_ready_to_land", "P_active", "P_verifying", "P_recovering")
 
-    real_mode = bool(args.worktree or args.exec)
+    explicit_failure_class = v4_ledger.validate_failure_class(
+        getattr(args, "failure_class", None)
+    )
+    mechanical_only = bool(getattr(args, "mechanical_only", False))
+    lint_cmds = list(getattr(args, "lint_cmd", None) or [])
+    test_cmds = list(getattr(args, "test_cmd", None) or [])
+    mech_cmds = list(getattr(args, "mech_cmd", None) or [])
+    contract_manifest = getattr(args, "contract_manifest", None)
+    failure_message = getattr(args, "failure_message", None)
+
+    real_mode = bool(args.worktree or args.exec or mechanical_only)
     real_head_sha: str | None = None
     real_worktree: str | None = None
     real_export_globs: list[str] = []
@@ -655,6 +1304,10 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     real_base_sha: str | None = None
     real_error_hash: str | None = None
     real_gate_detail: str | None = None
+    stage1_result: dict[str, Any] | None = None
+    verify_stage = "synthetic"
+    vera_skipped = False
+    resolved_failure_class: str | None = None
 
     if real_mode:
         raw_wt = args.worktree or smeta.get("worktree_path")
@@ -713,48 +1366,108 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 code=2,
             )
 
-        gate_cmd = [
-            sys.executable,
-            str(_V2_GATE_SCRIPT),
-            "verify-stream",
-            "--stream",
-            sid,
-            "--worktree",
-            real_worktree,
-            "--base",
-            base_arg,
-        ]
-        for w in writes:
-            gate_cmd.extend(["--write", w])
-        if stream.get("project"):
-            gate_cmd.extend(["--project", stream["project"]])
-        if args.verdict_file:
-            expected_ref = f"{wt_branch}@{real_head_sha}" if wt_branch else real_head_sha
-            gate_cmd.extend(
-                [
+        real_export_globs = (
+            list(args.export_globs)
+            if args.export_globs
+            else list(stream.get("contract_exports") or [])
+        )
+
+        # Stage 1: Deterministic mechanical gates (ALWAYS before Vera)
+        stage1_result = _run_mechanical_gates(
+            sid=sid,
+            project=stream.get("project"),
+            worktree=real_worktree,
+            base_arg=base_arg,
+            writes=writes,
+            export_globs=real_export_globs,
+            contract_manifest=contract_manifest,
+            lint_cmds=lint_cmds,
+            test_cmds=test_cmds,
+            mech_cmds=mech_cmds,
+        )
+
+        if mechanical_only:
+            ok_s1 = bool(stage1_result["ok"])
+            fc_s1 = None if ok_s1 else (explicit_failure_class or stage1_result["failure_class"] or "unknown")
+            mech_resp: dict[str, Any] = {
+                "ok": ok_s1,
+                "stream": sid,
+                "stage": "mechanical",
+                "mechanical_only": True,
+                "verdict": "PASS" if ok_s1 else "FAIL",
+                "failure_class": fc_s1,
+                "error_hash": stage1_result["error_hash"],
+                "recovery_hint": v4_ledger.recovery_hint_for(fc_s1),
+                "checks": stage1_result["checks"],
+                "ref": real_head_sha,
+            }
+            if stage1_result["detail"]:
+                mech_resp["gate_detail"] = stage1_result["detail"]
+            if stage1_result["computed_digest"]:
+                mech_resp["digest"] = stage1_result["computed_digest"]
+            return (0 if ok_s1 else 1), mech_resp
+
+        if not stage1_result["ok"]:
+            # Fail fast before evaluating Vera's verdict
+            verdict = "FAIL"
+            verify_stage = "mechanical"
+            vera_skipped = True
+            real_gate_detail = stage1_result["detail"]
+            real_error_hash = stage1_result["error_hash"]
+            resolved_failure_class = explicit_failure_class or stage1_result["failure_class"] or "unknown"
+        else:
+            # Stage 2: Vera verdict evaluation (only after Stage 1 passes)
+            if args.verdict_file:
+                verify_stage = "vera"
+                expected_ref = f"{wt_branch}@{real_head_sha}" if wt_branch else real_head_sha
+                vera_cmd = [
+                    sys.executable,
+                    str(_V2_GATE_SCRIPT),
+                    "verify-stream",
+                    "--stream",
+                    sid,
+                    "--worktree",
+                    real_worktree,
+                    "--base",
+                    base_arg,
                     "--landing",
                     "--expected-ref",
                     expected_ref,
                     "--verdict-file",
                     args.verdict_file,
                 ]
-            )
-
-        gate_proc = _run_subprocess(gate_cmd)
-        if gate_proc.returncode == 0:
-            verdict = "PASS"
-        else:
-            verdict = "FAIL"
-            real_gate_detail = (gate_proc.stderr or gate_proc.stdout or f"exit:{gate_proc.returncode}").strip()
-            real_error_hash = hashlib.sha256(
-                real_gate_detail.encode("utf-8", errors="replace")
-            ).hexdigest()
-
-        real_export_globs = (
-            list(args.export_globs)
-            if args.export_globs
-            else list(stream.get("contract_exports") or [])
-        )
+                for w in writes:
+                    vera_cmd.extend(["--write", w])
+                if stream.get("project"):
+                    vera_cmd.extend(["--project", stream["project"]])
+                vera_proc = _run_subprocess(vera_cmd)
+                if vera_proc.returncode == 0:
+                    verdict = "PASS"
+                else:
+                    verdict = "FAIL"
+                    real_gate_detail = (
+                        vera_proc.stderr or vera_proc.stdout or f"exit:{vera_proc.returncode}"
+                    ).strip()
+                    real_error_hash = hashlib.sha256(
+                        real_gate_detail.encode("utf-8", errors="replace")
+                    ).hexdigest()
+                    resolved_failure_class = _classify_failure(
+                        real_gate_detail,
+                        explicit=explicit_failure_class,
+                        default="unknown",
+                    )
+            elif args.verdict:
+                verify_stage = "vera"
+                verdict = args.verdict
+                if verdict == "FAIL":
+                    resolved_failure_class = _classify_failure(
+                        failure_message,
+                        explicit=explicit_failure_class,
+                        default="unknown",
+                    )
+            else:
+                verify_stage = "mechanical"
+                verdict = "PASS"
     else:
         if not args.verdict:
             raise DriverError(
@@ -762,306 +1475,304 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 code=2,
             )
         verdict = args.verdict
-
-    def _sim_append(
-        sim: dict[str, Any],
-        batch: list[dict[str, Any]],
-        tx: str,
-        st: str,
-        project: str | None,
-        consumed: list[str],
-        produced: list[str],
-        meta: dict[str, Any],
-    ) -> None:
-        spec = {
-            "tx": tx,
-            "stream": st,
-            "project": project,
-            "consumed": consumed,
-            "produced": produced,
-            "meta": meta,
-        }
-        tmp_event = {
-            "seq": int(sim["seq"]) + 1,
-            "ts": v4_ledger._utc_now_iso(),
-            "tx": tx,
-            "stream": st,
-            "project": project,
-            "consumed": consumed,
-            "produced": produced,
-            "meta": meta,
-            "prev_hash": sim["last_hash"],
-        }
-        tmp_event["hash"] = v4_ledger._compute_event_hash(tmp_event)
-        v4_ledger._apply_event_to_marking(sim, tmp_event)
-        batch.append(spec)
-
-    if verdict == "PASS":
-        is_reverify = False
-        if active_tok in tokens:
-            source_tok = active_tok
-        elif ready_tok in tokens:
-            source_tok = ready_tok
-            is_reverify = True
-        else:
-            raise DriverError(
-                f"stream {sid!r} must be in P_active or P_ready_to_land to verify PASS",
-                code=1,
+        if verdict == "FAIL":
+            resolved_failure_class = _classify_failure(
+                failure_message,
+                explicit=explicit_failure_class,
+                default="unknown",
             )
 
-        old_export_digest = (smeta.get("digests") or {}).get("export")
-        if args.digest and args.digest.strip():
-            new_digest = args.digest.strip()
-        elif real_mode and real_worktree and real_export_globs:
-            new_digest = _compute_real_contract_digest(real_worktree, real_export_globs)
-        else:
-            new_digest = hashlib.sha256(f"{sid}:pass".encode("utf-8")).hexdigest()
+    def _txn(ctx: Any) -> dict[str, Any]:
+        cur_net = _load_net(state_dir)
+        cur_stream = _require_stream(cur_net, sid)
+        cur_marking = ctx.marking
+        cur_tokens = cur_marking.get("tokens") or []
+        cur_smeta = (cur_marking.get("streams") or {}).get(sid, {})
 
-        sim = copy.deepcopy(marking)
-        batch: list[dict[str, Any]] = []
+        if verdict == "PASS":
+            is_reverify = False
+            if active_tok in cur_tokens:
+                source_tok = active_tok
+            elif ready_tok in cur_tokens:
+                source_tok = ready_tok
+                is_reverify = True
+            else:
+                raise DriverError(
+                    f"stream {sid!r} must be in P_active or P_ready_to_land to verify PASS",
+                    code=1,
+                )
 
-        _sim_append(
-            sim,
-            batch,
-            tx="T_verify",
-            st=sid,
-            project=stream["project"],
-            consumed=[source_tok],
-            produced=[verifying_tok],
-            meta={"verdict": "PASS"},
-        )
+            old_export_digest = (cur_smeta.get("digests") or {}).get("export")
+            if args.digest and args.digest.strip():
+                new_digest = args.digest.strip()
+            elif stage1_result and stage1_result.get("computed_digest"):
+                new_digest = str(stage1_result["computed_digest"])
+            elif real_mode and real_worktree and real_export_globs:
+                new_digest = _compute_real_contract_digest(real_worktree, real_export_globs)
+            else:
+                new_digest = hashlib.sha256(f"{sid}:pass".encode("utf-8")).hexdigest()
 
-        adj, _, _ = _dependency_maps(net)
-        cur_tokens = sim.get("tokens") or []
-        contract_tokens = [
-            f"P_contract:{sid}->{consumer}"
-            for consumer in adj.get(sid, [])
-            if f"P_contract:{sid}->{consumer}" not in cur_tokens
-        ]
-        released_permits = [] if is_reverify else _stream_permit_tokens(stream, net["limits"])
+            ctx.emit(
+                tx="T_verify",
+                stream=sid,
+                project=cur_stream["project"],
+                consumed=[source_tok],
+                produced=[verifying_tok],
+                meta={"verdict": "PASS"},
+            )
 
-        accept_meta: dict[str, Any] = {
-            "verdict": "PASS",
-            "pid": None,
-            "error_hash": None,
-            "repeat_count": 0,
-            "digests": {"export": new_digest},
-        }
-        if real_mode:
-            accept_meta["ref"] = real_head_sha
-            accept_meta["worktree_path"] = real_worktree
-            if real_repo_root:
-                accept_meta["repo_root"] = real_repo_root
-            if real_base_branch:
-                accept_meta["base_branch"] = real_base_branch
-                accept_meta["target_branch"] = real_base_branch
-            if real_base_sha:
-                accept_meta["base_sha"] = real_base_sha
-            if real_export_globs:
-                accept_meta["export_globs"] = real_export_globs
+            adj, _, _ = _dependency_maps(cur_net)
+            live_tokens = cur_marking.get("tokens") or []
+            contract_tokens = [
+                f"P_contract:{sid}->{consumer}"
+                for consumer in adj.get(sid, [])
+                if f"P_contract:{sid}->{consumer}" not in live_tokens
+            ]
+            released_permits = [] if is_reverify else _stream_permit_tokens(cur_stream, cur_net["limits"])
 
-        _sim_append(
-            sim,
-            batch,
-            tx="T_accept",
-            st=sid,
-            project=stream["project"],
-            consumed=[verifying_tok],
-            produced=[ready_tok] + released_permits + contract_tokens,
-            meta=accept_meta,
-        )
+            accept_meta: dict[str, Any] = {
+                "verdict": "PASS",
+                "pid": None,
+                "error_hash": None,
+                "failure_class": None,
+                "recovery_hint": None,
+                "last_failure": None,
+                "repeat_count": 0,
+                "digests": {"export": new_digest},
+            }
+            if real_mode:
+                accept_meta["ref"] = real_head_sha
+                accept_meta["worktree_path"] = real_worktree
+                if real_repo_root:
+                    accept_meta["repo_root"] = real_repo_root
+                if real_base_branch:
+                    accept_meta["base_branch"] = real_base_branch
+                    accept_meta["target_branch"] = real_base_branch
+                if real_base_sha:
+                    accept_meta["base_sha"] = real_base_sha
+                if real_export_globs:
+                    accept_meta["export_globs"] = real_export_globs
 
-        cutoff_results: list[dict[str, Any]] = []
-        to_invalidate: deque[str] = deque()
-        seen_invalidate: set[str] = set()
+            accept_evt = ctx.emit(
+                tx="T_accept",
+                stream=sid,
+                project=cur_stream["project"],
+                consumed=[verifying_tok],
+                produced=[ready_tok] + released_permits + contract_tokens,
+                meta=accept_meta,
+            )
 
-        for consumer in adj.get(sid, []):
-            cur_toks = sim.get("tokens") or []
-            c_state = _stream_state_token(cur_toks, consumer, inflight_states)
-            if c_state is None:
-                continue
-            c_meta = (sim.get("streams") or {}).get(consumer, {})
-            verified_digest = (c_meta.get("digests") or {}).get(f"upstream:{sid}") or old_export_digest
-            if not verified_digest:
-                continue
-            res = v4_net.eval_early_cutoff(verified_digest, new_digest)
-            if not res["invalidate"]:
-                _sim_append(
-                    sim,
-                    batch,
-                    tx="T_early_cutoff",
-                    st=consumer,
-                    project=net["streams"][consumer]["project"],
-                    consumed=[],
-                    produced=[],
-                    meta={"digests": {f"upstream:{sid}": new_digest}},
+            cutoff_results: list[dict[str, Any]] = []
+            to_invalidate: deque[str] = deque()
+            seen_invalidate: set[str] = set()
+
+            for consumer in adj.get(sid, []):
+                cur_toks = cur_marking.get("tokens") or []
+                c_state = _stream_state_token(cur_toks, consumer, inflight_states)
+                if c_state is None:
+                    continue
+                c_meta = (cur_marking.get("streams") or {}).get(consumer, {})
+                verified_digest = (c_meta.get("digests") or {}).get(f"upstream:{sid}") or old_export_digest
+                if not verified_digest:
+                    continue
+                res = v4_net.eval_early_cutoff(verified_digest, new_digest)
+                if not res["invalidate"]:
+                    ctx.emit(
+                        tx="T_early_cutoff",
+                        stream=consumer,
+                        project=cur_net["streams"][consumer]["project"],
+                        consumed=[],
+                        produced=[],
+                        meta={"digests": {f"upstream:{sid}": new_digest}},
+                    )
+                    cutoff_results.append(
+                        {"stream": consumer, "transition": "T_early_cutoff", "invalidate": False}
+                    )
+                else:
+                    if consumer not in seen_invalidate:
+                        seen_invalidate.add(consumer)
+                        to_invalidate.append(consumer)
+
+            while to_invalidate:
+                target = to_invalidate.popleft()
+                cur_toks = cur_marking.get("tokens") or []
+                t_state = _stream_state_token(cur_toks, target, inflight_states)
+                if t_state is None:
+                    continue
+                t_meta = (cur_marking.get("streams") or {}).get(target, {})
+                held_reclaimable = [
+                    tok
+                    for tok in (t_meta.get("held_tokens") or [])
+                    if tok.startswith(("P_lock:", "P_permit:"))
+                ]
+                out_contracts = [
+                    f"P_contract:{target}->{nxt}"
+                    for nxt in adj.get(target, [])
+                    if f"P_contract:{target}->{nxt}" in cur_toks
+                ]
+                ctx.emit(
+                    tx="T_invalidate",
+                    stream=target,
+                    project=cur_net["streams"][target]["project"],
+                    consumed=[t_state] + out_contracts,
+                    produced=[f"P_pending:{target}"] + held_reclaimable,
+                    meta={"verdict": None, "pid": None},
                 )
                 cutoff_results.append(
-                    {"stream": consumer, "transition": "T_early_cutoff", "invalidate": False}
+                    {"stream": target, "transition": "T_invalidate", "invalidate": True}
                 )
-            else:
-                if consumer not in seen_invalidate:
-                    seen_invalidate.add(consumer)
-                    to_invalidate.append(consumer)
+                for nxt in adj.get(target, []):
+                    if nxt not in seen_invalidate:
+                        seen_invalidate.add(nxt)
+                        to_invalidate.append(nxt)
 
-        while to_invalidate:
-            target = to_invalidate.popleft()
-            cur_toks = sim.get("tokens") or []
-            t_state = _stream_state_token(cur_toks, target, inflight_states)
-            if t_state is None:
-                continue
-            t_meta = (sim.get("streams") or {}).get(target, {})
-            held_reclaimable = [
-                tok
-                for tok in (t_meta.get("held_tokens") or [])
-                if tok.startswith(("P_lock:", "P_permit:"))
-            ]
-            out_contracts = [
-                f"P_contract:{target}->{nxt}"
-                for nxt in adj.get(target, [])
-                if f"P_contract:{target}->{nxt}" in cur_toks
-            ]
-            _sim_append(
-                sim,
-                batch,
-                tx="T_invalidate",
-                st=target,
-                project=net["streams"][target]["project"],
-                consumed=[t_state] + out_contracts,
-                produced=[f"P_pending:{target}"] + held_reclaimable,
-                meta={"verdict": None, "pid": None},
-            )
-            cutoff_results.append(
-                {"stream": target, "transition": "T_invalidate", "invalidate": True}
-            )
-            for nxt in adj.get(target, []):
-                if nxt not in seen_invalidate:
-                    seen_invalidate.add(nxt)
-                    to_invalidate.append(nxt)
+            resp: dict[str, Any] = {
+                "ok": True,
+                "stream": sid,
+                "verdict": "PASS",
+                "stage": verify_stage,
+                "transition": "T_accept",
+                "state": ready_tok,
+                "digest": new_digest,
+                "cutoff": cutoff_results,
+                "event": accept_evt,
+            }
+            if stage1_result is not None:
+                resp["mechanical_checks"] = stage1_result["checks"]
+            if real_mode and real_head_sha:
+                resp["ref"] = real_head_sha
+            return resp
 
-        emitted = ledger.append_batch(batch)
-        accept_evt = emitted[1]
+        # verdict == "FAIL"
+        if active_tok not in cur_tokens:
+            raise DriverError(f"stream {sid!r} must be in P_active to verify FAIL", code=1)
 
-        resp: dict[str, Any] = {
-            "ok": True,
-            "stream": sid,
-            "verdict": "PASS",
-            "transition": "T_accept",
-            "state": ready_tok,
-            "digest": new_digest,
-            "cutoff": cutoff_results,
-            "event": accept_evt,
+        attempt = int(cur_smeta.get("attempt") or 0) + 1
+        error_hash = args.error_hash or real_error_hash
+        if error_hash is not None:
+            prev_hash = cur_smeta.get("error_hash")
+            prev_repeat = int(cur_smeta.get("repeat_count") or 0)
+            repeat_count = prev_repeat + 1 if prev_hash == error_hash else 1
+        else:
+            repeat_count = 0
+
+        failure_class = resolved_failure_class or "unknown"
+        recovery_hint = v4_ledger.recovery_hint_for(failure_class)
+        last_failure = failure_message or real_gate_detail
+
+        limits = cur_net.get("limits") or {}
+        attempt_limit = int(limits.get("attempt_limit", 0))
+        stagnation_limit = int(limits.get("stagnation_limit", 0))
+
+        ctx.emit(
+            tx="T_verify",
+            stream=sid,
+            project=cur_stream["project"],
+            consumed=[active_tok],
+            produced=[verifying_tok],
+            meta={
+                "verdict": "FAIL",
+                "failure_class": failure_class,
+                "error_hash": error_hash,
+                "recovery_hint": recovery_hint,
+                "last_failure": last_failure,
+            },
+        )
+
+        can_recover = (attempt_limit == 0 or attempt < attempt_limit) and (
+            stagnation_limit == 0 or repeat_count < stagnation_limit
+        )
+
+        fail_meta: dict[str, Any] = {
+            "attempt": attempt,
+            "repeat_count": repeat_count,
+            "error_hash": error_hash,
+            "failure_class": failure_class,
+            "recovery_hint": recovery_hint,
+            "last_failure": last_failure,
+            "verdict": "FAIL",
+            "pid": None,
         }
         if real_mode and real_head_sha:
-            resp["ref"] = real_head_sha
-        return 0, resp
+            fail_meta["ref"] = real_head_sha
+        if real_mode and real_worktree:
+            fail_meta["worktree_path"] = real_worktree
 
-    # verdict == "FAIL"
-    if active_tok not in tokens:
-        raise DriverError(f"stream {sid!r} must be in P_active to verify FAIL", code=1)
+        if can_recover:
+            rec_evt = ctx.emit(
+                tx="T_recover",
+                stream=sid,
+                project=cur_stream["project"],
+                consumed=[verifying_tok],
+                produced=[f"P_recovering:{sid}"],
+                meta=dict(fail_meta),
+            )
+            fail_resp: dict[str, Any] = {
+                "ok": True,
+                "stream": sid,
+                "verdict": "FAIL",
+                "stage": verify_stage,
+                "vera_skipped": vera_skipped,
+                "transition": "T_recover",
+                "state": f"P_recovering:{sid}",
+                "attempt": attempt,
+                "repeat_count": repeat_count,
+                "error_hash": error_hash,
+                "failure_class": failure_class,
+                "recovery_hint": recovery_hint,
+                "halted": False,
+                "event": rec_evt,
+            }
+            if stage1_result is not None:
+                fail_resp["mechanical_checks"] = stage1_result["checks"]
+            if real_mode and real_head_sha:
+                fail_resp["ref"] = real_head_sha
+            if real_gate_detail:
+                fail_resp["gate_detail"] = real_gate_detail
+            if last_failure:
+                fail_resp["last_failure"] = last_failure
+            return fail_resp
 
-    attempt = int(smeta.get("attempt") or 0) + 1
-    error_hash = args.error_hash or real_error_hash
-    if error_hash is not None:
-        prev_hash = smeta.get("error_hash")
-        prev_repeat = int(smeta.get("repeat_count") or 0)
-        repeat_count = prev_repeat + 1 if prev_hash == error_hash else 1
-    else:
-        repeat_count = 0
-
-    limits = net.get("limits") or {}
-    attempt_limit = int(limits.get("attempt_limit", 0))
-    stagnation_limit = int(limits.get("stagnation_limit", 0))
-
-    sim = copy.deepcopy(marking)
-    batch = []
-    _sim_append(
-        sim,
-        batch,
-        tx="T_verify",
-        st=sid,
-        project=stream["project"],
-        consumed=[active_tok],
-        produced=[verifying_tok],
-        meta={"verdict": "FAIL"},
-    )
-
-    can_recover = (attempt_limit == 0 or attempt < attempt_limit) and (
-        stagnation_limit == 0 or repeat_count < stagnation_limit
-    )
-
-    fail_meta: dict[str, Any] = {
-        "attempt": attempt,
-        "repeat_count": repeat_count,
-        "error_hash": error_hash,
-        "verdict": "FAIL",
-        "pid": None,
-    }
-    if real_mode and real_head_sha:
-        fail_meta["ref"] = real_head_sha
-    if real_mode and real_worktree:
-        fail_meta["worktree_path"] = real_worktree
-
-    if can_recover:
-        _sim_append(
-            sim,
-            batch,
-            tx="T_recover",
-            st=sid,
-            project=stream["project"],
+        # Halt: release all held locks and permits
+        cur_meta = (cur_marking.get("streams") or {}).get(sid, {})
+        held_all = sorted(cur_meta.get("held_tokens") or [])
+        halt_evt = ctx.emit(
+            tx="T_halt",
+            stream=sid,
+            project=cur_stream["project"],
             consumed=[verifying_tok],
-            produced=[f"P_recovering:{sid}"],
+            produced=[f"P_failed:{sid}"] + held_all,
             meta=dict(fail_meta),
         )
-        emitted = ledger.append_batch(batch)
-        fail_resp: dict[str, Any] = {
+        halt_resp: dict[str, Any] = {
             "ok": True,
             "stream": sid,
             "verdict": "FAIL",
-            "transition": "T_recover",
-            "state": f"P_recovering:{sid}",
+            "stage": verify_stage,
+            "vera_skipped": vera_skipped,
+            "transition": "T_halt",
+            "state": f"P_failed:{sid}",
             "attempt": attempt,
             "repeat_count": repeat_count,
-            "halted": False,
-            "event": emitted[-1],
+            "error_hash": error_hash,
+            "failure_class": failure_class,
+            "recovery_hint": recovery_hint,
+            "halted": True,
+            "released": held_all,
+            "event": halt_evt,
         }
+        if stage1_result is not None:
+            halt_resp["mechanical_checks"] = stage1_result["checks"]
         if real_mode and real_head_sha:
-            fail_resp["ref"] = real_head_sha
+            halt_resp["ref"] = real_head_sha
         if real_gate_detail:
-            fail_resp["gate_detail"] = real_gate_detail
-        return 0, fail_resp
+            halt_resp["gate_detail"] = real_gate_detail
+        if last_failure:
+            halt_resp["last_failure"] = last_failure
+        return halt_resp
 
-    # Halt: release all held locks and permits
-    cur_meta = (sim.get("streams") or {}).get(sid, {})
-    held_all = sorted(cur_meta.get("held_tokens") or [])
-    _sim_append(
-        sim,
-        batch,
-        tx="T_halt",
-        st=sid,
-        project=stream["project"],
-        consumed=[verifying_tok],
-        produced=[f"P_failed:{sid}"] + held_all,
-        meta=dict(fail_meta),
-    )
-    emitted = ledger.append_batch(batch)
-    halt_resp: dict[str, Any] = {
-        "ok": True,
-        "stream": sid,
-        "verdict": "FAIL",
-        "transition": "T_halt",
-        "state": f"P_failed:{sid}",
-        "attempt": attempt,
-        "repeat_count": repeat_count,
-        "halted": True,
-        "released": held_all,
-        "event": emitted[-1],
-    }
-    if real_mode and real_head_sha:
-        halt_resp["ref"] = real_head_sha
-    if real_gate_detail:
-        halt_resp["gate_detail"] = real_gate_detail
-    return 0, halt_resp
+    _, resp = ledger.run_locked_transaction(_txn)
+    return 0, resp
 
 
 def _cmd_recover(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -1149,18 +1860,23 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     if run_real:
         workspaces = net.get("workspaces") or {}
+        real_groups: dict[tuple[str, str], list[str]] = {}
+        group_tips: dict[tuple[str, str], str] = {}
+        live_digests: dict[str, str] = {}
+
         for sid in order:
             smeta = streams_meta.get(sid) or {}
             repo_root = smeta.get("repo_root")
             ref_sha = smeta.get("ref")
             if not (repo_root and ref_sha):
                 continue
-            if not os.path.isdir(repo_root):
+            repo_real = os.path.realpath(repo_root)
+            if not os.path.isdir(repo_real):
                 conflicts.append({"stream": sid, "reason": "missing_repo_root", "repo_root": repo_root})
                 continue
 
             # 1. Target repo is clean
-            status_proc = _run_git(repo_root, "status", "--porcelain", check=False)
+            status_proc = _run_git(repo_real, "status", "--porcelain", check=False)
             if status_proc.returncode != 0 or status_proc.stdout.strip() != "":
                 conflicts.append({"stream": sid, "reason": "dirty_target_repo", "repo_root": repo_root})
 
@@ -1172,8 +1888,11 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 or (workspaces.get(proj) or {}).get("default_branch")
                 or "main"
             )
+            gkey = (repo_real, target_branch)
+            real_groups.setdefault(gkey, []).append(sid)
+
             tip_proc = _run_git(
-                repo_root, "show-ref", "--verify", "--hash", f"refs/heads/{target_branch}", check=False
+                repo_real, "show-ref", "--verify", "--hash", f"refs/heads/{target_branch}", check=False
             )
             if tip_proc.returncode != 0 or not tip_proc.stdout.strip():
                 conflicts.append(
@@ -1181,9 +1900,10 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 )
             else:
                 target_tip = tip_proc.stdout.strip()
+                group_tips[gkey] = target_tip
                 is_anc = (
                     _run_git(
-                        repo_root, "merge-base", "--is-ancestor", target_tip, ref_sha, check=False
+                        repo_real, "merge-base", "--is-ancestor", target_tip, ref_sha, check=False
                     ).returncode
                     == 0
                 )
@@ -1209,7 +1929,7 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
             # 4. No other linked worktree has target_branch checked out if repo_root is on another branch
             try:
-                primary_on_target, other_wt = _worktree_checked_out_branch(repo_root, target_branch)
+                primary_on_target, other_wt = _worktree_checked_out_branch(repo_real, target_branch)
                 if not primary_on_target and other_wt is not None:
                     conflicts.append(
                         {
@@ -1231,6 +1951,7 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             if recorded_export and export_globs and worktree_path:
                 try:
                     live_digest = _compute_real_contract_digest(worktree_path, list(export_globs))
+                    live_digests[sid] = live_digest
                     if live_digest != recorded_export:
                         conflicts.append(
                             {
@@ -1248,6 +1969,388 @@ def _cmd_preflight_all(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                             "detail": str(exc),
                         }
                     )
+
+        # 6. Combined Vera JOIN verdict verification (fail-closed)
+        explicit_verdicts = list(getattr(args, "join_verdict", None) or []) + list(
+            getattr(args, "verdict_file", None) or []
+        )
+        verdicts, verdict_errors = _load_join_verdicts(state_dir, explicit_verdicts)
+        conflicts.extend(verdict_errors)
+
+        if not real_groups:
+            if not verdicts:
+                conflicts.append(
+                    {
+                        "reason": "missing_join_verdict",
+                        "detail": "preflight-all --exec requires Vera JOIN verdict(s)",
+                    }
+                )
+            elif not any(v["verdict"] == "PASS" for v in verdicts):
+                conflicts.append(
+                    {
+                        "reason": "join_verdict_not_pass",
+                        "detail": "no JOIN verdict with VERDICT PASS found",
+                    }
+                )
+        else:
+            for gkey, group_sids in real_groups.items():
+                repo_real, target_branch = gkey
+                group_projects = {net["streams"][sid]["project"] for sid in group_sids}
+                group_sid_set = set(group_sids)
+
+                matched: list[dict[str, Any]] = []
+                for v in verdicts:
+                    if v["project"] is not None:
+                        if v["project"] in group_projects:
+                            matched.append(v)
+                    elif set(v["input_refs"].keys()) & group_sid_set:
+                        matched.append(v)
+                    elif len(real_groups) == 1:
+                        matched.append(v)
+
+                if not matched:
+                    conflicts.append(
+                        {
+                            "reason": "missing_join_verdict",
+                            "repo_root": repo_real,
+                            "target_branch": target_branch,
+                            "streams": group_sids,
+                        }
+                    )
+                    continue
+                if len(matched) > 1:
+                    conflicts.append(
+                        {
+                            "reason": "ambiguous_join_verdict",
+                            "repo_root": repo_real,
+                            "target_branch": target_branch,
+                            "streams": group_sids,
+                            "count": len(matched),
+                        }
+                    )
+                    continue
+
+                jv = matched[0]
+                if jv["verdict"] != "PASS":
+                    conflicts.append(
+                        {
+                            "reason": "join_verdict_not_pass",
+                            "repo_root": repo_real,
+                            "target_branch": target_branch,
+                            "streams": group_sids,
+                            "verdict": jv["verdict"],
+                        }
+                    )
+
+                target_tip = group_tips.get(gkey)
+                if target_tip:
+                    base_proc = _run_git(
+                        repo_real,
+                        "rev-parse",
+                        "--verify",
+                        "--end-of-options",
+                        f"{jv['base']}^{{commit}}",
+                        check=False,
+                    )
+                    resolved_base = base_proc.stdout.strip() if base_proc.returncode == 0 else None
+                    if resolved_base != target_tip:
+                        conflicts.append(
+                            {
+                                "reason": "join_verdict_base_mismatch",
+                                "repo_root": repo_real,
+                                "target_branch": target_branch,
+                                "expected": target_tip,
+                                "actual": resolved_base or jv["base"],
+                            }
+                        )
+
+                # Verify INTEGRATION_REF resolves, differs from target_branch, is not stale, and covers base + inputs
+                int_branch = jv["integration_branch"]
+                int_sha_raw = jv["integration_sha_raw"]
+                if int_branch == target_branch:
+                    conflicts.append(
+                        {
+                            "reason": "join_verdict_integration_ref_invalid",
+                            "repo_root": repo_real,
+                            "target_branch": target_branch,
+                            "detail": f"INTEGRATION_REF branch must differ from target branch {target_branch!r}",
+                        }
+                    )
+                int_proc = _run_git(
+                    repo_real,
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    f"{int_sha_raw}^{{commit}}",
+                    check=False,
+                )
+                resolved_int = int_proc.stdout.strip() if int_proc.returncode == 0 else None
+                if not resolved_int:
+                    conflicts.append(
+                        {
+                            "reason": "join_verdict_integration_ref_invalid",
+                            "repo_root": repo_real,
+                            "target_branch": target_branch,
+                            "detail": f"INTEGRATION_REF commit not found: {jv['integration_ref']}",
+                        }
+                    )
+                else:
+                    branch_chk = _run_git(
+                        repo_real,
+                        "show-ref",
+                        "--verify",
+                        "--hash",
+                        f"refs/heads/{int_branch}",
+                        check=False,
+                    )
+                    if branch_chk.returncode == 0 and branch_chk.stdout.strip() != resolved_int:
+                        conflicts.append(
+                            {
+                                "reason": "join_verdict_integration_ref_stale",
+                                "repo_root": repo_real,
+                                "target_branch": target_branch,
+                                "expected": resolved_int,
+                                "actual": branch_chk.stdout.strip(),
+                            }
+                        )
+                    if target_tip and (
+                        _run_git(
+                            repo_real,
+                            "merge-base",
+                            "--is-ancestor",
+                            target_tip,
+                            resolved_int,
+                            check=False,
+                        ).returncode
+                        != 0
+                    ):
+                        conflicts.append(
+                            {
+                                "reason": "join_verdict_integration_ref_invalid",
+                                "repo_root": repo_real,
+                                "target_branch": target_branch,
+                                "detail": f"INTEGRATION_REF {resolved_int} is not a descendant of {target_branch}@{target_tip}",
+                            }
+                        )
+
+                # Verify INPUT_REFS matches exact group streams and recorded verified SHAs
+                verdict_sids = set(jv["input_refs"].keys())
+                if verdict_sids != group_sid_set:
+                    conflicts.append(
+                        {
+                            "reason": "join_verdict_input_refs_mismatch",
+                            "repo_root": repo_real,
+                            "target_branch": target_branch,
+                            "expected_streams": sorted(group_sid_set),
+                            "actual_streams": sorted(verdict_sids),
+                        }
+                    )
+                for sid in group_sids:
+                    if sid not in jv["input_refs"]:
+                        continue
+                    smeta = streams_meta.get(sid) or {}
+                    expected_ref_sha = smeta.get("ref")
+                    raw_in_ref = jv["input_refs"][sid]
+                    in_sha_raw = raw_in_ref.rpartition("@")[2] if "@" in raw_in_ref else raw_in_ref
+                    in_proc = _run_git(
+                        repo_real,
+                        "rev-parse",
+                        "--verify",
+                        "--end-of-options",
+                        f"{in_sha_raw}^{{commit}}",
+                        check=False,
+                    )
+                    resolved_in = in_proc.stdout.strip() if in_proc.returncode == 0 else None
+                    if not resolved_in or resolved_in != expected_ref_sha:
+                        conflicts.append(
+                            {
+                                "reason": "join_verdict_input_refs_mismatch",
+                                "stream": sid,
+                                "expected": expected_ref_sha,
+                                "actual": resolved_in or raw_in_ref,
+                            }
+                        )
+                    elif resolved_int and (
+                        _run_git(
+                            repo_real,
+                            "merge-base",
+                            "--is-ancestor",
+                            resolved_in,
+                            resolved_int,
+                            check=False,
+                        ).returncode
+                        != 0
+                    ):
+                        conflicts.append(
+                            {
+                                "reason": "join_verdict_integration_ref_invalid",
+                                "stream": sid,
+                                "detail": f"INTEGRATION_REF {resolved_int} does not include input commit {resolved_in}",
+                            }
+                        )
+
+                # Verify CONTRACT_DIGESTS against recorded and live contract digests
+                exporting_sids = [
+                    sid
+                    for sid in group_sids
+                    if (streams_meta.get(sid) or {}).get("export_globs")
+                    or net["streams"][sid].get("contract_exports")
+                ]
+                cd_map = jv["contract_digests"]
+                if exporting_sids and cd_map is None:
+                    conflicts.append(
+                        {
+                            "reason": "missing_join_contract_digests",
+                            "repo_root": repo_real,
+                            "target_branch": target_branch,
+                            "streams": exporting_sids,
+                        }
+                    )
+                elif cd_map is not None:
+                    for sid in exporting_sids:
+                        expected_dig = live_digests.get(sid) or (
+                            (streams_meta.get(sid) or {}).get("digests") or {}
+                        ).get("export")
+                        actual_dig = cd_map.get(sid)
+                        if not actual_dig or (expected_dig and actual_dig != expected_dig):
+                            conflicts.append(
+                                {
+                                    "reason": "join_verdict_contract_digest_mismatch",
+                                    "stream": sid,
+                                    "expected": expected_dig,
+                                    "actual": actual_dig,
+                                }
+                            )
+                    for cd_sid, cd_val in cd_map.items():
+                        if cd_sid not in net["streams"]:
+                            conflicts.append(
+                                {
+                                    "reason": "join_verdict_contract_digest_mismatch",
+                                    "stream": cd_sid,
+                                    "detail": f"unknown stream {cd_sid!r} in CONTRACT_DIGESTS",
+                                }
+                            )
+                            continue
+                        rec_dig = ((streams_meta.get(cd_sid) or {}).get("digests") or {}).get("export")
+                        if rec_dig and cd_val != rec_dig:
+                            conflicts.append(
+                                {
+                                    "reason": "join_verdict_contract_digest_mismatch",
+                                    "stream": cd_sid,
+                                    "expected": rec_dig,
+                                    "actual": cd_val,
+                                }
+                            )
+
+        # 7. Contract manifest verification (fail-closed for all exporting streams + explicit manifests)
+        explicit_manifests = list(getattr(args, "contract_manifest", None) or [])
+        manifests, manifest_errors = _load_contract_manifests(state_dir, explicit_manifests)
+        conflicts.extend(manifest_errors)
+
+        verified_manifest_sids: set[str] = set()
+        for sid in order:
+            smeta = streams_meta.get(sid) or {}
+            repo_root = smeta.get("repo_root")
+            ref_sha = smeta.get("ref")
+            export_globs = smeta.get("export_globs") or net["streams"][sid].get("contract_exports") or []
+            if not (repo_root and ref_sha and export_globs):
+                continue
+            verified_manifest_sids.add(sid)
+            if sid not in manifests:
+                conflicts.append(
+                    {
+                        "stream": sid,
+                        "reason": "missing_contract_manifest",
+                        "detail": f"stream {sid!r} declares contract_exports but has no contract manifest",
+                    }
+                )
+                continue
+            mpath, mdata = manifests[sid]
+            proj = net["streams"][sid]["project"]
+            if mdata.get("stream") != sid:
+                conflicts.append(
+                    {
+                        "stream": sid,
+                        "reason": "contract_manifest_mismatch",
+                        "detail": f"manifest stream {mdata.get('stream')!r} != {sid!r}",
+                    }
+                )
+                continue
+            if mdata.get("project") != proj:
+                conflicts.append(
+                    {
+                        "stream": sid,
+                        "reason": "contract_manifest_mismatch",
+                        "detail": f"manifest project {mdata.get('project')!r} != {proj!r}",
+                    }
+                )
+                continue
+            mref = str(mdata.get("ref") or "")
+            mref_sha = mref.rpartition("@")[2] if "@" in mref else mref
+            if mref_sha:
+                mref_proc = _run_git(
+                    repo_root,
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    f"{mref_sha}^{{commit}}",
+                    check=False,
+                )
+                resolved_mref = mref_proc.stdout.strip() if mref_proc.returncode == 0 else None
+            else:
+                resolved_mref = None
+            if resolved_mref != ref_sha:
+                conflicts.append(
+                    {
+                        "stream": sid,
+                        "reason": "contract_manifest_mismatch",
+                        "expected": ref_sha,
+                        "actual": resolved_mref or mref,
+                    }
+                )
+                continue
+            recorded_export = (smeta.get("digests") or {}).get("export")
+            if recorded_export and mdata.get("contract_digest") != recorded_export:
+                conflicts.append(
+                    {
+                        "stream": sid,
+                        "reason": "contract_manifest_mismatch",
+                        "expected": recorded_export,
+                        "actual": mdata.get("contract_digest"),
+                    }
+                )
+                continue
+            worktree_path = smeta.get("worktree_path") or mdata.get("worktree")
+            if not worktree_path or not os.path.isdir(str(worktree_path)):
+                conflicts.append(
+                    {
+                        "stream": sid,
+                        "reason": "contract_manifest_invalid",
+                        "detail": f"worktree not found for manifest verification: {worktree_path!r}",
+                    }
+                )
+                continue
+            ok_manifest, mpayload, mdetail = _verify_contract_manifest_real(mpath, str(worktree_path))
+            if not ok_manifest:
+                conflicts.append(
+                    {
+                        "stream": sid,
+                        "reason": "contract_manifest_drift",
+                        "detail": mdetail,
+                        "payload": mpayload,
+                    }
+                )
+
+        for sid, (mpath, _) in manifests.items():
+            if sid not in verified_manifest_sids and sid not in net["streams"]:
+                conflicts.append(
+                    {
+                        "stream": sid,
+                        "reason": "contract_manifest_invalid",
+                        "source": str(mpath),
+                        "detail": f"contract manifest references unknown stream {sid!r}",
+                    }
+                )
 
     if conflicts:
         return 1, {
@@ -1294,6 +2397,7 @@ def _execute_compensation(
 ) -> tuple[list[str], list[str]]:
     compensated: list[str] = []
     released_locks: list[str] = []
+    rolled_back_targets: set[tuple[str, str]] = set()
 
     # 1. Reverse-topological compensation over already-landed streams
     for sid in reversed(order):
@@ -1307,16 +2411,21 @@ def _execute_compensation(
             target_branch = smeta.get("target_branch") or smeta.get("base_branch")
             rollback_meta: dict[str, Any] = {"landed_sha": None}
             if repo_root and base_sha and target_branch and os.path.isdir(repo_root):
-                primary_on_target, other_wt = _worktree_checked_out_branch(repo_root, target_branch)
-                if primary_on_target:
-                    _run_git(repo_root, "reset", "--hard", base_sha)
-                elif other_wt is None:
-                    _run_git(repo_root, "update-ref", f"refs/heads/{target_branch}", base_sha)
-                else:
-                    raise DriverError(
-                        f"cannot rollback {target_branch!r} in {repo_root}: checked out in {other_wt}",
-                        code=1,
+                target_key = (os.path.realpath(repo_root), target_branch)
+                if target_key not in rolled_back_targets:
+                    primary_on_target, other_wt = _worktree_checked_out_branch(
+                        target_key[0], target_branch
                     )
+                    if primary_on_target:
+                        _run_git(target_key[0], "reset", "--hard", base_sha)
+                    elif other_wt is None:
+                        _run_git(target_key[0], "update-ref", f"refs/heads/{target_branch}", base_sha)
+                    else:
+                        raise DriverError(
+                            f"cannot rollback {target_branch!r} in {repo_root}: checked out in {other_wt}",
+                            code=1,
+                        )
+                    rolled_back_targets.add(target_key)
                 rollback_meta["rolled_back_to"] = base_sha
             ledger.append(
                 tx="T_compensate",
@@ -1385,6 +2494,10 @@ def _cmd_land(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     _, _, order = _dependency_maps(net)
     streams_meta_init = marking.get("streams") or {}
+    for sid in order:
+        if f"P_ready_to_land:{sid}" not in tokens:
+            raise DriverError(f"stream {sid!r} is not in P_ready_to_land during landing", code=1)
+
     has_real_bindings = any(
         bool(
             (streams_meta_init.get(sid) or {}).get("repo_root")
@@ -1397,13 +2510,28 @@ def _cmd_land(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     landed: list[dict[str, Any]] = []
 
     def _fail_and_compensate(failed_sid: str, detail: str | None = None) -> tuple[int, dict[str, Any]]:
+        fc = _classify_failure(detail, default="merge_conflict" if detail else "unknown")
+        hint = v4_ledger.recovery_hint_for(fc)
+        err_hash = (
+            hashlib.sha256(detail.encode("utf-8", errors="replace")).hexdigest()
+            if detail
+            else None
+        )
+        comp_meta: dict[str, Any] = {
+            "failure_class": fc,
+            "recovery_hint": hint,
+            "error_hash": err_hash,
+        }
+        if detail:
+            comp_meta["error"] = detail
+            comp_meta["last_failure"] = detail
         ledger.append(
             tx="T_saga_compensate",
             stream=failed_sid,
             project=net["streams"][failed_sid]["project"],
             consumed=["P_saga_commit"],
             produced=["P_saga_compensate"],
-            meta={"error": detail} if detail else {},
+            meta=comp_meta,
         )
         compensated, released_locks = _execute_compensation(
             net, ledger, order, failed_stream=failed_sid
@@ -1412,6 +2540,9 @@ def _cmd_land(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "ok": False,
             "phase": "compensated",
             "failed_stream": failed_sid,
+            "failure_class": fc,
+            "error_hash": err_hash,
+            "recovery_hint": hint,
             "compensated": compensated,
             "released_locks": released_locks,
         }
@@ -1419,24 +2550,16 @@ def _cmd_land(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             payload["error"] = detail
         return 1, payload
 
-    for idx, sid in enumerate(order):
-        if args.fail_stream and sid == args.fail_stream:
-            return _fail_and_compensate(sid)
-
-        cur_marking = ledger.status()
-        cur_toks = cur_marking.get("tokens") or []
-        ready_tok = f"P_ready_to_land:{sid}"
-        if ready_tok not in cur_toks:
-            raise DriverError(f"stream {sid!r} is not in P_ready_to_land during landing", code=1)
-
-        smeta = (cur_marking.get("streams") or {}).get(sid, {})
-        held_locks = [
-            tok for tok in (smeta.get("held_tokens") or []) if tok.startswith("P_lock:")
-        ]
-
+    # Group real-bound streams by (repo_root, target_branch) preserving topological order.
+    # Synthetic/dry-run streams remain single-stream units in topological order.
+    units: list[dict[str, Any]] = []
+    real_unit_index: dict[tuple[str, str], int] = {}
+    for sid in order:
+        smeta = streams_meta_init.get(sid) or {}
         repo_root = smeta.get("repo_root")
         ref_sha = smeta.get("ref")
         if run_real and repo_root and ref_sha:
+            repo_real = os.path.realpath(repo_root)
             proj = net["streams"][sid]["project"]
             target_branch = (
                 smeta.get("target_branch")
@@ -1444,59 +2567,156 @@ def _cmd_land(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 or (workspaces.get(proj) or {}).get("default_branch")
                 or "main"
             )
+            gkey = (repo_real, target_branch)
+            if gkey not in real_unit_index:
+                real_unit_index[gkey] = len(units)
+                units.append(
+                    {
+                        "real": True,
+                        "repo_root": repo_real,
+                        "target_branch": target_branch,
+                        "streams": [],
+                    }
+                )
+            units[real_unit_index[gkey]]["streams"].append((sid, ref_sha))
+        else:
+            units.append({"real": False, "streams": [(sid, None)]})
+
+    # Record each unique (repo_root, target_branch) original pre_land_base_sha ONCE before any mutations.
+    original_base_shas: dict[tuple[str, str], str] = {}
+    for unit in units:
+        if not unit["real"]:
+            continue
+        gkey = (unit["repo_root"], unit["target_branch"])
+        if gkey not in original_base_shas:
             try:
-                pre_land_base_sha = _run_git(
-                    repo_root, "rev-parse", "--verify", f"refs/heads/{target_branch}"
+                original_base_shas[gkey] = _run_git(
+                    gkey[0], "rev-parse", "--verify", f"refs/heads/{gkey[1]}"
                 ).stdout.strip()
-                primary_on_target, other_wt = _worktree_checked_out_branch(repo_root, target_branch)
-                if primary_on_target:
-                    _run_git(repo_root, "merge", "--ff-only", ref_sha)
-                else:
-                    if other_wt is not None:
+            except DriverError as exc:
+                return _fail_and_compensate(unit["streams"][0][0], detail=str(exc))
+
+    for unit_idx, unit in enumerate(units):
+        unit_sids = [sid for sid, _ in unit["streams"]]
+        if args.fail_stream and args.fail_stream in unit_sids:
+            return _fail_and_compensate(args.fail_stream)
+
+        cur_marking = ledger.status()
+        cur_toks = cur_marking.get("tokens") or []
+        for sid in unit_sids:
+            if f"P_ready_to_land:{sid}" not in cur_toks:
+                raise DriverError(f"stream {sid!r} is not in P_ready_to_land during landing", code=1)
+
+        if unit["real"]:
+            repo_real = unit["repo_root"]
+            target_branch = unit["target_branch"]
+            pre_land_base_sha = original_base_shas[(repo_real, target_branch)]
+            stream_refs = unit["streams"]
+            try:
+                primary_on_target, other_wt = _worktree_checked_out_branch(repo_real, target_branch)
+                if not primary_on_target and other_wt is not None:
+                    raise DriverError(
+                        f"target branch {target_branch!r} is checked out in worktree {other_wt}",
+                        code=1,
+                    )
+
+                if len(stream_refs) == 1:
+                    single_sid, single_ref = stream_refs[0]
+                    if (
+                        _run_git(
+                            repo_real,
+                            "merge-base",
+                            "--is-ancestor",
+                            pre_land_base_sha,
+                            single_ref,
+                            check=False,
+                        ).returncode
+                        != 0
+                    ):
                         raise DriverError(
-                            f"target branch {target_branch!r} is checked out in worktree {other_wt}",
+                            f"stream {single_sid!r} ref {single_ref} is not a descendant of "
+                            f"{target_branch}@{pre_land_base_sha}",
                             code=1,
                         )
+                    target_commit = single_ref
+                else:
+                    target_commit = _integrate_streams_in_temp_worktree(
+                        repo_real,
+                        target_branch,
+                        pre_land_base_sha,
+                        stream_refs,
+                    )
+
+                if primary_on_target:
+                    _run_git(repo_real, "merge", "--ff-only", target_commit)
+                else:
                     _run_git(
-                        repo_root,
+                        repo_real,
                         "update-ref",
                         f"refs/heads/{target_branch}",
-                        ref_sha,
+                        target_commit,
                         pre_land_base_sha,
                     )
                 landed_sha = _run_git(
-                    repo_root, "rev-parse", "--verify", f"refs/heads/{target_branch}"
+                    repo_real, "rev-parse", "--verify", f"refs/heads/{target_branch}"
                 ).stdout.strip()
             except DriverError as exc:
-                return _fail_and_compensate(sid, detail=str(exc))
+                return _fail_and_compensate(stream_refs[0][0], detail=str(exc))
 
-            land_meta: dict[str, Any] = {
-                "landed_sha": landed_sha,
-                "base_sha": pre_land_base_sha,
-                "repo_root": repo_root,
-                "target_branch": target_branch,
-            }
+            batch_specs: list[dict[str, Any]] = []
+            for s_idx, (sid, _) in enumerate(stream_refs):
+                smeta = (cur_marking.get("streams") or {}).get(sid, {})
+                held_locks = [
+                    tok for tok in (smeta.get("held_tokens") or []) if tok.startswith("P_lock:")
+                ]
+                consumed = [f"P_ready_to_land:{sid}"]
+                if unit_idx == len(units) - 1 and s_idx == len(stream_refs) - 1:
+                    consumed.append("P_saga_commit")
+                land_meta: dict[str, Any] = {
+                    "landed_sha": landed_sha,
+                    "base_sha": pre_land_base_sha,
+                    "repo_root": repo_real,
+                    "target_branch": target_branch,
+                }
+                batch_specs.append(
+                    {
+                        "tx": "T_land",
+                        "stream": sid,
+                        "project": net["streams"][sid]["project"],
+                        "consumed": consumed,
+                        "produced": [f"P_landed:{sid}"] + held_locks,
+                        "meta": land_meta,
+                    }
+                )
+                landed.append(
+                    {
+                        "stream": sid,
+                        "landed_sha": landed_sha,
+                        "base_sha": pre_land_base_sha,
+                        "repo_root": repo_real,
+                        "target_branch": target_branch,
+                    }
+                )
+            ledger.append_batch(batch_specs)
         else:
+            sid = unit_sids[0]
+            smeta = (cur_marking.get("streams") or {}).get(sid, {})
+            held_locks = [
+                tok for tok in (smeta.get("held_tokens") or []) if tok.startswith("P_lock:")
+            ]
             landed_sha = hashlib.sha256(f"land:{sid}:{cur_marking['seq']}".encode("utf-8")).hexdigest()[:40]
-            land_meta = {"landed_sha": landed_sha}
-
-        consumed = [ready_tok]
-        if idx == len(order) - 1:
-            consumed.append("P_saga_commit")
-        ledger.append(
-            tx="T_land",
-            stream=sid,
-            project=net["streams"][sid]["project"],
-            consumed=consumed,
-            produced=[f"P_landed:{sid}"] + held_locks,
-            meta=land_meta,
-        )
-        land_entry: dict[str, Any] = {"stream": sid, "landed_sha": landed_sha}
-        if "base_sha" in land_meta:
-            land_entry["base_sha"] = land_meta["base_sha"]
-            land_entry["repo_root"] = land_meta["repo_root"]
-            land_entry["target_branch"] = land_meta["target_branch"]
-        landed.append(land_entry)
+            consumed = [f"P_ready_to_land:{sid}"]
+            if unit_idx == len(units) - 1:
+                consumed.append("P_saga_commit")
+            ledger.append(
+                tx="T_land",
+                stream=sid,
+                project=net["streams"][sid]["project"],
+                consumed=consumed,
+                produced=[f"P_landed:{sid}"] + held_locks,
+                meta={"landed_sha": landed_sha},
+            )
+            landed.append({"stream": sid, "landed_sha": landed_sha})
 
     return 0, {
         "ok": True,
@@ -1536,7 +2756,6 @@ def _cmd_compensate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
 def _cmd_extend(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     state_dir = Path(args.state_dir)
-    net = _load_net(state_dir)
     ledger = v4_ledger.NetLedger(state_dir)
     _require_initialized_marking(ledger)
 
@@ -1559,63 +2778,158 @@ def _cmd_extend(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             raise DriverError(str(exc), code=2, payload={"ok": False, "error": str(exc)}) from exc
         add_streams.extend(plan_data["streams"])
 
-    try:
-        updated, report = v4_net.extend_net(
-            net,
-            add_edges=args.add_edge or [],
-            add_locks=args.add_lock or [],
-            add_streams=add_streams,
+    net_path = state_dir / NET_FILENAME
+    ledger_net_path = state_dir / LEDGER_NET_FILENAME
+    inflight_states = ("P_ready_to_land", "P_active", "P_verifying", "P_recovering")
+
+    def _txn(ctx: Any) -> dict[str, Any]:
+        net = _load_net(state_dir)
+        try:
+            updated, report = v4_net.extend_net(
+                net,
+                add_edges=args.add_edge or [],
+                add_locks=args.add_lock or [],
+                add_streams=add_streams,
+            )
+        except v4_net.V4NetError as exc:
+            payload = (
+                exc.details.get("report")
+                if isinstance(getattr(exc, "details", None), dict)
+                else None
+            )
+            raise DriverError(
+                str(exc), code=2, payload=payload or {"ok": False, "error": str(exc)}
+            ) from exc
+
+        old_spec = _build_ledger_net_spec(net)
+        new_spec = _build_ledger_net_spec(updated)
+
+        old_tokens = Counter(old_spec["tokens"])
+        new_tokens = Counter(new_spec["tokens"])
+        delta = new_tokens - old_tokens
+        minted: list[str] = []
+        for tok in sorted(delta):
+            minted.extend([tok] * delta[tok])
+
+        cur_marking = ctx.marking
+        cur_tokens = cur_marking.get("tokens") or []
+        new_stream_ids = [sid for sid in updated["streams"] if sid not in net["streams"]]
+
+        old_adj, _, _ = _dependency_maps(net)
+        new_adj, new_parents, _ = _dependency_maps(updated)
+
+        old_edges: set[tuple[str, str]] = {
+            (u, v) for u, targets in old_adj.items() for v in targets
+        }
+        new_edges: list[tuple[str, str]] = sorted(
+            (u, v)
+            for u, targets in new_adj.items()
+            for v in targets
+            if (u, v) not in old_edges
         )
-    except v4_net.V4NetError as exc:
-        payload = exc.details.get("report") if isinstance(getattr(exc, "details", None), dict) else None
-        raise DriverError(str(exc), code=2, payload=payload or {"ok": False, "error": str(exc)}) from exc
 
-    old_spec = _build_ledger_net_spec(net)
-    new_spec = _build_ledger_net_spec(updated)
+        to_invalidate: deque[str] = deque()
+        seen_invalidate: set[str] = set()
+        for u, v in new_edges:
+            up_ready = f"P_ready_to_land:{u}" in cur_tokens or f"P_landed:{u}" in cur_tokens
+            ctok = f"P_contract:{u}->{v}"
+            if up_ready:
+                if ctok not in cur_tokens and ctok not in minted:
+                    minted.append(ctok)
+            else:
+                v_state = _stream_state_token(cur_tokens, v, inflight_states)
+                if v_state is not None and v not in seen_invalidate:
+                    seen_invalidate.add(v)
+                    to_invalidate.append(v)
 
-    old_tokens = Counter(old_spec["tokens"])
-    new_tokens = Counter(new_spec["tokens"])
-    delta = new_tokens - old_tokens
-    minted: list[str] = []
-    for tok in sorted(delta):
-        minted.extend([tok] * delta[tok])
+        minted.sort()
+        anchor = new_stream_ids[0] if new_stream_ids else next(iter(updated["streams"]))
+        evt = ctx.emit(
+            tx="T_extend",
+            stream=anchor,
+            project=updated["streams"][anchor]["project"],
+            consumed=[],
+            produced=minted,
+            meta={
+                "add_edge": list(args.add_edge or []),
+                "add_lock": list(args.add_lock or []),
+                "added_streams": new_stream_ids,
+                "minted": minted,
+            },
+        )
 
-    _atomic_write_json_0600(state_dir / NET_FILENAME, updated)
-    _atomic_write_json_0600(state_dir / LEDGER_NET_FILENAME, new_spec)
+        invalidated: list[str] = []
+        while to_invalidate:
+            target = to_invalidate.popleft()
+            live_toks = cur_marking.get("tokens") or []
+            t_state = _stream_state_token(live_toks, target, inflight_states)
+            if t_state is None:
+                continue
+            t_meta = (cur_marking.get("streams") or {}).get(target, {})
+            held_reclaimable = [
+                tok
+                for tok in (t_meta.get("held_tokens") or [])
+                if tok.startswith(("P_lock:", "P_permit:"))
+            ]
+            out_contracts = [
+                f"P_contract:{target}->{nxt}"
+                for nxt in new_adj.get(target, [])
+                if f"P_contract:{target}->{nxt}" in live_toks
+            ]
+            ctx.emit(
+                tx="T_invalidate",
+                stream=target,
+                project=updated["streams"][target]["project"],
+                consumed=[t_state] + out_contracts,
+                produced=[f"P_pending:{target}"] + held_reclaimable,
+                meta={"verdict": None, "pid": None, "invalidated_by": "T_extend"},
+            )
+            invalidated.append(target)
+            for nxt in new_adj.get(target, []):
+                if nxt not in seen_invalidate:
+                    seen_invalidate.add(nxt)
+                    to_invalidate.append(nxt)
 
-    cur_marking = _require_initialized_marking(ledger)
-    cur_tokens = cur_marking.get("tokens") or []
-    new_stream_ids = [sid for sid in updated["streams"] if sid not in net["streams"]]
-    _, new_parents, _ = _dependency_maps(updated)
-    for sid in new_stream_ids:
-        for up in new_parents.get(sid, []):
-            up_ready = f"P_ready_to_land:{up}" in cur_tokens or f"P_landed:{up}" in cur_tokens
-            ctok = f"P_contract:{up}->{sid}"
-            if up_ready and ctok not in cur_tokens and ctok not in minted:
-                minted.append(ctok)
-    minted.sort()
-
-    anchor = new_stream_ids[0] if new_stream_ids else next(iter(updated["streams"]))
-    evt = ledger.append(
-        tx="T_extend",
-        stream=anchor,
-        project=updated["streams"][anchor]["project"],
-        consumed=[],
-        produced=minted,
-        meta={
-            "add_edge": list(args.add_edge or []),
-            "add_lock": list(args.add_lock or []),
+        return {
+            "updated": updated,
+            "new_spec": new_spec,
             "added_streams": new_stream_ids,
             "minted": minted,
-        },
-    )
+            "invalidated": invalidated,
+            "report": report,
+            "event": evt,
+        }
+
+    def _persist(_marking: dict[str, Any], _events: list[dict[str, Any]], tx_res: dict[str, Any]) -> None:
+        old_net_bytes = net_path.read_bytes() if net_path.is_file() else None
+        old_ledger_net_bytes = ledger_net_path.read_bytes() if ledger_net_path.is_file() else None
+        try:
+            _atomic_write_json_0600(net_path, tx_res["updated"])
+            _atomic_write_json_0600(ledger_net_path, tx_res["new_spec"])
+        except BaseException:
+            if old_net_bytes is not None:
+                try:
+                    _atomic_write_json_0600(net_path, json.loads(old_net_bytes.decode("utf-8")))
+                except BaseException:
+                    pass
+            if old_ledger_net_bytes is not None:
+                try:
+                    _atomic_write_json_0600(
+                        ledger_net_path, json.loads(old_ledger_net_bytes.decode("utf-8"))
+                    )
+                except BaseException:
+                    pass
+            raise
+
+    _, tx_res = ledger.run_locked_transaction(_txn, on_persist=_persist)
     return 0, {
         "ok": True,
         "transition": "T_extend",
-        "added_streams": new_stream_ids,
-        "minted": minted,
-        "report": report,
-        "event": evt,
+        "added_streams": tx_res["added_streams"],
+        "minted": tx_res["minted"],
+        "invalidated": tx_res["invalidated"],
+        "report": tx_res["report"],
+        "event": tx_res["event"],
     }
 
 
@@ -1628,7 +2942,242 @@ def _cmd_replay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 def _cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     ledger = v4_ledger.NetLedger(args.state_dir)
     marking = ledger.status()
+    streams = marking.get("streams")
+    if isinstance(streams, dict):
+        for smeta in streams.values():
+            if isinstance(smeta, dict):
+                fc = smeta.get("failure_class")
+                if fc and not smeta.get("recovery_hint"):
+                    smeta["recovery_hint"] = v4_ledger.recovery_hint_for(fc)
     return 0, marking
+
+
+_ALL_STREAM_STATES = (
+    "P_pending",
+    "P_active",
+    "P_verifying",
+    "P_recovering",
+    "P_ready_to_land",
+    "P_landed",
+    "P_compensated",
+    "P_failed",
+)
+
+
+def _infer_brief_transition(state_token: str | None) -> str:
+    if not state_token:
+        return "T_spawn"
+    prefix = state_token.split(":", 1)[0]
+    if prefix == "P_pending":
+        return "T_spawn"
+    if prefix in ("P_recovering", "P_failed"):
+        return "T_retry"
+    if prefix in ("P_active", "P_verifying", "P_ready_to_land"):
+        return "T_verify"
+    return "T_spawn"
+
+
+def _collect_upstream_diff(
+    repo_root: str,
+    base_sha: str,
+    tip_sha: str,
+) -> dict[str, Any] | None:
+    if not (repo_root and base_sha and tip_sha and os.path.isdir(repo_root)):
+        return None
+    stat_proc = _run_git(repo_root, "diff", "--stat", f"{base_sha}..{tip_sha}", check=False)
+    if stat_proc.returncode != 0:
+        return None
+    names_proc = _run_git(repo_root, "diff", "--name-only", f"{base_sha}..{tip_sha}", check=False)
+    if names_proc.returncode != 0:
+        return None
+    changed_files = [ln.strip() for ln in names_proc.stdout.splitlines() if ln.strip()]
+    diff_stat = stat_proc.stdout.strip()
+    if not changed_files and not diff_stat:
+        return None
+    return {
+        "base": base_sha,
+        "tip": tip_sha,
+        "changed_files": changed_files,
+        "diff_stat": diff_stat,
+    }
+
+
+def _format_brief_markdown(brief: dict[str, Any]) -> str:
+    sid = brief["stream"]
+    tx = brief["transition"]
+    checkout = brief.get("checkout") or brief.get("workspace") or "(unassigned)"
+    branch_label = brief.get("stream_branch") or brief.get("target_branch") or ""
+    checkout_part = f"{checkout} ({branch_label})" if branch_label else str(checkout)
+
+    lines: list[str] = [
+        f"WORKFLOW: v4  STREAM {sid}  TRANSITION {tx}  CHECKOUT {checkout_part}",
+        f"PROJECT: {brief['project']}",
+    ]
+    if brief.get("workspace"):
+        lines.append(f"WORKSPACE: {brief['workspace']}")
+    if brief.get("target_branch"):
+        lines.append(f"TARGET_BRANCH: {brief['target_branch']}")
+    if brief.get("state"):
+        lines.append(f"STATE: {brief['state']}")
+    if brief.get("ref"):
+        lines.append(f"REF: {brief['ref']}")
+    if brief.get("base_sha"):
+        lines.append(f"BASE: {brief['base_sha']}")
+
+    writes = brief.get("write_ownership") or []
+    lines.append(f"WRITE OWNERSHIP: {', '.join(writes) if writes else 'none'}")
+
+    exports = brief.get("contract_exports") or []
+    if exports:
+        lines.append(f"CONTRACT_EXPORTS: {', '.join(exports)}")
+
+    bindings = brief.get("contract_bindings") or []
+    if bindings:
+        rendered_bindings: list[str] = []
+        for b in bindings:
+            paths_str = ",".join(b.get("paths") or []) or "*"
+            dig = b.get("expected_digest") or "pending"
+            rendered_bindings.append(f"{b['upstream']}({paths_str})={dig}")
+        lines.append(f"CONTRACT_BINDINGS: {'; '.join(rendered_bindings)}")
+
+    up_diffs = brief.get("upstream_diffs") or []
+    if up_diffs:
+        lines.append("")
+        lines.append("## UPSTREAM_DIFFS")
+        for ud in up_diffs:
+            lines.append(f"### {ud['stream']} ({ud['base'][:12]}..{ud['tip'][:12]})")
+            if ud.get("changed_files"):
+                lines.append(f"Changed files: {', '.join(ud['changed_files'])}")
+            if ud.get("diff_stat"):
+                lines.append("```")
+                lines.append(ud["diff_stat"])
+                lines.append("```")
+
+    last_fail = brief.get("last_failure")
+    if isinstance(last_fail, dict):
+        lines.append("")
+        lines.append("## LAST_FAILURE")
+        lines.append(f"- failure_class: {last_fail.get('failure_class') or 'unknown'}")
+        if last_fail.get("error_hash"):
+            lines.append(f"- error_hash: {last_fail['error_hash']}")
+        lines.append(
+            f"- attempt: {last_fail.get('attempt', 0)} (repeat_count: {last_fail.get('repeat_count', 0)})"
+        )
+        if last_fail.get("recovery_hint"):
+            lines.append(f"- recovery_hint: {last_fail['recovery_hint']}")
+        if last_fail.get("message"):
+            lines.append(f"- message: {last_fail['message']}")
+
+    return "\n".join(lines)
+
+
+def _cmd_brief(args: argparse.Namespace) -> tuple[int, Any]:
+    state_dir = Path(args.state_dir)
+    net = _load_net(state_dir)
+    stream = _require_stream(net, args.stream)
+    sid = stream["id"]
+
+    ledger = v4_ledger.NetLedger(state_dir)
+    marking = _require_initialized_marking(ledger)
+    tokens = marking.get("tokens") or []
+    streams_meta = marking.get("streams") or {}
+    smeta = streams_meta.get(sid) or {}
+
+    state_tok = _stream_state_token(tokens, sid, _ALL_STREAM_STATES)
+    transition = args.transition or _infer_brief_transition(state_tok)
+
+    project = stream["project"]
+    ws = (net.get("workspaces") or {}).get(project) or {}
+    workspace = (
+        smeta.get("repo_root")
+        or ws.get("repo_root")
+        or stream.get("repo")
+        or None
+    )
+    target_branch = (
+        smeta.get("target_branch")
+        or smeta.get("base_branch")
+        or ws.get("default_branch")
+        or stream.get("base")
+        or None
+    )
+
+    _, parents, _ = _dependency_maps(net)
+    upstream_ids = sorted(parents.get(sid, []))
+
+    contract_bindings: list[dict[str, Any]] = []
+    upstream_diffs: list[dict[str, Any]] = []
+    for up in upstream_ids:
+        up_stream = net["streams"][up]
+        up_meta = streams_meta.get(up) or {}
+        up_paths = list(up_meta.get("export_globs") or up_stream.get("contract_exports") or [])
+        expected_digest = (
+            (smeta.get("digests") or {}).get(f"upstream:{up}")
+            or (up_meta.get("digests") or {}).get("export")
+            or None
+        )
+        contract_bindings.append(
+            {
+                "upstream": up,
+                "project": up_stream["project"],
+                "paths": up_paths,
+                "expected_digest": expected_digest,
+                "ref": up_meta.get("ref") or up_meta.get("landed_sha"),
+            }
+        )
+
+        up_repo = (
+            up_meta.get("repo_root")
+            or ((net.get("workspaces") or {}).get(up_stream["project"]) or {}).get("repo_root")
+            or up_stream.get("repo")
+            or ""
+        )
+        up_base = up_meta.get("base_sha")
+        up_tip = up_meta.get("ref") or up_meta.get("landed_sha")
+        if up_repo and up_base and up_tip:
+            diff_info = _collect_upstream_diff(str(up_repo), str(up_base), str(up_tip))
+            if diff_info is not None:
+                diff_entry = {"stream": up}
+                diff_entry.update(diff_info)
+                upstream_diffs.append(diff_entry)
+
+    fc = smeta.get("failure_class")
+    err_hash = smeta.get("error_hash")
+    last_msg = smeta.get("last_failure")
+    hint = smeta.get("recovery_hint") or v4_ledger.recovery_hint_for(fc)
+    last_failure: dict[str, Any] | None = None
+    if any(v is not None for v in (fc, err_hash, last_msg)):
+        last_failure = {
+            "attempt": int(smeta.get("attempt") or 0),
+            "repeat_count": int(smeta.get("repeat_count") or 0),
+            "failure_class": fc or "unknown",
+            "error_hash": err_hash,
+            "recovery_hint": hint or v4_ledger.recovery_hint_for(fc or "unknown"),
+            "message": last_msg,
+        }
+
+    brief_data: dict[str, Any] = {
+        "ok": True,
+        "stream": sid,
+        "transition": transition,
+        "state": state_tok,
+        "project": project,
+        "workspace": workspace,
+        "checkout": smeta.get("worktree_path"),
+        "stream_branch": smeta.get("stream_branch"),
+        "target_branch": target_branch,
+        "base_sha": smeta.get("base_sha"),
+        "ref": smeta.get("ref"),
+        "write_ownership": list(stream.get("write") or []),
+        "contract_exports": list(stream.get("contract_exports") or []),
+        "contract_bindings": contract_bindings,
+        "upstream_diffs": upstream_diffs,
+        "last_failure": last_failure,
+    }
+
+    if args.format == "json":
+        return 0, brief_data
+    return 0, _format_brief_markdown(brief_data)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1662,14 +3211,30 @@ def _build_parser() -> argparse.ArgumentParser:
     p_verify = sub.add_parser("verify", help="Record verification verdict (PASS or FAIL).")
     p_verify.add_argument("--state-dir", required=True, help="State directory.")
     p_verify.add_argument("--stream", required=True, help="Stream identifier.")
-    p_verify.add_argument("--verdict", default=None, choices=["PASS", "FAIL"], help="Synthetic verdict.")
+    p_verify.add_argument("--verdict", default=None, choices=["PASS", "FAIL"], help="Synthetic or Vera verdict.")
     p_verify.add_argument("--digest", default=None, help="Contract export SHA-256 digest.")
     p_verify.add_argument("--error-hash", default=None, help="Failure error hash for stagnation tracking.")
+    p_verify.add_argument(
+        "--failure-class",
+        default=None,
+        choices=list(v4_ledger.VALID_FAILURE_CLASSES),
+        help="Typed failure class (auto-classified from mechanical/merge failures when omitted).",
+    )
+    p_verify.add_argument("--failure-message", default=None, help="Optional concise failure summary for T_retry brief.")
     p_verify.add_argument("--worktree", default=None, help="Real Git worktree path for v2-gate.py verification.")
     p_verify.add_argument("--base", default=None, help="Base branch@sha for v2-gate.py verification.")
     p_verify.add_argument("--write", action="append", default=[], help="Write ownership glob (repeatable).")
-    p_verify.add_argument("--verdict-file", default=None, help="Optional Vera verdict file for v2-gate.py.")
+    p_verify.add_argument("--verdict-file", default=None, help="Optional Vera verdict file for Stage 2 v2-gate.py.")
     p_verify.add_argument("--export-globs", action="append", default=[], help="Exported contract glob (repeatable).")
+    p_verify.add_argument("--contract-manifest", default=None, help="Optional contract manifest JSON to verify in Stage 1.")
+    p_verify.add_argument(
+        "--mechanical-only",
+        action="store_true",
+        help="Run Stage 1 deterministic mechanical gates only without evaluating Vera verdict or mutating ledger.",
+    )
+    p_verify.add_argument("--mech-cmd", action="append", default=[], help="Repeatable mechanical gate command in worktree.")
+    p_verify.add_argument("--lint-cmd", action="append", default=[], help="Repeatable lint gate command in worktree.")
+    p_verify.add_argument("--test-cmd", action="append", default=[], help="Repeatable test gate command in worktree.")
     p_verify.add_argument("--exec", action="store_true", help="Execute real v2-gate.py and v2-contract.py checks.")
 
     p_recover = sub.add_parser("recover", help="Retry a recovering stream (T_retry).")
@@ -1680,7 +3245,25 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pre = sub.add_parser("preflight-all", help="Phase 1 Saga AND-join preflight.")
     p_pre.add_argument("--state-dir", required=True, help="State directory.")
     p_pre.add_argument("--conflict-stream", default=None, help="Inject preflight conflict on stream.")
-    p_pre.add_argument("--exec", action="store_true", help="Run real Git/contract preflight checks.")
+    p_pre.add_argument(
+        "--join-verdict",
+        action="append",
+        default=[],
+        help="Path (or project=path) to Vera JOIN verdict file (repeatable).",
+    )
+    p_pre.add_argument(
+        "--verdict-file",
+        action="append",
+        default=[],
+        help="Alias for --join-verdict (repeatable).",
+    )
+    p_pre.add_argument(
+        "--contract-manifest",
+        action="append",
+        default=[],
+        help="Path (or stream=path) to JSON contract manifest emitted by v2-contract.py (repeatable).",
+    )
+    p_pre.add_argument("--exec", action="store_true", help="Run real Git/contract/JOIN preflight checks.")
 
     p_land = sub.add_parser("land", help="Phase 2 Saga topological landing.")
     p_land.add_argument("--state-dir", required=True, help="State directory.")
@@ -1704,6 +3287,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="Print current marking snapshot.")
     p_status.add_argument("--state-dir", required=True, help="State directory.")
 
+    p_brief = sub.add_parser("brief", help="Compile a compact, deterministic per-transition worker brief.")
+    p_brief.add_argument("--run-dir", "--state-dir", dest="state_dir", required=True, help="Run/state directory.")
+    p_brief.add_argument("--stream", required=True, help="Stream identifier.")
+    p_brief.add_argument(
+        "--transition",
+        default=None,
+        choices=["T_spawn", "T_retry", "T_verify"],
+        help="Target transition (inferred from current stream state when omitted).",
+    )
+    p_brief.add_argument(
+        "--format",
+        default="markdown",
+        choices=["markdown", "json"],
+        help="Output format (default: markdown).",
+    )
+
     return parser
 
 
@@ -1722,6 +3321,7 @@ def main(argv: list[str] | None = None) -> int:
         "extend": _cmd_extend,
         "replay": _cmd_replay,
         "status": _cmd_status,
+        "brief": _cmd_brief,
     }
 
     try:
@@ -1735,7 +3335,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return exc.code
 
-    print(json.dumps(payload, sort_keys=True, indent=2, ensure_ascii=True))
+    if isinstance(payload, str):
+        print(payload)
+    else:
+        print(json.dumps(payload, sort_keys=True, indent=2, ensure_ascii=True))
     return rc
 
 

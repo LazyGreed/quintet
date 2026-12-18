@@ -57,6 +57,18 @@ def put(repo, name, content):
     path.write_text(content)
 
 
+def strip_prefix(text, prefix):
+    return text[len(prefix):] if text.startswith(prefix) else text
+
+
+def is_relative_to(path, base):
+    try:
+        Path(path).relative_to(base)
+        return True
+    except ValueError:
+        return False
+
+
 def fixture(repo, scenario):
     repo.mkdir()
     git(repo, 'init', '-q', '-b', 'main')
@@ -523,7 +535,7 @@ def verdict_bindings(repo, scenario, snap):
     actual_inputs = {stream: head for stream, head in snap['heads'].items() if head}
     for branch, status, evidence, base, inputs in rows:
         join = branch == BRANCH
-        stream = branch.removeprefix('wt/')
+        stream = strip_prefix(branch, 'wt/')
         head = snap['integration'] if join else snap['heads'].get(stream)
         stale, unsupported = [], []
 
@@ -1593,7 +1605,7 @@ def main():
         print(json.dumps(manifest, indent=2))
         return
     root = args.out.resolve()
-    if any(root.is_relative_to(source) for source in (HERE, *sources.values())):
+    if any(is_relative_to(root, source) for source in (HERE, *sources.values())):
         parser.error(f'--out must be outside the runner and {outside}')
     version = run(HERE, 'claude', '--version', text=True).stdout.strip()
     root.mkdir(parents=True, exist_ok=False)

@@ -17,38 +17,24 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 from typing import Any, Dict, List, Optional, Sequence
-import unicodedata
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from _quintet_common import (  # noqa: E402
+    GIT_ENV_DROP as _GIT_ENV_DROP,
+    atomic_write_json,
+    clean_git_env as _clean_git_env,
+    has_control_chars as _has_control_chars,
+)
 
 
 PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 DEFAULT_REGISTRY_PATH = "~/.config/quintet/workspaces.json"
 REGISTRY_ENV_VAR = "QUINTET_WORKSPACES_FILE"
 REGISTRY_VERSION = 1
-
-_GIT_ENV_DROP = frozenset({
-    "GIT_DIR",
-    "GIT_COMMON_DIR",
-    "GIT_WORK_TREE",
-    "GIT_IMPLICIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_QUARANTINE_PATH",
-    "GIT_NAMESPACE",
-    "GIT_PREFIX",
-    "GIT_SHALLOW_FILE",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_CONFIG",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_CEILING_DIRECTORIES",
-    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-    "GIT_EXTERNAL_DIFF",
-})
 
 
 class WorkspaceError(Exception):
@@ -57,17 +43,6 @@ class WorkspaceError(Exception):
     def __init__(self, message: str, code: int = 1) -> None:
         super().__init__(message)
         self.code = code
-
-
-def _clean_git_env() -> Dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_DROP}
-    env.update(
-        LC_ALL="C",
-        GIT_OPTIONAL_LOCKS="0",
-        GIT_NO_REPLACE_OBJECTS="1",
-        GIT_ADVICE="0",
-    )
-    return env
 
 
 def _run_git(
@@ -89,14 +64,6 @@ def _run_git(
         detail = (err or out).strip()
         raise WorkspaceError(f"git {' '.join(args)} in {repo} failed: {detail}")
     return proc
-
-
-def _has_control_chars(value: str) -> bool:
-    for ch in value:
-        code = ord(ch)
-        if code < 0x20 or code == 0x7F or unicodedata.category(ch) == "Cc":
-            return True
-    return False
 
 
 def validate_no_control_chars(value: str, label: str) -> str:
@@ -281,35 +248,11 @@ class WorkspaceRegistry:
                 )
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": REGISTRY_VERSION,
             "projects": [ref.to_dict() for ref in self.list()],
         }
-        serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-
-        tmp_path: Optional[str] = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=str(self.path.parent),
-                prefix=f".{self.path.name}.tmp-",
-                delete=False,
-            ) as tmp:
-                tmp_path = tmp.name
-                tmp.write(serialized)
-                tmp.flush()
-                os.fsync(tmp.fileno())
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, self.path)
-            tmp_path = None
-        finally:
-            if tmp_path is not None:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+        atomic_write_json(self.path, payload, indent=2, sort_keys=True, mode=0o600)
 
     def add(
         self,

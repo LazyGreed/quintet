@@ -19,11 +19,18 @@ import os
 import posixpath
 import re
 import sys
-import tempfile
 import time
-import unicodedata
 from pathlib import Path
 from typing import Any
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from _quintet_common import (  # noqa: E402
+    atomic_write_json as _common_atomic_write_json,
+    has_control_chars as _has_control_chars,
+)
 
 EXIT_OK = 0
 EXIT_GATE_FAIL = 1
@@ -124,14 +131,6 @@ class VerificationError(V4NetError):
 
 def _is_valid_nonneg_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
-
-
-def _has_control_chars(value: str) -> bool:
-    for ch in value:
-        code = ord(ch)
-        if code < 0x20 or code == 0x7F or unicodedata.category(ch) == "Cc":
-            return True
-    return False
 
 
 def _validate_identifier(value: str, label: str) -> str:
@@ -819,7 +818,7 @@ def compile_net(
     initial_marking["P_lock"] = [[proj, path] for proj, path in sorted(all_locks)]
     initial_marking["P_permit"] = permit_marking
 
-    return {
+    compiled: dict[str, Any] = {
         "version": "v4",
         "places": places,
         "transitions": transitions,
@@ -828,6 +827,9 @@ def compile_net(
         "limits": validated_limits,
         "streams": streams_map,
     }
+    if workspaces:
+        compiled["workspaces"] = copy.deepcopy(workspaces)
+    return compiled
 
 
 def _resolve_dependency_graph(
@@ -1270,6 +1272,43 @@ def _check_permit_starvation(
     return len(errors) == 0, errors
 
 
+def _transition_token_deltas(
+    t: dict[str, Any],
+) -> tuple[dict[tuple[str, str], int], dict[str, int]]:
+    """Compute net (output - input) lock and permit token deltas for a transition."""
+    lock_delta: dict[tuple[str, str], int] = {}
+    for lk in t.get("outputs", {}).get("P_lock", []):
+        key = (str(lk[0]), str(lk[1]))
+        lock_delta[key] = lock_delta.get(key, 0) + 1
+    for lk in t.get("inputs", {}).get("P_lock", []):
+        key = (str(lk[0]), str(lk[1]))
+        lock_delta[key] = lock_delta.get(key, 0) - 1
+    lock_delta = {k: v for k, v in lock_delta.items() if v != 0}
+
+    permit_delta: dict[str, int] = {}
+    for pk, pv in t.get("outputs", {}).get("P_permit", {}).items():
+        permit_delta[pk] = permit_delta.get(pk, 0) + pv
+    for pk, pv in t.get("inputs", {}).get("P_permit", {}).items():
+        permit_delta[pk] = permit_delta.get(pk, 0) - pv
+    permit_delta = {k: v for k, v in permit_delta.items() if v != 0}
+
+    return lock_delta, permit_delta
+
+
+def _add_token_delta(base: dict[Any, int], delta: dict[Any, int]) -> dict[Any, int]:
+    """Return base + delta with zero entries pruned."""
+    if not delta:
+        return dict(base)
+    merged = dict(base)
+    for k, v in delta.items():
+        nv = merged.get(k, 0) + v
+        if nv == 0:
+            merged.pop(k, None)
+        else:
+            merged[k] = nv
+    return merged
+
+
 def _check_sink_reachability_and_invariants(
     net: dict[str, Any],
 ) -> tuple[bool, list[dict[str, Any]]]:
@@ -1320,26 +1359,64 @@ def _check_sink_reachability_and_invariants(
             )
             continue
 
-        # BFS tracking cumulative released locks and permits along shortest simple path to each place
-        acq_locks = sorted(tuple(lk) for lk in spawn_t.get("inputs", {}).get("P_lock", []))
-        acq_permits = dict(spawn_t.get("inputs", {}).get("P_permit", {}))
-
-        visited_places: dict[str, tuple[list[tuple[str, str]], dict[str, int]]] = {
-            "P_pending": ([], {})
+        # Potential-function BFS across all reachable places and transitions/edges:
+        # Token conservation holds across ALL reachable paths and elementary cycles
+        # (including retry and compensate paths) iff:
+        #   1) Every reachable edge (curr --t--> nxt) satisfies Phi(curr) + Delta(t) == Phi(nxt), and
+        #   2) Every reachable terminal sink s satisfies Phi(s) == ({}, {}).
+        visited_places: dict[str, tuple[dict[tuple[str, str], int], dict[str, int]]] = {
+            "P_pending": ({}, {})
         }
         q = collections.deque(["P_pending"])
+        reported_lock_edges: set[tuple[str, str, str]] = set()
+        reported_permit_edges: set[tuple[str, str, str]] = set()
+
         while q:
             curr = q.popleft()
             cur_locks, cur_permits = visited_places[curr]
             for nxt, t in place_adj.get(curr, ()):
-                if nxt in visited_places:
-                    continue
-                rel_locks = cur_locks + [tuple(lk) for lk in t.get("outputs", {}).get("P_lock", [])]
-                rel_permits = dict(cur_permits)
-                for pk, pv in t.get("outputs", {}).get("P_permit", {}).items():
-                    rel_permits[pk] = rel_permits.get(pk, 0) + pv
-                visited_places[nxt] = (rel_locks, rel_permits)
-                q.append(nxt)
+                t_lock_delta, t_permit_delta = _transition_token_deltas(t)
+                exp_locks = _add_token_delta(cur_locks, t_lock_delta)
+                exp_permits = _add_token_delta(cur_permits, t_permit_delta)
+                if nxt not in visited_places:
+                    visited_places[nxt] = (exp_locks, exp_permits)
+                    q.append(nxt)
+                else:
+                    existing_locks, existing_permits = visited_places[nxt]
+                    tid = str(t.get("id") or f"{curr}->{nxt}")
+                    edge_key = (curr, nxt, tid)
+                    if exp_locks != existing_locks and edge_key not in reported_lock_edges:
+                        reported_lock_edges.add(edge_key)
+                        errors.append(
+                            {
+                                "check": "sink_reachability_and_t_invariant",
+                                "code": "lock_t_invariant_violation",
+                                "message": (
+                                    f"Stream {sid!r} transition {tid!r} ({curr} -> {nxt}) violates lock T-invariant "
+                                    f"across alternate/cycle path: expected_net={existing_locks} != actual_net={exp_locks}"
+                                ),
+                                "stream": sid,
+                                "transition": tid,
+                                "from_place": curr,
+                                "to_place": nxt,
+                            }
+                        )
+                    if exp_permits != existing_permits and edge_key not in reported_permit_edges:
+                        reported_permit_edges.add(edge_key)
+                        errors.append(
+                            {
+                                "check": "sink_reachability_and_t_invariant",
+                                "code": "permit_t_invariant_violation",
+                                "message": (
+                                    f"Stream {sid!r} transition {tid!r} ({curr} -> {nxt}) violates permit T-invariant "
+                                    f"across alternate/cycle path: expected_net={existing_permits} != actual_net={exp_permits}"
+                                ),
+                                "stream": sid,
+                                "transition": tid,
+                                "from_place": curr,
+                                "to_place": nxt,
+                            }
+                        )
 
         if "P_landed" not in visited_places:
             errors.append(
@@ -1360,33 +1437,32 @@ def _check_sink_reachability_and_invariants(
                 }
             )
 
-        # Verify T-invariant conservation (acquired == released) on every reachable terminal sink
+        # Verify T-invariant conservation (net_delta == 0) on every reachable terminal sink
         for sink in ("P_landed", "P_failed", "P_compensated"):
             if sink not in visited_places:
                 continue
-            rel_locks_raw, rel_permits = visited_places[sink]
-            rel_locks = sorted(rel_locks_raw)
-            if acq_locks != rel_locks:
+            net_locks, net_permits = visited_places[sink]
+            if net_locks:
                 errors.append(
                     {
                         "check": "sink_reachability_and_t_invariant",
                         "code": "lock_t_invariant_violation",
                         "message": (
                             f"Stream {sid!r} terminal {sink} violates lock T-invariant: "
-                            f"acquired={acq_locks} != released={rel_locks}"
+                            f"net_delta={net_locks}"
                         ),
                         "stream": sid,
                         "sink": sink,
                     }
                 )
-            if acq_permits != rel_permits:
+            if net_permits:
                 errors.append(
                     {
                         "check": "sink_reachability_and_t_invariant",
                         "code": "permit_t_invariant_violation",
                         "message": (
                             f"Stream {sid!r} terminal {sink} violates permit T-invariant: "
-                            f"acquired={acq_permits} != released={rel_permits}"
+                            f"net_delta={net_permits}"
                         ),
                         "stream": sid,
                         "sink": sink,
@@ -1462,11 +1538,16 @@ def extend_net(
 
     candidate = copy.deepcopy(net)
     streams: dict[str, dict[str, Any]] = candidate["streams"]
+    raw_workspaces = candidate.get("workspaces")
+    workspaces: dict[str, dict[str, str]] | None = (
+        raw_workspaces if isinstance(raw_workspaces, dict) and raw_workspaces else None
+    )
+    newly_constrained: set[str] = set()
 
     for raw_stream in add_streams or []:
         if not isinstance(raw_stream, dict):
             raise ValidationError("invalid_stream", f"Stream spec must be a JSON object, got {raw_stream!r}")
-        norm = _normalize_stream(raw_stream)
+        norm = _normalize_stream(raw_stream, workspaces=workspaces)
         sid = norm["id"]
         if sid in streams:
             raise ValidationError("duplicate_stream", f"Stream {sid!r} already exists in net", {"id": sid})
@@ -1492,6 +1573,7 @@ def extend_net(
             raise ValidationError("unknown_stream", f"Edge target stream {v!r} not in net")
         if u not in streams[v]["depends"]:
             streams[v]["depends"].append(u)
+            newly_constrained.add(v)
 
     for lock_spec in add_locks or []:
         if isinstance(lock_spec, str):
@@ -1517,7 +1599,14 @@ def extend_net(
         if proj == streams[sid]["project"] and norm_path not in streams[sid]["write"]:
             streams[sid]["write"].append(norm_path)
 
-    recompiled = compile_net(list(streams.values()), limits=candidate.get("limits"))
+    recompiled = compile_net(
+        list(streams.values()),
+        limits=candidate.get("limits"),
+        workspaces=workspaces,
+    )
+    for meta_key, meta_val in candidate.items():
+        if meta_key not in recompiled:
+            recompiled[meta_key] = copy.deepcopy(meta_val)
     report = verify_net(recompiled)
     if not report["ok"]:
         raise VerificationError(
@@ -1525,27 +1614,20 @@ def extend_net(
             "Dynamic extension rejected: CWF-net failed soundness verification",
             {"report": report},
         )
+    report["newly_constrained_streams"] = sorted(newly_constrained)
     return recompiled, report
 
 
 def atomic_write_json(path: str | Path, payload: dict[str, Any]) -> None:
     """Atomically write JSON to `path` via tempfile + fsync + os.replace."""
-    target = Path(path).resolve()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, sort_keys=False)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, target)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    _common_atomic_write_json(
+        path,
+        payload,
+        indent=2,
+        sort_keys=False,
+        mode=0o600,
+        resolve_path=True,
+    )
 
 
 def _parse_limits_json_arg(raw: str | None) -> dict[str, Any] | None:

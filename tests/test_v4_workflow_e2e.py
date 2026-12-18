@@ -631,6 +631,291 @@ class TestV4WorkflowE2E(unittest.TestCase):
         self.assertNotIn("P_saga_compensate", final_status["tokens"])
         self.assertEqual(final_status["tokens"].count("P_permit:global"), 2)
 
+    def test_11_extend_invalidates_ready_downstream_on_unverified_upstream(self) -> None:
+        plan_path = self._write_json(
+            "extend_inv.json",
+            {
+                "streams": [
+                    {"id": "a", "project": "core", "write": ["src/a.py"]},
+                    {"id": "b", "project": "core", "write": ["src/b.py"]},
+                    {"id": "c", "project": "core", "write": ["src/c.py"], "depends": ["b"]},
+                ],
+                "limits": {"max_workers": 2},
+            },
+        )
+        sd = self.root / "state_extend_inv"
+        self.assertEqual(_run_driver("init", "--plan", str(plan_path), "--state-dir", str(sd)).returncode, 0)
+
+        # Leave 'a' in P_pending; drive 'b' and 'c' all the way to P_ready_to_land
+        for sid in ("b", "c"):
+            self.assertEqual(_run_driver("spawn", "--state-dir", str(sd), "--stream", sid).returncode, 0)
+            self.assertEqual(
+                _run_driver(
+                    "verify", "--state-dir", str(sd), "--stream", sid,
+                    "--verdict", "PASS", "--digest", f"d_{sid}",
+                ).returncode,
+                0,
+            )
+
+        # Add edge a -> b while 'a' is still P_pending -> 'b' and transitive 'c' must be invalidated to P_pending
+        p_ext = _run_driver("extend", "--state-dir", str(sd), "--add-edge", "a:b")
+        self.assertEqual(p_ext.returncode, 0, p_ext.stdout + p_ext.stderr)
+        ext_res = json.loads(p_ext.stdout)
+        self.assertEqual(ext_res["transition"], "T_extend")
+        self.assertEqual(ext_res["invalidated"], ["b", "c"])
+
+        status = json.loads(_run_driver("status", "--state-dir", str(sd)).stdout)
+        self.assertIn("P_pending:a", status["tokens"])
+        self.assertIn("P_pending:b", status["tokens"])
+        self.assertIn("P_pending:c", status["tokens"])
+        self.assertNotIn("P_ready_to_land:b", status["tokens"])
+        self.assertNotIn("P_ready_to_land:c", status["tokens"])
+        self.assertNotIn("P_contract:b->c", status["tokens"])
+        self.assertIn("P_lock:core:src/b.py", status["tokens"])
+        self.assertIn("P_lock:core:src/c.py", status["tokens"])
+        self.assertEqual(status["tokens"].count("P_permit:global"), 2)
+
+        # Attempting to spawn 'b' before 'a' is verified must now fail closed
+        p_bad_spawn = _run_driver("spawn", "--state-dir", str(sd), "--stream", "b")
+        self.assertEqual(p_bad_spawn.returncode, 1)
+
+    def test_12_extend_rollback_on_persist_failure_no_desync(self) -> None:
+        import argparse
+        import importlib.util
+
+        plan_path = self._write_json(
+            "extend_rb.json",
+            {
+                "streams": [
+                    {"id": "s1", "project": "core", "write": ["src/s1.py"]},
+                ],
+                "limits": {"max_workers": 2},
+            },
+        )
+        sd = self.root / "state_extend_rb"
+        self.assertEqual(_run_driver("init", "--plan", str(plan_path), "--state-dir", str(sd)).returncode, 0)
+
+        net_before = (sd / "net.json").read_text(encoding="utf-8")
+        ledger_net_before = (sd / "ledger-net.json").read_text(encoding="utf-8")
+        events_before = (sd / "net-events.jsonl").read_text(encoding="utf-8")
+        marking_before = (sd / "net-marking.json").read_text(encoding="utf-8")
+
+        spec = importlib.util.spec_from_file_location("v4_driver_test_rb", DRIVER_PATH)
+        assert spec is not None and spec.loader is not None
+        drv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(drv)
+
+        orig_write = drv._atomic_write_json_0600
+
+        def _boom_on_ledger_net(path: Path, data: dict) -> None:
+            if path.name == "ledger-net.json":
+                raise OSError("simulated disk full on ledger-net.json")
+            orig_write(path, data)
+
+        drv._atomic_write_json_0600 = _boom_on_ledger_net
+        try:
+            args = argparse.Namespace(
+                state_dir=str(sd),
+                add_edge=[],
+                add_lock=[],
+                add_stream_json=[json.dumps({"id": "s2", "project": "core", "write": ["src/s2.py"]})],
+                add_plan=None,
+            )
+            with self.assertRaises(OSError):
+                drv._cmd_extend(args)
+        finally:
+            drv._atomic_write_json_0600 = orig_write
+
+        # Zero desync across net.json, ledger-net.json, net-events.jsonl, and net-marking.json
+        self.assertEqual((sd / "net.json").read_text(encoding="utf-8"), net_before)
+        self.assertEqual((sd / "ledger-net.json").read_text(encoding="utf-8"), ledger_net_before)
+        self.assertEqual((sd / "net-events.jsonl").read_text(encoding="utf-8"), events_before)
+        self.assertEqual((sd / "net-marking.json").read_text(encoding="utf-8"), marking_before)
+
+    def test_13_concurrent_verify_atomic_locked(self) -> None:
+        plan_path = self._write_json(
+            "conc_verify.json",
+            {
+                "streams": [
+                    {"id": "s1", "project": "core", "write": ["src/s1.py"]},
+                    {"id": "s2", "project": "core", "write": ["src/s2.py"]},
+                    {"id": "s3", "project": "core", "write": ["src/s3.py"]},
+                ],
+                "limits": {"max_workers": 3},
+            },
+        )
+        sd = self.root / "state_conc_verify"
+        self.assertEqual(_run_driver("init", "--plan", str(plan_path), "--state-dir", str(sd)).returncode, 0)
+        for sid in ("s1", "s2", "s3"):
+            self.assertEqual(_run_driver("spawn", "--state-dir", str(sd), "--stream", sid).returncode, 0)
+
+        procs = [
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "-B",
+                    str(DRIVER_PATH),
+                    "verify",
+                    "--state-dir",
+                    str(sd),
+                    "--stream",
+                    sid,
+                    "--verdict",
+                    "PASS",
+                    "--digest",
+                    f"dig_{sid}",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for sid in ("s1", "s2", "s3")
+        ]
+        for proc in procs:
+            out, err = proc.communicate(timeout=20)
+            self.assertEqual(proc.returncode, 0, out + err)
+
+        rep = _run_driver("replay", "--state-dir", str(sd))
+        self.assertEqual(rep.returncode, 0, rep.stderr)
+        marking = json.loads(rep.stdout)
+        for sid in ("s1", "s2", "s3"):
+            self.assertIn(f"P_ready_to_land:{sid}", marking["tokens"])
+        self.assertEqual(marking["tokens"].count("P_permit:global"), 3)
+
+    def test_14_typed_failure_classes_recovery_hints_and_stagnation_intact(self) -> None:
+        plan_path = self._write_json(
+            "typed_fail.json",
+            {
+                "streams": [
+                    {"id": "s1", "project": "core", "write": ["src/s1.py"]},
+                ],
+                "limits": {"max_workers": 2, "attempt_limit": 0, "stagnation_limit": 2},
+            },
+        )
+        sd = self.root / "state_typed_fail"
+        self.assertEqual(_run_driver("init", "--plan", str(plan_path), "--state-dir", str(sd)).returncode, 0)
+        self.assertEqual(_run_driver("spawn", "--state-dir", str(sd), "--stream", "s1").returncode, 0)
+
+        # Invalid failure_class rejected by CLI (exit 2)
+        p_bad = _run_driver(
+            "verify", "--state-dir", str(sd), "--stream", "s1",
+            "--verdict", "FAIL", "--failure-class", "not_a_class",
+        )
+        self.assertEqual(p_bad.returncode, 2)
+
+        # First FAIL with flake + error_hash h1 -> T_recover with recovery_hint
+        p1 = _run_driver(
+            "verify", "--state-dir", str(sd), "--stream", "s1",
+            "--verdict", "FAIL", "--failure-class", "flake",
+            "--error-hash", "h_flake_1", "--failure-message", "transient network timeout",
+        )
+        self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+        r1 = json.loads(p1.stdout)
+        self.assertEqual(r1["transition"], "T_recover")
+        self.assertEqual(r1["failure_class"], "flake")
+        self.assertEqual(r1["error_hash"], "h_flake_1")
+        self.assertIn("Immediate retry", r1["recovery_hint"])
+        self.assertEqual(r1["last_failure"], "transient network timeout")
+
+        st1 = json.loads(_run_driver("status", "--state-dir", str(sd)).stdout)
+        self.assertEqual(st1["streams"]["s1"]["failure_class"], "flake")
+        self.assertEqual(st1["streams"]["s1"]["error_hash"], "h_flake_1")
+        self.assertIn("Immediate retry", st1["streams"]["s1"]["recovery_hint"])
+
+        # Recover and hit stagnation circuit-breaker with same error_hash -> T_halt
+        self.assertEqual(_run_driver("recover", "--state-dir", str(sd), "--stream", "s1").returncode, 0)
+        p2 = _run_driver(
+            "verify", "--state-dir", str(sd), "--stream", "s1",
+            "--verdict", "FAIL", "--failure-class", "flake",
+            "--error-hash", "h_flake_1",
+        )
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        r2 = json.loads(p2.stdout)
+        self.assertEqual(r2["transition"], "T_halt")
+        self.assertTrue(r2["halted"])
+        self.assertEqual(r2["repeat_count"], 2)
+        self.assertEqual(r2["failure_class"], "flake")
+        self.assertEqual(r2["error_hash"], "h_flake_1")
+
+    def test_15_brief_compiler_spawn_retry_verify_synthetic(self) -> None:
+        plan_path = self._write_json(
+            "brief_synth.json",
+            {
+                "streams": [
+                    {
+                        "id": "a",
+                        "project": "lib",
+                        "write": ["lib/api.py", "lib/schema.json"],
+                        "contract_exports": ["lib/schema.json"],
+                    },
+                    {
+                        "id": "b",
+                        "project": "app",
+                        "write": ["app/main.py"],
+                        "depends": ["a"],
+                    },
+                ],
+                "limits": {"max_workers": 2, "attempt_limit": 3, "stagnation_limit": 2},
+            },
+        )
+        sd = self.root / "state_brief_synth"
+        self.assertEqual(_run_driver("init", "--plan", str(plan_path), "--state-dir", str(sd)).returncode, 0)
+
+        # 1. T_spawn brief inferred for pending stream 'a'
+        p_a_md = _run_driver("brief", "--run-dir", str(sd), "--stream", "a")
+        self.assertEqual(p_a_md.returncode, 0, p_a_md.stderr)
+        self.assertIn("STREAM a  TRANSITION T_spawn", p_a_md.stdout)
+        self.assertIn("WRITE OWNERSHIP: lib/api.py, lib/schema.json", p_a_md.stdout)
+        self.assertNotIn("## UPSTREAM_DIFFS", p_a_md.stdout)
+        self.assertNotIn("## LAST_FAILURE", p_a_md.stdout)
+
+        # Spawn and verify 'a' PASS
+        self.assertEqual(_run_driver("spawn", "--state-dir", str(sd), "--stream", "a").returncode, 0)
+        dig_a = "1" * 64
+        self.assertEqual(
+            _run_driver(
+                "verify", "--state-dir", str(sd), "--stream", "a",
+                "--verdict", "PASS", "--digest", dig_a,
+            ).returncode,
+            0,
+        )
+
+        # 2. T_spawn brief for 'b' includes exact CONTRACT_BINDINGS from 'a' and omits upstream_diffs in synthetic mode
+        p_b_json = _run_driver("brief", "--run-dir", str(sd), "--stream", "b", "--format", "json")
+        self.assertEqual(p_b_json.returncode, 0, p_b_json.stderr)
+        b_data = json.loads(p_b_json.stdout)
+        self.assertEqual(b_data["transition"], "T_spawn")
+        self.assertEqual(b_data["write_ownership"], ["app/main.py"])
+        self.assertEqual(len(b_data["contract_bindings"]), 1)
+        self.assertEqual(b_data["contract_bindings"][0]["upstream"], "a")
+        self.assertEqual(b_data["contract_bindings"][0]["paths"], ["lib/schema.json"])
+        self.assertEqual(b_data["contract_bindings"][0]["expected_digest"], dig_a)
+        self.assertEqual(b_data["upstream_diffs"], [])
+        self.assertIsNone(b_data["last_failure"])
+
+        # 3. Spawn 'b' -> brief infers T_verify
+        self.assertEqual(_run_driver("spawn", "--state-dir", str(sd), "--stream", "b").returncode, 0)
+        p_b_ver = _run_driver("brief", "--run-dir", str(sd), "--stream", "b", "--format", "json")
+        self.assertEqual(p_b_ver.returncode, 0, p_b_ver.stderr)
+        self.assertEqual(json.loads(p_b_ver.stdout)["transition"], "T_verify")
+
+        # 4. Fail 'b' with contract_drift -> brief infers T_retry and includes LAST_FAILURE fingerprint
+        self.assertEqual(
+            _run_driver(
+                "verify", "--state-dir", str(sd), "--stream", "b",
+                "--verdict", "FAIL", "--failure-class", "contract_drift",
+                "--error-hash", "eh_drift_99", "--failure-message", "schema digest mismatch",
+            ).returncode,
+            0,
+        )
+        p_b_retry_md = _run_driver("brief", "--run-dir", str(sd), "--stream", "b")
+        self.assertEqual(p_b_retry_md.returncode, 0, p_b_retry_md.stderr)
+        self.assertIn("TRANSITION T_retry", p_b_retry_md.stdout)
+        self.assertIn("## LAST_FAILURE", p_b_retry_md.stdout)
+        self.assertIn("failure_class: contract_drift", p_b_retry_md.stdout)
+        self.assertIn("error_hash: eh_drift_99", p_b_retry_md.stdout)
+        self.assertIn("schema digest mismatch", p_b_retry_md.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

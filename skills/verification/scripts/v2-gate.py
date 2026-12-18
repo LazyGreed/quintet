@@ -17,7 +17,16 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from _quintet_common import (  # noqa: E402
+    atomic_write_text as _atomic_write,
+    clean_git_env as _clean_git_env,
+    split_glob_components,
+)
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 OWNERSHIP_CHECKER = SCRIPTS_DIR / "check-ownership.sh"
@@ -47,20 +56,6 @@ class GateError(Exception):
         super().__init__(message)
         self.code = code
         self.payload = payload
-
-
-def _clean_git_env():
-    drop = {
-        "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE",
-        "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_QUARANTINE_PATH", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_SHALLOW_FILE",
-        "GIT_REPLACE_REF_BASE", "GIT_CONFIG", "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
-        "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_EXTERNAL_DIFF",
-    }
-    env = {k: v for k, v in os.environ.items() if k not in drop}
-    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", GIT_ADVICE="0")
-    return env
 
 
 def _run(cmd, cwd=None):
@@ -138,12 +133,7 @@ def _check_clean_worktree(worktree, *, scan=True):
 
 
 def _comps(pattern):
-    p = pattern.replace("\\", "/").strip()
-    while p.startswith("./"):
-        p = p[2:]
-    if p.endswith("/") and p != "/":
-        p += "**"
-    return [c for c in p.split("/") if c not in ("", ".")]
+    return list(split_glob_components(pattern))
 
 
 def _tokenize_seg(seg):
@@ -396,22 +386,6 @@ def _parse_stream_spec(raw):
         "contract_depends": [],
         "contract_exports": [],
     }
-
-
-def _atomic_write(path, content):
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.tmp-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(content)
-        os.replace(tmp, target)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
 
 
 def _parse_kv_lines(lines, path, whitespace=None):

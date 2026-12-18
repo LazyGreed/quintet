@@ -665,7 +665,7 @@ rt_resolve() {
 install_runtime() {
   local f dst mode role st state prior_backup='-' backup='-' ours=0 write_cfg=1 keep_record=0 manifest record tmp
   local -a rels=(skills/verification/scripts/check-{graph,ownership,readonly}.sh
-                 skills/verification/scripts/{check-recovery,worktree-placement}.py) dsts=()
+                 skills/verification/scripts/{check-recovery,worktree-placement,_quintet_common}.py) dsts=()
   manifest="$rt_qroot/.quintet-runtime-manifest"
   record="$(rt_scope_record)" || return 1
   while IFS= read -r f; do rels+=("$f"); done < <(cd "$source_dir" && find runtime/quintet-rt runtime/quintet_rt -type f -not -name '*.pyc' -not -path '*/__pycache__/*' | LC_ALL=C sort)
@@ -677,6 +677,7 @@ install_runtime() {
   for f in "${rels[@]}"; do
     dst="$rt_qroot/$f"
     case "$f" in
+      skills/verification/scripts/_quintet_common.py) mode=644 ;;
       runtime/quintet-rt|skills/verification/scripts/*) mode=755 ;;
       *) mode=644 ;;
     esac

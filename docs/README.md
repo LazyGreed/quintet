@@ -23,7 +23,8 @@ This page lists every Quintet document, grouped by what you want to do.
 
 | Page | Use it to |
 | --- | --- |
-| [Workflow](workflow.md) | Choose coordinator-sequenced V1 or adaptive V2. |
+| [Workflow](workflow.md) | Choose coordinator-sequenced V1, adaptive V2, or experimental V4. |
+| [Workflow v4 (experimental)](../workflows/v4.md) | Review the experimental Colored Workflow Net orchestration protocol and driver commands. |
 | [Peer messaging](peer-messaging.md) | See which harnesses support direct worker handoffs. |
 | [Read-only verification](read-only-verification.md) | Understand how read-only roles are restricted and how check evidence is supplied. |
 | [Glossary](glossary.md) | Look up a term. |
@@ -63,4 +64,5 @@ The runtime is optional. Native-only installs do not use it.
 | [Worker profiles](../agents/) | Read the Nora, Felix, Vera and Iris profiles. |
 | [Skills](../skills/) | Browse the installed skills. |
 | [Benchmark commands](../bench/README.md) | Find the runtime benchmark commands. |
+| [V2 vs V4 workflow benchmark](../bench/compare_v2_v4.py) | Run the offline V2 vs experimental V4 real-execution comparison benchmark. |
 | [References and acknowledgements](references.md) | Trace where ideas and integrations came from. |

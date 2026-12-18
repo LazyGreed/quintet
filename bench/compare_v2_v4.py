@@ -32,6 +32,7 @@ SCRIPTS_DIR = REPO_ROOT / "skills" / "verification" / "scripts"
 
 V2_GATE = SCRIPTS_DIR / "v2-gate.py"
 V2_CONTRACT = SCRIPTS_DIR / "v2-contract.py"
+V2_WORKSPACE = SCRIPTS_DIR / "v2-workspace.py"
 CHECK_GRAPH = SCRIPTS_DIR / "check-graph.sh"
 CHECK_RECOVERY = SCRIPTS_DIR / "check-recovery.py"
 WORKTREE_PLACEMENT = SCRIPTS_DIR / "worktree-placement.py"
@@ -128,6 +129,7 @@ def verify_required_scripts() -> None:
     required = (
         V2_GATE,
         V2_CONTRACT,
+        V2_WORKSPACE,
         CHECK_GRAPH,
         CHECK_RECOVERY,
         WORKTREE_PLACEMENT,
@@ -877,31 +879,143 @@ def _v4_driver(
     return proc.returncode, payload
 
 
-def _v4_contract_digest(ctx: ArmContext, wt: Path, export_glob: str) -> str:
-    proc = ctx.coord_cmd(
+def _v4_spawn(
+    ctx: ArmContext,
+    state_dir: Path,
+    sid: str,
+    repo: Path,
+    base_ref: str,
+    task_id: str,
+) -> tuple[Path, str]:
+    _, res = _v4_driver(
+        ctx,
+        state_dir,
+        "spawn",
+        "--stream",
+        sid,
+        "--repo-root",
+        str(repo),
+        "--base",
+        base_ref,
+        "--task-id",
+        task_id,
+    )
+    wt_path = res.get("worktree_path")
+    branch = res.get("stream_branch")
+    if not wt_path or not branch:
+        raise RuntimeError(f"v4 spawn for {sid!r} did not create a real worktree: {res}")
+    return Path(wt_path), str(branch)
+
+
+def _v4_verify(
+    ctx: ArmContext,
+    state_dir: Path,
+    sid: str,
+    wt: Path,
+    base_ref: str,
+    write_paths: list[str],
+    export_globs: list[str] | None = None,
+) -> dict[str, Any]:
+    extra: list[str] = [
+        "--stream",
+        sid,
+        "--worktree",
+        str(wt),
+        "--base",
+        base_ref,
+        "--exec",
+    ]
+    for rel in write_paths:
+        extra.extend(["--write", rel])
+    for glob in export_globs or []:
+        extra.extend(["--export-globs", glob])
+    _, res = _v4_driver(ctx, state_dir, "verify", *extra)
+    return res
+
+
+def _v4_emit_manifest(
+    ctx: ArmContext,
+    wt: Path,
+    sid: str,
+    project: str,
+    ref: str,
+    export_glob: str,
+    out_path: Path,
+) -> Path:
+    ctx.coord_cmd(
         [
             sys.executable,
             "-B",
             str(V2_CONTRACT),
-            "digest",
+            "emit-manifest",
             "--worktree",
             str(wt),
+            "--stream",
+            sid,
+            "--project",
+            project,
+            "--ref",
+            ref,
             "--export",
             export_glob,
-            "--json",
+            "--out",
+            str(out_path),
         ],
         cwd=wt,
     )
-    return json.loads(proc.stdout)["contract_digest"]
+    return out_path
+
+
+def _v4_build_join_integration_ref(
+    ctx: ArmContext,
+    repo: Path,
+    wt_root: Path,
+    task: str,
+    base_sha: str,
+    commits: list[str],
+) -> str:
+    """Create a real combined integration branch ref in a temporary worktree for Vera JOIN."""
+    int_wt = ctx.create_integration_wt(repo, wt_root, task, base_sha)
+    try:
+        _git(int_wt, "merge", "--no-ff", "-m", f"join {task}", *commits)
+        int_ref = _observe_ref(int_wt)
+    finally:
+        _git(repo, "worktree", "remove", "--force", str(int_wt), check=False)
+        _git(repo, "worktree", "prune", check=False)
+    return int_ref
+
+
+def _v4_write_join_verdict(path: Path, lines: list[str]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
+    return _git(repo, "merge-base", "--is-ancestor", ancestor, descendant, check=False).returncode == 0
 
 
 def run_v4_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str], work_root: Path) -> dict[str, Any]:
     core, app = clone_frozen_fixture(fixture_root, work_root / "repos")
     wt_core = work_root / "wt_core"
-    wt_app = work_root / "wt_app"
     state_dir = work_root / "v4_state"
     core_sha = base_shas["repo_core"]
     app_sha = base_shas["repo_app"]
+    core_base_ref = f"main@{core_sha}"
+    app_base_ref = f"main@{app_sha}"
+
+    ws_path = work_root / "workspaces.json"
+    ws_path.write_text(
+        json.dumps(
+            {
+                "repo_core": {"repo_root": str(core), "default_branch": "main"},
+                "repo_app": {"repo_root": str(app), "default_branch": "main"},
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     ctx = ArmContext("v4", scenario, work_root)
     t0 = time.perf_counter_ns()
@@ -911,6 +1025,18 @@ def run_v4_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
         p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return p
 
+    def init_net(plan: Path) -> None:
+        _v4_driver(
+            ctx,
+            state_dir,
+            "init",
+            "--plan",
+            str(plan),
+            "--workspaces",
+            str(ws_path),
+            "--validate-workspaces",
+        )
+
     if scenario == "S1_single_stream":
         plan = write_plan(
             "plan.json",
@@ -919,16 +1045,26 @@ def run_v4_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
                 "limits": {"max_workers": 1},
             },
         )
-        _v4_driver(ctx, state_dir, "init", "--plan", str(plan))
-        wt = ctx.create_stream_wt(core, wt_core, "s1", "s1", core_sha)
-        _v4_driver(ctx, state_dir, "spawn", "--stream", "s1")
+        init_net(plan)
+        wt, branch = _v4_spawn(ctx, state_dir, "s1", core, core_base_ref, "s1")
         _put(wt, "src/mod1.py", "def val_1(n):\n    return n + 1\n")
         head = _commit(wt, "s1 update mod1")
-        _v4_driver(ctx, state_dir, "verify", "--stream", "s1", "--verdict", "PASS")
-        _v4_driver(ctx, state_dir, "preflight-all")
-        _, land_res = _v4_driver(ctx, state_dir, "land")
-        _git(core, "merge", "--ff-only", head)
-        ctx.passed = bool(land_res.get("ok")) and _git(core, "rev-parse", "HEAD").stdout.strip() == head
+        ver_res = _v4_verify(ctx, state_dir, "s1", wt, core_base_ref, ["src/mod1.py"])
+        assert ver_res.get("verdict") == "PASS" and ver_res.get("ref") == head
+
+        vf = _v4_write_join_verdict(
+            work_root / "join-verdict.txt",
+            [
+                f"JOIN; PROJECT repo_core; VERDICT PASS; INTEGRATION_REF {branch}@{head}; "
+                f"BASE {core_sha}; INPUT_REFS s1={branch}@{head}; CONTRACT_DIGESTS none"
+            ],
+        )
+        _v4_driver(ctx, state_dir, "preflight-all", "--join-verdict", str(vf), "--exec")
+        _, land_res = _v4_driver(ctx, state_dir, "land", "--exec")
+        ctx.passed = (
+            bool(land_res.get("ok"))
+            and _git(core, "rev-parse", "HEAD").stdout.strip() == head
+        )
 
     elif scenario == "S2_parallel_4":
         plan = write_plan(
@@ -941,20 +1077,36 @@ def run_v4_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
                 "limits": {"max_workers": 4},
             },
         )
-        _v4_driver(ctx, state_dir, "init", "--plan", str(plan))
-        heads = []
+        init_net(plan)
+        heads: list[str] = []
+        input_refs: list[str] = []
         for i in range(1, 5):
             sid = f"s{i}"
             rel = f"src/mod{i}.py"
-            wt = ctx.create_stream_wt(core, wt_core, "s2", sid, core_sha)
-            _v4_driver(ctx, state_dir, "spawn", "--stream", sid)
+            wt, branch = _v4_spawn(ctx, state_dir, sid, core, core_base_ref, "s2")
             _put(wt, rel, f"def val_{i}(n):\n    return n + {i}\n")
-            heads.append(_commit(wt, f"{sid} update"))
-            _v4_driver(ctx, state_dir, "verify", "--stream", sid, "--verdict", "PASS")
-        _v4_driver(ctx, state_dir, "preflight-all")
-        _, land_res = _v4_driver(ctx, state_dir, "land")
-        _git(core, "merge", "--no-ff", "-m", "v4 land s2", *heads)
-        ctx.passed = bool(land_res.get("ok")) and len(land_res.get("landed", [])) == 4
+            head = _commit(wt, f"{sid} update")
+            ver_res = _v4_verify(ctx, state_dir, sid, wt, core_base_ref, [rel])
+            assert ver_res.get("verdict") == "PASS" and ver_res.get("ref") == head
+            heads.append(head)
+            input_refs.append(f"{sid}={branch}@{head}")
+
+        int_ref = _v4_build_join_integration_ref(ctx, core, wt_core, "s2", core_sha, heads)
+        vf = _v4_write_join_verdict(
+            work_root / "join-verdict.txt",
+            [
+                f"JOIN; PROJECT repo_core; VERDICT PASS; INTEGRATION_REF {int_ref}; "
+                f"BASE {core_sha}; INPUT_REFS {','.join(input_refs)}; CONTRACT_DIGESTS none"
+            ],
+        )
+        _v4_driver(ctx, state_dir, "preflight-all", "--join-verdict", str(vf), "--exec")
+        _, land_res = _v4_driver(ctx, state_dir, "land", "--exec")
+        core_head = _git(core, "rev-parse", "HEAD").stdout.strip()
+        ctx.passed = (
+            bool(land_res.get("ok"))
+            and len(land_res.get("landed", [])) == 4
+            and all(_is_ancestor(core, h, core_head) for h in heads)
+        )
 
     elif scenario == "S3_contract_cutoff":
         plan = write_plan(
@@ -965,51 +1117,101 @@ def run_v4_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
                         "id": "proto",
                         "project": "repo_core",
                         "write": ["proto/api.proto", "internal/helper.py"],
-                        "contract_exports": ["proto_v1"],
+                        "contract_exports": ["proto/*.proto"],
                     },
                     {
                         "id": "app",
                         "project": "repo_app",
                         "depends": ["proto"],
-                        "contract_depends": ["proto_v1"],
+                        "contract_depends": ["proto"],
                         "write": ["app/client.py"],
                     },
                 ],
                 "limits": {"max_workers": 2},
             },
         )
-        _v4_driver(ctx, state_dir, "init", "--plan", str(plan))
+        init_net(plan)
 
-        wt_proto = ctx.create_stream_wt(core, wt_core, "s3", "proto", core_sha)
-        _v4_driver(ctx, state_dir, "spawn", "--stream", "proto")
+        wt_proto, proto_branch = _v4_spawn(ctx, state_dir, "proto", core, core_base_ref, "s3")
         _put(wt_proto, "proto/api.proto", 'syntax = "proto3";\nmessage Ping { int32 v = 1; string tag = 2; }\n')
         _put(wt_proto, "internal/helper.py", "def internal_tag():\n    return 'v1'\n")
-        _commit(wt_proto, "proto v1")
-        digest1 = _v4_contract_digest(ctx, wt_proto, "proto/*.proto")
-        _v4_driver(ctx, state_dir, "verify", "--stream", "proto", "--verdict", "PASS", "--digest", digest1)
+        proto_head1 = _commit(wt_proto, "proto v1")
+        ver_p1 = _v4_verify(
+            ctx,
+            state_dir,
+            "proto",
+            wt_proto,
+            core_base_ref,
+            ["proto/api.proto", "internal/helper.py"],
+            export_globs=["proto/*.proto"],
+        )
+        assert ver_p1.get("verdict") == "PASS" and ver_p1.get("ref") == proto_head1
+        digest1 = ver_p1["digest"]
 
-        wt_client = ctx.create_stream_wt(app, wt_app, "s3", "app", app_sha)
-        _v4_driver(ctx, state_dir, "spawn", "--stream", "app")
+        wt_client, app_branch = _v4_spawn(ctx, state_dir, "app", app, app_base_ref, "s3")
         _put(wt_client, "app/client.py", "def handle(v):\n    return f'tag:{v}'\n")
-        _commit(wt_client, "app consumes proto v1")
-        _v4_driver(ctx, state_dir, "verify", "--stream", "app", "--verdict", "PASS")
+        app_head = _commit(wt_client, "app consumes proto v1")
+        ver_a = _v4_verify(ctx, state_dir, "app", wt_client, app_base_ref, ["app/client.py"])
+        assert ver_a.get("verdict") == "PASS" and ver_a.get("ref") == app_head
 
         # Upstream edits ONLY internal non-exported file internal/helper.py
         _put(wt_proto, "internal/helper.py", "def internal_tag():\n    return 'v2-internal'\n")
-        _commit(wt_proto, "proto internal-only refactor")
-        digest2 = _v4_contract_digest(ctx, wt_proto, "proto/*.proto")
-        _, ver_res = _v4_driver(
-            ctx, state_dir, "verify", "--stream", "proto", "--verdict", "PASS", "--digest", digest2
+        proto_head2 = _commit(wt_proto, "proto internal-only refactor")
+        ver_p2 = _v4_verify(
+            ctx,
+            state_dir,
+            "proto",
+            wt_proto,
+            core_base_ref,
+            ["proto/api.proto", "internal/helper.py"],
+            export_globs=["proto/*.proto"],
         )
-        for item in ver_res.get("cutoff", []):
+        assert ver_p2.get("verdict") == "PASS" and ver_p2.get("ref") == proto_head2
+        digest2 = ver_p2["digest"]
+        assert digest2 == digest1
+        for item in ver_p2.get("cutoff", []):
             if item.get("transition") == "T_early_cutoff":
                 ctx.early_cutoffs += 1
             elif item.get("transition") == "T_invalidate":
                 ctx.invalidations += 1
 
-        _v4_driver(ctx, state_dir, "preflight-all")
-        _, land_res = _v4_driver(ctx, state_dir, "land")
-        ctx.passed = bool(land_res.get("ok")) and ctx.early_cutoffs == 1 and ctx.invalidations == 0
+        manifest = _v4_emit_manifest(
+            ctx,
+            wt_proto,
+            "proto",
+            "repo_core",
+            f"{proto_branch}@{proto_head2}",
+            "proto/*.proto",
+            work_root / "proto-contract.json",
+        )
+        vf = _v4_write_join_verdict(
+            work_root / "join-verdict.txt",
+            [
+                f"JOIN; PROJECT repo_core; VERDICT PASS; INTEGRATION_REF {proto_branch}@{proto_head2}; "
+                f"BASE {core_sha}; INPUT_REFS proto={proto_branch}@{proto_head2}; "
+                f"CONTRACT_DIGESTS proto={digest2}",
+                f"JOIN; PROJECT repo_app; VERDICT PASS; INTEGRATION_REF {app_branch}@{app_head}; "
+                f"BASE {app_sha}; INPUT_REFS app={app_branch}@{app_head}; CONTRACT_DIGESTS none",
+            ],
+        )
+        _v4_driver(
+            ctx,
+            state_dir,
+            "preflight-all",
+            "--join-verdict",
+            str(vf),
+            "--contract-manifest",
+            str(manifest),
+            "--exec",
+        )
+        _, land_res = _v4_driver(ctx, state_dir, "land", "--exec")
+        ctx.passed = (
+            bool(land_res.get("ok"))
+            and ctx.early_cutoffs == 1
+            and ctx.invalidations == 0
+            and _git(core, "rev-parse", "HEAD").stdout.strip() == proto_head2
+            and _git(app, "rev-parse", "HEAD").stdout.strip() == app_head
+        )
 
     elif scenario == "S4_failure_recovery":
         plan = write_plan(
@@ -1022,43 +1224,58 @@ def run_v4_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
                 "limits": {"max_workers": 6, "attempt_limit": 0, "stagnation_limit": 3},
             },
         )
-        _v4_driver(ctx, state_dir, "init", "--plan", str(plan))
+        init_net(plan)
         failing = {"s5", "s6"}
         heads = []
+        input_refs = []
         for i in range(1, 7):
             sid = f"s{i}"
             rel = f"src/mod{i}.py"
-            wt = ctx.create_stream_wt(core, wt_core, "s4", sid, core_sha)
-            _v4_driver(ctx, state_dir, "spawn", "--stream", sid)
+            wt, branch = _v4_spawn(ctx, state_dir, sid, core, core_base_ref, "s4")
             if sid in failing:
+                # Attempt 1 triggers a real v2-gate.py ownership violation -> FAIL -> T_recover
+                bad_rel = f"outside/bad_{sid}.txt"
                 _put(wt, rel, f"def val_{i}(n):\n    return -999\n")
+                _put(wt, bad_rel, "out of bounds\n")
                 _commit(wt, f"{sid} bad attempt 1")
-                _, fail_res = _v4_driver(
-                    ctx,
-                    state_dir,
-                    "verify",
-                    "--stream",
-                    sid,
-                    "--verdict",
-                    "FAIL",
-                    "--error-hash",
-                    f"err_{sid}_1",
-                )
+                fail_res = _v4_verify(ctx, state_dir, sid, wt, core_base_ref, [rel])
+                assert fail_res.get("verdict") == "FAIL"
                 assert fail_res.get("transition") == "T_recover"
+
                 _v4_driver(ctx, state_dir, "recover", "--stream", sid)
                 ctx.retries += 1
+                (wt / bad_rel).unlink()
                 _put(wt, rel, f"def val_{i}(n):\n    return n + {i}\n")
-                heads.append(_commit(wt, f"{sid} fixed attempt 2"))
-                _v4_driver(ctx, state_dir, "verify", "--stream", sid, "--verdict", "PASS")
+                _git(wt, "add", "-A")
+                _git(wt, "commit", "--amend", "-qm", f"{sid} fixed attempt 2")
+                head = _git(wt, "rev-parse", "HEAD").stdout.strip()
+                pass_res = _v4_verify(ctx, state_dir, sid, wt, core_base_ref, [rel])
+                assert pass_res.get("verdict") == "PASS" and pass_res.get("ref") == head
             else:
                 _put(wt, rel, f"def val_{i}(n):\n    return n + {i}\n")
-                heads.append(_commit(wt, f"{sid} pass"))
-                _v4_driver(ctx, state_dir, "verify", "--stream", sid, "--verdict", "PASS")
+                head = _commit(wt, f"{sid} pass")
+                pass_res = _v4_verify(ctx, state_dir, sid, wt, core_base_ref, [rel])
+                assert pass_res.get("verdict") == "PASS" and pass_res.get("ref") == head
+            heads.append(head)
+            input_refs.append(f"{sid}={branch}@{head}")
 
-        _v4_driver(ctx, state_dir, "preflight-all")
-        _, land_res = _v4_driver(ctx, state_dir, "land")
-        _git(core, "merge", "--no-ff", "-m", "v4 land s4", *heads)
-        ctx.passed = bool(land_res.get("ok")) and len(land_res.get("landed", [])) == 6 and ctx.retries == 2
+        int_ref = _v4_build_join_integration_ref(ctx, core, wt_core, "s4", core_sha, heads)
+        vf = _v4_write_join_verdict(
+            work_root / "join-verdict.txt",
+            [
+                f"JOIN; PROJECT repo_core; VERDICT PASS; INTEGRATION_REF {int_ref}; "
+                f"BASE {core_sha}; INPUT_REFS {','.join(input_refs)}; CONTRACT_DIGESTS none"
+            ],
+        )
+        _v4_driver(ctx, state_dir, "preflight-all", "--join-verdict", str(vf), "--exec")
+        _, land_res = _v4_driver(ctx, state_dir, "land", "--exec")
+        core_head = _git(core, "rev-parse", "HEAD").stdout.strip()
+        ctx.passed = (
+            bool(land_res.get("ok"))
+            and len(land_res.get("landed", [])) == 6
+            and ctx.retries == 2
+            and all(_is_ancestor(core, h, core_head) for h in heads)
+        )
 
     elif scenario == "S5_dynamic_extend":
         plan = write_plan(
@@ -1071,15 +1288,18 @@ def run_v4_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
                 "limits": {"max_workers": 4},
             },
         )
-        _v4_driver(ctx, state_dir, "init", "--plan", str(plan))
+        init_net(plan)
         heads = []
+        input_refs = []
         for idx, rel in ((1, "src/mod1.py"), (2, "src/mod2.py")):
             sid = f"s{idx}"
-            wt = ctx.create_stream_wt(core, wt_core, "s5", sid, core_sha)
-            _v4_driver(ctx, state_dir, "spawn", "--stream", sid)
+            wt, branch = _v4_spawn(ctx, state_dir, sid, core, core_base_ref, "s5")
             _put(wt, rel, f"def val_{idx}(n):\n    return n + {idx}\n")
-            heads.append(_commit(wt, f"{sid} update"))
-            _v4_driver(ctx, state_dir, "verify", "--stream", sid, "--verdict", "PASS")
+            head = _commit(wt, f"{sid} update")
+            ver_res = _v4_verify(ctx, state_dir, sid, wt, core_base_ref, [rel])
+            assert ver_res.get("verdict") == "PASS" and ver_res.get("ref") == head
+            heads.append(head)
+            input_refs.append(f"{sid}={branch}@{head}")
 
         # Dynamically extend the live net with s3 (depends s1) and s4 (depends s2)
         new_streams = json.dumps(
@@ -1092,16 +1312,30 @@ def run_v4_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
         assert ext_res.get("transition") == "T_extend"
 
         for idx, sid, rel in ((1, "s3", "src/ext1.py"), (2, "s4", "src/ext2.py")):
-            wt = ctx.create_stream_wt(core, wt_core, "s5", sid, core_sha)
-            _v4_driver(ctx, state_dir, "spawn", "--stream", sid)
+            wt, branch = _v4_spawn(ctx, state_dir, sid, core, core_base_ref, "s5")
             _put(wt, rel, f"def ext_{idx}(n):\n    return n * {idx * 10}\n")
-            heads.append(_commit(wt, f"{sid} ext"))
-            _v4_driver(ctx, state_dir, "verify", "--stream", sid, "--verdict", "PASS")
+            head = _commit(wt, f"{sid} ext")
+            ver_res = _v4_verify(ctx, state_dir, sid, wt, core_base_ref, [rel])
+            assert ver_res.get("verdict") == "PASS" and ver_res.get("ref") == head
+            heads.append(head)
+            input_refs.append(f"{sid}={branch}@{head}")
 
-        _v4_driver(ctx, state_dir, "preflight-all")
-        _, land_res = _v4_driver(ctx, state_dir, "land")
-        _git(core, "merge", "--no-ff", "-m", "v4 land s5", *heads)
-        ctx.passed = bool(land_res.get("ok")) and len(land_res.get("landed", [])) == 4
+        int_ref = _v4_build_join_integration_ref(ctx, core, wt_core, "s5", core_sha, heads)
+        vf = _v4_write_join_verdict(
+            work_root / "join-verdict.txt",
+            [
+                f"JOIN; PROJECT repo_core; VERDICT PASS; INTEGRATION_REF {int_ref}; "
+                f"BASE {core_sha}; INPUT_REFS {','.join(input_refs)}; CONTRACT_DIGESTS none"
+            ],
+        )
+        _v4_driver(ctx, state_dir, "preflight-all", "--join-verdict", str(vf), "--exec")
+        _, land_res = _v4_driver(ctx, state_dir, "land", "--exec")
+        core_head = _git(core, "rev-parse", "HEAD").stdout.strip()
+        ctx.passed = (
+            bool(land_res.get("ok"))
+            and len(land_res.get("landed", [])) == 4
+            and all(_is_ancestor(core, h, core_head) for h in heads)
+        )
 
     elif scenario == "S6_saga_rollback":
         plan = write_plan(
@@ -1112,50 +1346,95 @@ def run_v4_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
                         "id": "proto",
                         "project": "repo_core",
                         "write": ["proto/api.proto"],
-                        "contract_exports": ["proto_v1"],
+                        "contract_exports": ["proto/*.proto"],
                     },
                     {
                         "id": "app",
                         "project": "repo_app",
                         "depends": ["proto"],
-                        "contract_depends": ["proto_v1"],
+                        "contract_depends": ["proto"],
                         "write": ["app/client.py"],
                     },
                 ],
                 "limits": {"max_workers": 2},
             },
         )
-        _v4_driver(ctx, state_dir, "init", "--plan", str(plan))
+        init_net(plan)
 
-        wt_proto = ctx.create_stream_wt(core, wt_core, "s6", "proto", core_sha)
-        _v4_driver(ctx, state_dir, "spawn", "--stream", "proto")
+        wt_proto, proto_branch = _v4_spawn(ctx, state_dir, "proto", core, core_base_ref, "s6")
         _put(wt_proto, "proto/api.proto", 'syntax = "proto3";\nmessage Ping { int32 v = 2; }\n')
         proto_head = _commit(wt_proto, "proto v2")
-        digest = _v4_contract_digest(ctx, wt_proto, "proto/*.proto")
-        _v4_driver(ctx, state_dir, "verify", "--stream", "proto", "--verdict", "PASS", "--digest", digest)
+        ver_p = _v4_verify(
+            ctx,
+            state_dir,
+            "proto",
+            wt_proto,
+            core_base_ref,
+            ["proto/api.proto"],
+            export_globs=["proto/*.proto"],
+        )
+        assert ver_p.get("verdict") == "PASS" and ver_p.get("ref") == proto_head
+        digest = ver_p["digest"]
 
-        wt_app_s = ctx.create_stream_wt(app, wt_app, "s6", "app", app_sha)
-        _v4_driver(ctx, state_dir, "spawn", "--stream", "app")
+        wt_app_s, app_branch = _v4_spawn(ctx, state_dir, "app", app, app_base_ref, "s6")
         _put(wt_app_s, "app/client.py", "def handle(v):\n    return v + 100\n")
-        _commit(wt_app_s, "app v2")
-        _v4_driver(ctx, state_dir, "verify", "--stream", "app", "--verdict", "PASS")
+        app_head = _commit(wt_app_s, "app v2")
+        ver_a = _v4_verify(ctx, state_dir, "app", wt_app_s, app_base_ref, ["app/client.py"])
+        assert ver_a.get("verdict") == "PASS" and ver_a.get("ref") == app_head
 
-        _v4_driver(ctx, state_dir, "preflight-all")
-        # Advance repo_core before mid-land failure on app, then trigger Saga compensation
-        _git(core, "merge", "--ff-only", proto_head)
-        rc, comp = _v4_driver(ctx, state_dir, "land", "--fail-stream", "app", check=False)
-        # Apply the compensated rollback action to repo_core
-        if comp.get("phase") == "compensated" and "proto" in comp.get("compensated", []):
-            _git(core, "reset", "--hard", core_sha)
+        manifest = _v4_emit_manifest(
+            ctx,
+            wt_proto,
+            "proto",
+            "repo_core",
+            f"{proto_branch}@{proto_head}",
+            "proto/*.proto",
+            work_root / "proto-contract.json",
+        )
+        vf = _v4_write_join_verdict(
+            work_root / "join-verdict.txt",
+            [
+                f"JOIN; PROJECT repo_core; VERDICT PASS; INTEGRATION_REF {proto_branch}@{proto_head}; "
+                f"BASE {core_sha}; INPUT_REFS proto={proto_branch}@{proto_head}; "
+                f"CONTRACT_DIGESTS proto={digest}",
+                f"JOIN; PROJECT repo_app; VERDICT PASS; INTEGRATION_REF {app_branch}@{app_head}; "
+                f"BASE {app_sha}; INPUT_REFS app={app_branch}@{app_head}; CONTRACT_DIGESTS none",
+            ],
+        )
+        _v4_driver(
+            ctx,
+            state_dir,
+            "preflight-all",
+            "--join-verdict",
+            str(vf),
+            "--contract-manifest",
+            str(manifest),
+            "--exec",
+        )
+        # Real land --exec lands repo_core, hits mid-land failure on app, and Saga-compensates repo_core in Git
+        rc, comp = _v4_driver(ctx, state_dir, "land", "--exec", "--fail-stream", "app", check=False)
 
         _, status = _v4_driver(ctx, state_dir, "status")
         tokens = status.get("tokens", [])
+        events_path = state_dir / "net-events.jsonl"
+        events = [
+            json.loads(line)
+            for line in events_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        proto_landed_in_git = any(
+            e.get("tx") == "T_land"
+            and e.get("stream") == "proto"
+            and (e.get("meta") or {}).get("landed_sha") == proto_head
+            for e in events
+        )
         core_restored = _git(core, "rev-parse", "HEAD").stdout.strip() == core_sha
         app_untouched = _git(app, "rev-parse", "HEAD").stdout.strip() == app_sha
         saga_ok = (
             rc == 1
             and comp.get("phase") == "compensated"
             and comp.get("compensated") == ["proto"]
+            and proto_landed_in_git
             and "P_compensated:proto" in tokens
             and "P_failed:app" in tokens
             and "P_saga_compensate" not in tokens
