@@ -34,7 +34,8 @@ grep -Fx '## Workflow v2' "$agent/AGENTS.md"
 [[ -x "$agent/skills/verification/scripts/check-readonly.sh" ]]
 [[ -f "$agent/skills/verification/references/v2.md" ]]
 [[ -f "$agent/skills/verification/references/workflow.md" ]]
-[[ ! -d "$agent/skills/alien-science-ideation" && ! -d "$agent/skills/weight-space-network-audit" ]]
+[[ -f "$agent/skills/weight-space-network-audit/SKILL.md" ]]
+[[ ! -d "$agent/skills/alien-science-ideation" ]]
 grep -Fq 'tools: read, grep, find, ls, bash, edit, write' "$agent/agents/felix.md"
 grep -Fx 'extensions: false' "$agent/agents/iris.md"
 grep -Fq 'ext:pi-web-access/web_search' "$agent/agents/nora.md"

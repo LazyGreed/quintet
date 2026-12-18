@@ -33,7 +33,7 @@ ROLES = {
 }
 WEB = ", ".join("ext:pi-web-access/" + name for name in (
     "web_enable", "web_search", "fetch_content", "get_search_content", "source_check"))
-SKILLS = ("architecture", "domain-modeling", "documentation", "research", "verification")
+SKILLS = ("architecture", "domain-modeling", "documentation", "research", "verification", "weight-space-network-audit")
 
 
 def checked_text(path):
