@@ -2,8 +2,8 @@
 
 assert_v4_rendered() {
   local file="$1"
-  [[ "$(grep -Ec '^## Workflow v[124]$' "$file")" -eq 1 ]]
-  grep -Fqx '## Workflow v4' "$file"
+  [[ "$(grep -Ec '^## Workflow v[124]( \(Experimental\))?$' "$file")" -eq 1 ]]
+  grep -Fqx '## Workflow v4 (Experimental)' "$file"
   assert_absent 'QUINTET WORKFLOW\|workflows/v[124]\.md' "$file"
   grep -Fq 'scripts/v4-net.py' "$file"
   grep -Fq 'scripts/v4-ledger.py' "$file"
