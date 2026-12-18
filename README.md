@@ -138,7 +138,8 @@ bash tests/workstream-e2e.sh
 python3 tests/live-graph.py --self-test
 python3 -m unittest discover -s tests -p 'test_rt_*.py'
 python3 -m unittest tests/test_v2_workspace.py tests/test_v2_contract.py tests/test_v2_federation.py
-python3 -m unittest tests/test_v4_net.py tests/test_v4_ledger.py tests/test_v4_workflow_e2e.py
+python3 -m unittest discover -s tests -p 'test_v4_*.py'
+python3 -m unittest tests/test_v2_v4_bench.py
 ```
 
 These checks use offline fixtures and call no model. See

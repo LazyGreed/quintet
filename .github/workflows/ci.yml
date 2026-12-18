@@ -43,4 +43,8 @@ jobs:
       - name: V2 federation and quota E2E
         run: python3 -B -m unittest -v tests/test_v2_workspace.py tests/test_v2_contract.py tests/test_rt_quota.py tests/test_v2_federation.py
       - name: V4 Colored Workflow Net E2E
-        run: python3 -B -m unittest -v tests/test_v4_net.py tests/test_v4_ledger.py tests/test_v4_workflow_e2e.py
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 -m unittest discover -s tests -p 'test_v4_*.py'
+          python3 -m unittest tests/test_v2_v4_bench.py

@@ -188,6 +188,10 @@ The replay token estimate uses rule bytes, protocol payloads and fixture usage
 records. The USD estimate applies fixed reference prices to those synthetic
 counts. Provider usage and billed USD are `null` throughout the offline report.
 
+For Workflow v4, `bench/compare_v2_v4.py` runs a frozen-repo matched offline
+comparison of V2 vs V4 across scenarios S1–S6 without model calls (covered by
+`python3 -m unittest tests/test_v2_v4_bench.py`).
+
 ### Profile a replay
 
 Add `--profile --repeats 2` to the pinned command above to record internal
