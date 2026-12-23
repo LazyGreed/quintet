@@ -128,7 +128,7 @@ def _board_lock(run_dir: Path) -> Iterator[None]:
     _, _, lock_path = _board_paths(run_dir)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        os.chmod(str(lock_path), 0o600)
+        os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
@@ -219,11 +219,57 @@ def _apply_event(state: Dict[str, Any], event: Dict[str, Any]) -> None:
     state["last_hash"] = str(event["hash"])
 
 
+def _is_non_bool_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_valid_live_state(data: Any) -> bool:
+    return (
+        isinstance(data, dict)
+        and isinstance(data.get("notes"), dict)
+        and _is_non_bool_int(data.get("seq"))
+        and isinstance(data.get("last_hash"), str)
+        and _is_non_bool_int(data.get("next_note_seq"))
+    )
+
+
+def _read_tail_event_locked(events_path: Path) -> Optional[Dict[str, Any]]:
+    if not events_path.is_file():
+        return None
+    try:
+        with events_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size == 0:
+                return None
+            chunk_size = min(size, 65536)
+            while True:
+                fh.seek(max(0, size - chunk_size))
+                data = fh.read(chunk_size)
+                lines = [ln.strip() for ln in data.splitlines() if ln.strip()]
+                if len(lines) >= 2 or chunk_size >= size:
+                    break
+                chunk_size = min(size, chunk_size * 2)
+            if not lines:
+                return None
+            parsed = json.loads(lines[-1].decode("utf-8"))
+            return parsed if isinstance(parsed, dict) else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+
 def _read_events(events_path: Path, *, allow_torn_tail: bool = False) -> Tuple[List[Dict[str, Any]], int]:
     if not events_path.exists():
         raise BoardError(f"board not initialized at {events_path.parent}", code=EXIT_DOMAIN)
     raw_bytes = events_path.read_bytes()
+    if not raw_bytes:
+        raise BoardError(f"board event journal is empty: {events_path}", code=EXIT_DOMAIN)
     lines = raw_bytes.splitlines(keepends=True)
+    last_nonempty_idx = -1
+    for idx in range(len(lines) - 1, -1, -1):
+        if lines[idx].strip():
+            last_nonempty_idx = idx
+            break
     events: List[Dict[str, Any]] = []
     valid_bytes = 0
     truncated_tail = 0
@@ -233,35 +279,42 @@ def _read_events(events_path: Path, *, allow_torn_tail: bool = False) -> Tuple[L
         if not stripped:
             valid_bytes += len(raw_line)
             continue
-        is_last = idx == len(lines) - 1
+        is_last = idx == last_nonempty_idx
         try:
             obj = json.loads(stripped.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             if allow_torn_tail and is_last:
-                truncated_tail = len(raw_line)
+                truncated_tail = len(raw_bytes) - valid_bytes
                 break
             raise BoardError(f"corrupt event at line {idx + 1}: {exc}", code=EXIT_DOMAIN) from exc
         if not isinstance(obj, dict):
-            if allow_torn_tail and is_last:
-                truncated_tail = len(raw_line)
-                break
             raise BoardError(f"event at line {idx + 1} is not a JSON object", code=EXIT_DOMAIN)
         expected_seq = len(events) + 1
         expected_prev = events[-1]["hash"] if events else "genesis"
+        seq = obj.get("seq")
+        if not _is_non_bool_int(seq) or seq != expected_seq:
+            raise BoardError(
+                f"integrity check failed at event line {idx + 1} (seq={seq!r})",
+                code=EXIT_DOMAIN,
+            )
+        if expected_seq == 1 and obj.get("op") != "init":
+            raise BoardError(
+                f"first event must be init, got {obj.get('op')!r}",
+                code=EXIT_DOMAIN,
+            )
         if (
-            obj.get("seq") != expected_seq
-            or obj.get("prev_hash") != expected_prev
+            obj.get("prev_hash") != expected_prev
             or obj.get("hash") != _compute_event_hash(obj)
         ):
-            if allow_torn_tail and is_last:
-                truncated_tail = len(raw_line)
-                break
             raise BoardError(
-                f"integrity check failed at event line {idx + 1} (seq={obj.get('seq')})",
+                f"integrity check failed at event line {idx + 1} (seq={seq!r})",
                 code=EXIT_DOMAIN,
             )
         events.append(obj)
         valid_bytes += len(raw_line)
+
+    if not events:
+        raise BoardError(f"board event journal is empty: {events_path}", code=EXIT_DOMAIN)
 
     if truncated_tail > 0 and allow_torn_tail:
         with open(str(events_path), "r+b") as fh:
@@ -286,7 +339,7 @@ def _append_event_locked(run_dir: Path, payload: Dict[str, Any], state: Dict[str
     line_bytes = (_canonical_json(event) + "\n").encode("utf-8")
     fd = os.open(str(events_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        os.chmod(str(events_path), 0o600)
+        os.fchmod(fd, 0o600)
         start_pos = os.lseek(fd, 0, os.SEEK_END)
         try:
             written = 0
@@ -296,6 +349,7 @@ def _append_event_locked(run_dir: Path, payload: Dict[str, Any], state: Dict[str
                     raise OSError("short write appending board event")
                 written += n
             os.fsync(fd)
+            atomic_write_json(live_path, next_state, indent=2, sort_keys=True, mode=0o600)
         except BaseException:
             try:
                 os.ftruncate(fd, start_pos)
@@ -306,7 +360,6 @@ def _append_event_locked(run_dir: Path, payload: Dict[str, Any], state: Dict[str
     finally:
         os.close(fd)
 
-    atomic_write_json(live_path, next_state, indent=2, sort_keys=True, mode=0o600)
     return event
 
 
@@ -314,12 +367,20 @@ def _load_live_locked(run_dir: Path) -> Dict[str, Any]:
     events_path, live_path, _ = _board_paths(run_dir)
     if not events_path.exists():
         raise BoardError(f"board not initialized at {run_dir}", code=EXIT_DOMAIN)
-    if live_path.exists():
+    if live_path.is_file():
         try:
             data = json.loads(live_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and "notes" in data and "seq" in data:
-                return data
-        except (OSError, json.JSONDecodeError):
+            if _is_valid_live_state(data):
+                tail = _read_tail_event_locked(events_path)
+                if (
+                    isinstance(tail, dict)
+                    and _is_non_bool_int(tail.get("seq"))
+                    and isinstance(tail.get("hash"), str)
+                    and tail["seq"] == data["seq"]
+                    and tail["hash"] == data["last_hash"]
+                ):
+                    return data
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             pass
     events, _ = _read_events(events_path, allow_torn_tail=False)
     state = _empty_live_state()
@@ -331,6 +392,7 @@ def _load_live_locked(run_dir: Path) -> Dict[str, Any]:
 
 def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
     run_dir = Path(args.run_dir).resolve()
+    actor = _validate_token(args.actor, "actor")
     with _board_lock(run_dir):
         events_path, live_path, _ = _board_paths(run_dir)
         if events_path.exists() and not args.force:
@@ -340,7 +402,7 @@ def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
                 if p.exists():
                     p.unlink()
         state = _empty_live_state()
-        ev = _append_event_locked(run_dir, {"op": "init", "actor": args.actor}, state)
+        ev = _append_event_locked(run_dir, {"op": "init", "actor": actor}, state)
         return {"ok": True, "op": "init", "run_dir": str(run_dir), "seq": ev["seq"]}
 
 
@@ -408,7 +470,11 @@ def cmd_delete(args: argparse.Namespace) -> Dict[str, Any]:
     run_dir = Path(args.run_dir).resolve()
     note_id = _validate_token(args.note_id, "note_id")
     actor = _validate_token(args.actor, "actor")
+    if args.reason is not None and has_control_chars(args.reason):
+        raise BoardError("reason contains forbidden control characters", code=EXIT_USAGE)
     reason = args.reason.strip() if args.reason else "deleted"
+    if not reason:
+        reason = "deleted"
 
     with _board_lock(run_dir):
         state = _load_live_locked(run_dir)
@@ -424,7 +490,11 @@ def cmd_prune_stream(args: argparse.Namespace) -> Dict[str, Any]:
     run_dir = Path(args.run_dir).resolve()
     stream = _validate_token(args.stream, "stream")
     actor = _validate_token(args.actor, "actor")
+    if args.reason is not None and has_control_chars(args.reason):
+        raise BoardError("reason contains forbidden control characters", code=EXIT_USAGE)
     reason = args.reason.strip() if args.reason else "stream_retired"
+    if not reason:
+        reason = "stream_retired"
 
     with _board_lock(run_dir):
         state = _load_live_locked(run_dir)
