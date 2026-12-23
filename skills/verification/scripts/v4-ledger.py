@@ -22,6 +22,7 @@ if _SCRIPT_DIR not in sys.path:
 
 from _quintet_common import (  # noqa: E402
     atomic_write_json as _common_atomic_write_json,
+    parse_utc_iso8601,
 )
 
 ZERO_HASH = "0" * 64
@@ -551,13 +552,21 @@ class NetLedger:
             except LedgerIntegrityError:
                 marking = None
         if marking is not None:
-            tail = self._read_tail_event_unlocked()
+            raw_seq = marking.get("seq")
+            last_hash = marking.get("last_hash")
             if (
-                isinstance(tail, dict)
-                and tail.get("seq") == int(marking["seq"])
-                and tail.get("hash") == marking["last_hash"]
+                isinstance(raw_seq, int)
+                and not isinstance(raw_seq, bool)
+                and isinstance(last_hash, str)
             ):
-                return marking
+                tail = self._read_tail_event_unlocked()
+                if (
+                    isinstance(tail, dict)
+                    and not isinstance(tail.get("seq"), bool)
+                    and tail.get("seq") == raw_seq
+                    and tail.get("hash") == last_hash
+                ):
+                    return marking
         if not self.events_path.is_file():
             raise LedgerNotInitializedError(f"ledger not initialized in {self.state_dir}")
         return self._replay_journal_unlocked()
@@ -737,7 +746,7 @@ class NetLedger:
                 )
 
             seq = event.get("seq")
-            if seq != expected_seq:
+            if isinstance(seq, bool) or not isinstance(seq, int) or seq != expected_seq:
                 raise LedgerIntegrityError(
                     f"seq mismatch at line {line_no}: expected {expected_seq}, got {seq!r}"
                 )
@@ -773,15 +782,35 @@ class NetLedger:
 
         with self._locked():
             marking = self._replay_journal_unlocked()
+            reclaim_events: list[dict[str, Any]] = []
             if reclaim_dead_pids:
-                self._reclaim_dead_pids_unlocked(marking)
+                reclaim_events = self._reclaim_dead_pids_unlocked(marking)
 
-            _atomic_write_json(self.marking_path, marking)
+            if reclaim_events:
+                orig_size = self.events_path.stat().st_size if self.events_path.exists() else 0
+                try:
+                    _append_jsonl_lines(self.events_path, reclaim_events)
+                    _atomic_write_json(self.marking_path, marking)
+                except BaseException:
+                    try:
+                        fd = os.open(str(self.events_path), os.O_WRONLY)
+                        try:
+                            os.ftruncate(fd, orig_size)
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+                    except OSError:
+                        pass
+                    raise
+            else:
+                _atomic_write_json(self.marking_path, marking)
             return marking
 
-    def _reclaim_dead_pids_unlocked(self, marking: dict[str, Any]) -> None:
+    def _reclaim_dead_pids_unlocked(self, marking: dict[str, Any]) -> list[dict[str, Any]]:
         unlimited_set = set(marking.get("unlimited_places") or [])
         streams = marking.get("streams") or {}
+        now = datetime.now(timezone.utc)
+        reclaim_events: list[dict[str, Any]] = []
 
         for stream_id in sorted(streams):
             active_tok = f"P_active:{stream_id}"
@@ -808,10 +837,9 @@ class NetLedger:
             wait_expired = False
             if source_tok == waiting_tok and entry.get("wait_until"):
                 try:
-                    raw_wu = str(entry["wait_until"]).replace("Z", "+00:00")
-                    if datetime.now(timezone.utc) >= datetime.fromisoformat(raw_wu):
+                    if now >= parse_utc_iso8601(entry["wait_until"]):
                         wait_expired = True
-                except ValueError:
+                except (ValueError, TypeError):
                     pass
             if not is_dead and not wait_expired:
                 continue
@@ -843,7 +871,9 @@ class NetLedger:
             reclaim_event["hash"] = _compute_event_hash(reclaim_event)
 
             _apply_event_to_marking(marking, reclaim_event)
-            _append_jsonl_line(self.events_path, reclaim_event)
+            reclaim_events.append(reclaim_event)
+
+        return reclaim_events
 
 
 def _build_parser() -> argparse.ArgumentParser:
