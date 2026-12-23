@@ -27,6 +27,7 @@ to know why the heterogeneous runtime and Workflow v2 are built the way they are
 | [0008](0008-v2-low-ceremony.md) | Low-ceremony adaptive Workflow v2 | Accepted, 2026-12-01 |
 | [0009](0009-multi-project-federation.md) | Multi-project Workflow v2 (disconnected and connected repos) | Accepted, 2026-12-18 |
 | [0010](0010-colored-workflow-net-orchestration.md) | Workflow v4 Colored Workflow Net (CWF-net) execution kernel | Accepted, 2026-12-18 |
+| [0011](0011-smat-collective-organizing.md) | SMAT-inspired collective organizing extensions for Workflow v4 | Accepted, 2026-12-23 |
 
 ## Statuses
 

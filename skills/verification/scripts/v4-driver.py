@@ -1348,7 +1348,7 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     active_tok = f"P_active:{sid}"
     ready_tok = f"P_ready_to_land:{sid}"
     verifying_tok = f"P_verifying:{sid}"
-    inflight_states = ("P_ready_to_land", "P_active", "P_verifying", "P_recovering")
+    inflight_states = ("P_ready_to_land", "P_active", "P_waiting", "P_verifying", "P_recovering")
 
     explicit_failure_class = v4_ledger.validate_failure_class(
         getattr(args, "failure_class", None)
@@ -1894,6 +1894,140 @@ def _cmd_recover(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "state": f"P_active:{sid}",
         "pid": args.pid,
         "reacquired": tx_res["to_reacquire"],
+        "event": tx_res["event"],
+    }
+
+
+
+
+def _maybe_prune_board_claims(state_dir: Path, stream_id: str, reason: str) -> None:
+    """Best-effort prune open claim notes in v4-board.py when a board exists."""
+    if not (state_dir / "board-events.jsonl").is_file():
+        return
+    board_script = Path(__file__).resolve().parent / "v4-board.py"
+    if not board_script.is_file():
+        return
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(board_script),
+            "prune-stream",
+            "--run-dir",
+            str(state_dir),
+            "--stream",
+            stream_id,
+            "--actor",
+            "v4-driver",
+            "--reason",
+            reason,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _cmd_wait(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    state_dir = Path(args.state_dir)
+    net = _load_net(state_dir)
+    stream = _require_stream(net, args.stream)
+    sid = stream["id"]
+
+    ledger = v4_ledger.NetLedger(state_dir)
+    _require_initialized_marking(ledger)
+
+    def _txn(ctx: Any) -> dict[str, Any]:
+        marking = ctx.marking
+        tokens = marking.get("tokens") or []
+        active_tok = f"P_active:{sid}"
+        if active_tok not in tokens:
+            raise DriverError(f"stream {sid!r} is not in P_active", code=1)
+
+        smeta = (marking.get("streams") or {}).get(sid, {})
+        held_counts = Counter(smeta.get("held_tokens") or [])
+        permit_counts = Counter(_stream_permit_tokens(stream, net["limits"]))
+        released_permits: list[str] = []
+        for tok in sorted(permit_counts):
+            release_n = min(permit_counts[tok], held_counts.get(tok, 0))
+            released_permits.extend([tok] * release_n)
+
+        evt = ctx.emit(
+            tx="T_wait",
+            stream=sid,
+            project=stream["project"],
+            consumed=[active_tok],
+            produced=[f"P_waiting:{sid}"] + released_permits,
+            meta={
+                "wait_reason": args.reason,
+                "wake_on": args.wake_on,
+                "wait_until": args.wait_until,
+            },
+        )
+        return {"released_permits": released_permits, "event": evt}
+
+    _, tx_res = ledger.run_locked_transaction(_txn)
+    return 0, {
+        "ok": True,
+        "stream": sid,
+        "transition": "T_wait",
+        "state": f"P_waiting:{sid}",
+        "released_permits": tx_res["released_permits"],
+        "wait_reason": args.reason,
+        "wake_on": args.wake_on,
+        "wait_until": args.wait_until,
+        "event": tx_res["event"],
+    }
+
+
+def _cmd_wake(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    state_dir = Path(args.state_dir)
+    net = _load_net(state_dir)
+    stream = _require_stream(net, args.stream)
+    sid = stream["id"]
+
+    ledger = v4_ledger.NetLedger(state_dir)
+    _require_initialized_marking(ledger)
+
+    def _txn(ctx: Any) -> dict[str, Any]:
+        marking = ctx.marking
+        tokens = marking.get("tokens") or []
+        waiting_tok = f"P_waiting:{sid}"
+        if waiting_tok not in tokens:
+            raise DriverError(f"stream {sid!r} is not in P_waiting", code=1)
+
+        smeta = (marking.get("streams") or {}).get(sid, {})
+        held_counts = Counter(smeta.get("held_tokens") or [])
+        required_permits = Counter(_stream_permit_tokens(stream, net["limits"]))
+        missing_permits = required_permits - held_counts
+        to_reacquire: list[str] = []
+        for tok in sorted(missing_permits):
+            to_reacquire.extend([tok] * missing_permits[tok])
+
+        meta: dict[str, Any] = {
+            "wait_reason": None,
+            "wake_on": None,
+            "wait_until": None,
+        }
+        if args.pid is not None:
+            meta["pid"] = args.pid
+        evt = ctx.emit(
+            tx="T_wake",
+            stream=sid,
+            project=stream["project"],
+            consumed=[waiting_tok] + to_reacquire,
+            produced=[f"P_active:{sid}"],
+            meta=meta,
+        )
+        return {"reacquired_permits": to_reacquire, "event": evt}
+
+    _, tx_res = ledger.run_locked_transaction(_txn)
+    return 0, {
+        "ok": True,
+        "stream": sid,
+        "transition": "T_wake",
+        "state": f"P_active:{sid}",
+        "reacquired_permits": tx_res["reacquired_permits"],
         "event": tx_res["event"],
     }
 
@@ -3139,6 +3273,26 @@ def _cmd_extend(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     _require_initialized_marking(ledger)
 
     add_streams: list[dict[str, Any]] = []
+    for raw_prop in getattr(args, "propose_stream", None) or []:
+        prop_path = Path(raw_prop)
+        prop_text = prop_path.read_text(encoding="utf-8") if prop_path.is_file() else raw_prop
+        try:
+            parsed_prop = json.loads(prop_text)
+        except json.JSONDecodeError as exc:
+            raise DriverError(f"malformed --propose-stream: {exc}", code=2) from exc
+        items = parsed_prop if isinstance(parsed_prop, list) else [parsed_prop]
+        for item in items:
+            if not isinstance(item, dict):
+                raise DriverError("--propose-stream entry must be a JSON object", code=2)
+            norm_item = dict(item)
+            if "stream_id" in norm_item and "id" not in norm_item:
+                norm_item["id"] = norm_item.pop("stream_id")
+            if "write_paths" in norm_item and "write" not in norm_item:
+                norm_item["write"] = norm_item.pop("write_paths")
+            if "depends_on" in norm_item and "depends" not in norm_item:
+                norm_item["depends"] = norm_item.pop("depends_on")
+            add_streams.append(norm_item)
+
     for raw_json in args.add_stream_json or []:
         try:
             parsed = json.loads(raw_json)
@@ -3337,6 +3491,7 @@ def _cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 _ALL_STREAM_STATES = (
     "P_pending",
     "P_active",
+    "P_waiting",
     "P_verifying",
     "P_recovering",
     "P_ready_to_land",
@@ -3558,6 +3713,7 @@ def _cmd_brief(args: argparse.Namespace) -> tuple[int, Any]:
         "ok": True,
         "stream": sid,
         "transition": transition,
+        "context_mode": str(smeta.get("context_mode") or stream.get("context_mode") or "fresh"),
         "state": state_tok,
         "project": project,
         "workspace": workspace,
@@ -3691,6 +3847,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_extend.add_argument("--add-lock", action="append", default=[], help="Write lock 'stream:project:path'.")
     p_extend.add_argument("--add-stream-json", action="append", default=[], help="JSON object/array of new stream(s).")
     p_extend.add_argument("--add-plan", default=None, help="Plan file containing new stream(s).")
+    p_extend.add_argument("--propose-stream", action="append", default=[], help="Worker-proposed stream spec (JSON string or path) validated fail-closed.")
+
+    p_wait = sub.add_parser("wait", help="Suspend an active stream into P_waiting, releasing permits.")
+    p_wait.add_argument("--state-dir", required=True, help="State directory.")
+    p_wait.add_argument("--stream", required=True, help="Stream identifier.")
+    p_wait.add_argument("--reason", default="blocked", help="Reason for waiting.")
+    p_wait.add_argument("--wake-on", default=None, help="Optional upstream contract or event trigger.")
+    p_wait.add_argument("--wait-until", default=None, help="Optional UTC ISO-8601 expiry timestamp.")
+
+    p_wake = sub.add_parser("wake", help="Resume a waiting stream into P_active, re-acquiring permits.")
+    p_wake.add_argument("--state-dir", required=True, help="State directory.")
+    p_wake.add_argument("--stream", required=True, help="Stream identifier.")
+    p_wake.add_argument("--pid", type=int, default=None, help="Optional worker PID on wake.")
 
     p_status = sub.add_parser("status", help="Print current marking snapshot.")
     p_status.add_argument("--state-dir", required=True, help="State directory.")
@@ -3723,6 +3892,8 @@ def main(argv: list[str] | None = None) -> int:
         "spawn": _cmd_spawn,
         "verify": _cmd_verify,
         "recover": _cmd_recover,
+        "wait": _cmd_wait,
+        "wake": _cmd_wake,
         "preflight-all": _cmd_preflight_all,
         "land": _cmd_land,
         "compensate": _cmd_compensate,

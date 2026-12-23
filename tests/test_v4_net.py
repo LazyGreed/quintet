@@ -651,5 +651,53 @@ class TestV4Net(unittest.TestCase):
         self.assertTrue(report["ok"])
         self.assertIn("s2", report["newly_constrained_streams"])
 
+
+
+class TestV4NetSmatExtensions(unittest.TestCase):
+    def test_p_waiting_t_wait_t_wake_soundness(self) -> None:
+        plan = [
+            {"id": "s1", "project": "app", "write": ["src/a.py"], "context_mode": "inherit_parent"},
+        ]
+        net = v4_net.compile_net(plan, limits={"max_workers": 2})
+        self.assertIn("P_waiting", net["places"])
+        t_ids = {t["id"] for t in net["transitions"]}
+        self.assertIn("T_wait:s1", t_ids)
+        self.assertIn("T_wake:s1", t_ids)
+        self.assertEqual(net["streams"]["s1"]["context_mode"], "inherit_parent")
+        report = v4_net.verify_net(net)
+        self.assertTrue(report["ok"], report)
+
+    def test_propose_stream_accept_and_fail_closed_reject(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            net_path = Path(tmp) / "net.json"
+            net = v4_net.compile_net([{"id": "s1", "project": "app", "write": ["src/a.py"]}])
+            v4_net.atomic_write_json(net_path, net)
+
+            prop_ok = json.dumps({
+                "stream_id": "s2",
+                "project": "app",
+                "write_paths": ["src/b.py"],
+                "depends_on": ["s1"],
+                "context_mode": "inherit_parent",
+                "proposer_stream": "s1",
+            })
+            rc = v4_net.main(["extend", "--net", str(net_path), "--propose-stream", prop_ok])
+            self.assertEqual(rc, 0)
+            updated = json.loads(net_path.read_text(encoding="utf-8"))
+            self.assertIn("s2", updated["streams"])
+            self.assertEqual(updated["streams"]["s2"]["proposer_stream"], "s1")
+
+            before = net_path.read_text(encoding="utf-8")
+            prop_bad = json.dumps({
+                "stream_id": "s3",
+                "project": "app",
+                "write_paths": ["src/b.py"],
+                "proposer_stream": "s1",
+            })
+            rc_bad = v4_net.main(["extend", "--net", str(net_path), "--propose-stream", prop_bad])
+            self.assertNotEqual(rc_bad, 0)
+            self.assertEqual(net_path.read_text(encoding="utf-8"), before)
+
+
 if __name__ == "__main__":
     unittest.main()

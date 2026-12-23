@@ -40,6 +40,7 @@ ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 REQUIRED_PLACES: tuple[str, ...] = (
     "P_pending",
     "P_active",
+    "P_waiting",
     "P_verifying",
     "P_recovering",
     "P_ready_to_land",
@@ -481,6 +482,17 @@ def _normalize_stream(
     elif isinstance(raw_accept, str) and raw_accept.strip():
         result["accept"] = raw_accept.strip()
 
+    raw_ctx = str(raw.get("context_mode", "fresh") or "fresh").strip().lower()
+    if raw_ctx not in ("fresh", "inherit_parent"):
+        raise ValidationError(
+            "invalid_context_mode",
+            f"Stream {sid!r} invalid context_mode {raw_ctx!r}; expected 'fresh' or 'inherit_parent'",
+        )
+    result["context_mode"] = raw_ctx
+    proposer = raw.get("proposer_stream")
+    if proposer is not None:
+        result["proposer_stream"] = _validate_identifier(str(proposer), "proposer_stream")
+
     return result
 
 
@@ -572,6 +584,7 @@ def _build_places(limits: dict[str, int]) -> dict[str, dict[str, Any]]:
     return {
         "P_pending": {"role": "source", "color": "StreamToken", "capacity": "infinity"},
         "P_active": {"role": "lifecycle", "color": "StreamToken", "capacity": _cap(limits["max_workers"])},
+        "P_waiting": {"role": "lifecycle", "color": "StreamToken", "capacity": "infinity"},
         "P_verifying": {"role": "lifecycle", "color": "StreamToken", "capacity": "infinity"},
         "P_recovering": {"role": "lifecycle", "color": "StreamToken", "capacity": "infinity"},
         "P_ready_to_land": {"role": "lifecycle", "color": "StreamToken", "capacity": "infinity"},
@@ -635,6 +648,28 @@ def _build_stream_transitions(stream: dict[str, Any], limits: dict[str, int]) ->
             },
             "outputs": {"P_active": [sid]},
             "guard": f"G_spawn:{sid}",
+        },
+        {
+            "id": f"T_wait:{sid}",
+            "kind": "wait",
+            "stream": sid,
+            "inputs": {"P_active": [sid]},
+            "outputs": {
+                "P_waiting": [sid],
+                "P_permit": permits,
+            },
+            "guard": "G_wait",
+        },
+        {
+            "id": f"T_wake:{sid}",
+            "kind": "wake",
+            "stream": sid,
+            "inputs": {
+                "P_waiting": [sid],
+                "P_permit": permits,
+            },
+            "outputs": {"P_active": [sid]},
+            "guard": "G_wake",
         },
         {
             "id": f"T_verify:{sid}",
@@ -1783,6 +1818,26 @@ def _cmd_extend(args: argparse.Namespace) -> int:
         raise ValidationError("malformed_net", f"Invalid net JSON: {exc}") from exc
 
     add_streams: list[dict[str, Any]] = []
+    for raw_prop in getattr(args, "propose_stream", None) or []:
+        prop_path = Path(raw_prop)
+        prop_text = prop_path.read_text(encoding="utf-8") if prop_path.is_file() else raw_prop
+        try:
+            parsed_prop = json.loads(prop_text)
+        except json.JSONDecodeError as exc:
+            raise ValidationError("invalid_proposal_json", f"Invalid --propose-stream JSON: {exc}") from exc
+        items = parsed_prop if isinstance(parsed_prop, list) else [parsed_prop]
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValidationError("invalid_proposal", "--propose-stream entry must be a JSON object")
+            norm_item = dict(item)
+            if "stream_id" in norm_item and "id" not in norm_item:
+                norm_item["id"] = norm_item.pop("stream_id")
+            if "write_paths" in norm_item and "write" not in norm_item:
+                norm_item["write"] = norm_item.pop("write_paths")
+            if "depends_on" in norm_item and "depends" not in norm_item:
+                norm_item["depends"] = norm_item.pop("depends_on")
+            add_streams.append(norm_item)
+
     for raw_json in args.add_stream_json or []:
         try:
             parsed = json.loads(raw_json)
@@ -1861,6 +1916,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--add-plan",
         default=None,
         help="Path to key:value or JSON plan file containing new stream(s) to add",
+    )
+    p_extend.add_argument(
+        "--propose-stream",
+        action="append",
+        default=[],
+        help="Worker-proposed stream spec (JSON string or path to JSON file) validated fail-closed",
     )
     p_extend.set_defaults(func=_cmd_extend)
 

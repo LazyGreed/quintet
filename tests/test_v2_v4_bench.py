@@ -333,5 +333,57 @@ class TestV2V4Bench(unittest.TestCase):
                         self.assertEqual(len(fed_reverts), 1, "V2 S6 must record Saga revert in check-recovery.py")
 
 
+
+
+
+def _load_compare_mod():
+    import importlib.util
+    p = Path(__file__).resolve().parent.parent / "bench" / "compare_v2_v4.py"
+    spec = importlib.util.spec_from_file_location("compare_v2_v4", str(p))
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestSmatUnionAtK(unittest.TestCase):
+    def test_union_at_k_collective_intelligence_and_telemetry(self) -> None:
+        runs = [
+            {"passed_tests": ["t1", "t2"], "total_tests": 10, "cost": 10.0},
+            {"passed_tests": ["t2", "t3"], "total_tests": 10, "cost": 10.0},
+            {"passed_tests": ["t3", "t4"], "total_tests": 10, "cost": 10.0},
+        ]
+        team = {
+            "passed_tests": ["t1", "t2", "t3", "t4", "t5", "t6"],
+            "total_tests": 10,
+            "cost": 21.0,
+            "stale_claim_reads": 0,
+            "wait_wake_saved_tokens": 4200,
+            "proposed_streams_accepted": 2,
+            "proposed_streams_rejected": 1,
+        }
+        res = _load_compare_mod().compute_union_at_k(runs, team)
+        self.assertEqual(res["k"], 3)
+        self.assertAlmostEqual(res["mean_at_k"], 20.0)
+        self.assertAlmostEqual(res["best_at_k"], 20.0)
+        self.assertAlmostEqual(res["union_at_k"], 40.0)
+        self.assertAlmostEqual(res["team_pass_rate"], 60.0)
+        self.assertAlmostEqual(res["team_vs_union_pp"], 20.0)
+        self.assertAlmostEqual(res["cost_delta_pct"], -30.0)
+        self.assertTrue(res["collective_intelligence"])
+        self.assertEqual(res["stale_claim_reads"], 0)
+        self.assertEqual(res["wait_wake_saved_tokens"], 4200)
+        self.assertEqual(res["proposed_streams_accepted"], 2)
+        self.assertEqual(res["proposed_streams_rejected"], 1)
+
+    def test_union_at_k_legacy_defaults_and_non_ci(self) -> None:
+        runs = [{"pass_rate": 50.0, "cost": 5.0}, {"pass_rate": 70.0, "cost": 5.0}]
+        team = {"pass_rate": 65.0, "cost": 12.0}
+        res = _load_compare_mod().compute_union_at_k(runs, team)
+        self.assertFalse(res["collective_intelligence"])
+        self.assertEqual(res["stale_claim_reads"], 0)
+        self.assertEqual(res["wait_wake_saved_tokens"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1018,5 +1018,48 @@ class TestV4WorkflowE2E(unittest.TestCase):
         self.assertIn("missing_real_binding", reasons)
         self.assertIn("no_real_streams", reasons)
 
+
+
+class TestV4DriverSmatExtensions(unittest.TestCase):
+    def test_wait_wake_propose_stream_and_context_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            plan_path = Path(tmp) / "plan.json"
+            plan_path.write_text(
+                json.dumps([{"id": "s1", "project": "app", "write": ["src/a.py"], "context_mode": "inherit_parent"}]),
+                encoding="utf-8",
+            )
+            r_init = _run_driver("init", "--state-dir", str(state_dir), "--plan", str(plan_path), "--limits-json", json.dumps({"max_workers": 1}))
+            self.assertEqual(r_init.returncode, 0, r_init.stderr)
+
+            r_spawn = _run_driver("spawn", "--state-dir", str(state_dir), "--stream", "s1")
+            self.assertEqual(r_spawn.returncode, 0, r_spawn.stderr)
+
+            prop_s2 = json.dumps({"stream_id": "s2", "project": "app", "write_paths": ["src/b.py"], "proposer_stream": "s1"})
+            r_ext = _run_driver("extend", "--state-dir", str(state_dir), "--propose-stream", prop_s2)
+            self.assertEqual(r_ext.returncode, 0, r_ext.stderr)
+
+            prop_s3_bad = json.dumps({"stream_id": "s3", "project": "app", "write_paths": ["src/b.py"], "proposer_stream": "s1"})
+            r_ext_bad = _run_driver("extend", "--state-dir", str(state_dir), "--propose-stream", prop_s3_bad)
+            self.assertNotEqual(r_ext_bad.returncode, 0)
+
+            r_wait = _run_driver("wait", "--state-dir", str(state_dir), "--stream", "s1", "--reason", "awaiting_peer", "--wake-on", "s2")
+            self.assertEqual(r_wait.returncode, 0, r_wait.stderr)
+            self.assertEqual(json.loads(r_wait.stdout)["state"], "P_waiting:s1")
+
+            r_spawn2 = _run_driver("spawn", "--state-dir", str(state_dir), "--stream", "s2")
+            self.assertEqual(r_spawn2.returncode, 0, r_spawn2.stderr)
+
+            r_brief = _run_driver("brief", "--run-dir", str(state_dir), "--stream", "s1", "--format", "json")
+            self.assertEqual(r_brief.returncode, 0, r_brief.stderr)
+            self.assertEqual(json.loads(r_brief.stdout)["context_mode"], "inherit_parent")
+
+            r_ver2 = _run_driver("verify", "--state-dir", str(state_dir), "--stream", "s2", "--verdict", "PASS")
+            self.assertEqual(r_ver2.returncode, 0, r_ver2.stderr)
+            r_wake = _run_driver("wake", "--state-dir", str(state_dir), "--stream", "s1")
+            self.assertEqual(r_wake.returncode, 0, r_wake.stderr)
+            self.assertEqual(json.loads(r_wake.stdout)["state"], "P_active:s1")
+
+
 if __name__ == "__main__":
     unittest.main()

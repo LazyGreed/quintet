@@ -74,3 +74,8 @@ ACTION: Update mapping within assigned paths
 - [Claude Code agent teams](https://code.claude.com/docs/en/agent-teams)
 - [Claude Code subagents](https://code.claude.com/docs/en/sub-agents)
 - [Pi subagents](https://github.com/tintinweb/pi-subagents)
+
+## Worker stream proposals (`PROPOSE_STREAM` / `NEED_PEER`)
+
+- In `v2`, workers signal unowned parallel gaps with `NEED_PEER: <subtask> | <paths> | <fresh|inherit>`.
+- In `v4` (ADR 0011), workers emit `PROPOSE_STREAM` payloads (`stream_id`, `project`, `write_paths`, optional `depends_on`, `context_mode`, `proposer_stream`). Proposals are coordination requests, not authority: `v4-driver.py extend --propose-stream` validates them fail-closed through `v4-net.py` before mutating the net.

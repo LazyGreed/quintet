@@ -671,5 +671,51 @@ for i in range(count):
             st = ledger.status()
             self.assertEqual(st["seq"], 1)
 
+
+
+class TestV4LedgerSmatWaiting(unittest.TestCase):
+    def test_t_wait_t_wake_and_expired_wait_reclaim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            net_path = Path(tmp) / "net.json"
+            net_payload = {
+                "streams": {"s1": {"id": "s1", "project": "app", "write": ["src/a.py"], "locks": [["app", "src/a.py"]]}},
+                "limits": {"max_workers": 2},
+                "initial_marking": {
+                    "P_pending:s1": 1,
+                    "P_lock:app:src/a.py": 1,
+                    "P_permit:global": 2,
+                },
+            }
+            net_path.write_text(json.dumps(net_payload), encoding="utf-8")
+            ledger = v4_ledger.NetLedger(state_dir)
+            ledger.init(net_path)
+            init_m = ledger.status()
+            permit_tok = next(t for t in init_m["tokens"] if t.startswith("P_permit:"))
+            ledger.append(
+                tx="T_spawn",
+                stream="s1",
+                project="app",
+                consumed=["P_pending:s1", permit_tok, "P_lock:app:src/a.py"],
+                produced=["P_active:s1"],
+                meta={"pid": os.getpid(), "context_mode": "fresh"},
+            )
+            ledger.append(
+                tx="T_wait",
+                stream="s1",
+                project="app",
+                consumed=["P_active:s1"],
+                produced=["P_waiting:s1", permit_tok],
+                meta={"wait_reason": "awaiting_contract", "wake_on": "P_contract:u:s1", "wait_until": "2020-01-01T00:00:00Z"},
+            )
+            st = ledger.status()
+            self.assertIn("P_waiting:s1", st["tokens"])
+            self.assertEqual(st["streams"]["s1"]["wait_reason"], "awaiting_contract")
+            replayed = ledger.replay(reclaim_dead_pids=True)
+            self.assertIn("P_recovering:s1", replayed["tokens"])
+            self.assertIn("P_lock:app:src/a.py", replayed["tokens"])
+            self.assertIsNone(replayed["streams"]["s1"]["wait_until"])
+
+
 if __name__ == "__main__":
     unittest.main()

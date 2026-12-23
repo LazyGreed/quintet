@@ -58,6 +58,11 @@ STREAM_META_DEFAULTS: dict[str, Any] = {
     "last_failure": None,
     "landed_sha": None,
     "base_sha": None,
+    "wait_reason": None,
+    "wake_on": None,
+    "wait_until": None,
+    "context_mode": None,
+    "proposer_stream": None,
 }
 
 RECLAIMABLE_PREFIXES = ("P_permit:", "P_lock:")
@@ -781,26 +786,34 @@ class NetLedger:
         for stream_id in sorted(streams):
             active_tok = f"P_active:{stream_id}"
             verifying_tok = f"P_verifying:{stream_id}"
+            waiting_tok = f"P_waiting:{stream_id}"
             if active_tok in marking["tokens"]:
                 source_tok = active_tok
             elif verifying_tok in marking["tokens"]:
                 source_tok = verifying_tok
+            elif waiting_tok in marking["tokens"]:
+                source_tok = waiting_tok
             else:
                 continue
             entry = streams[stream_id]
             pid = entry.get("pid")
-            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-                continue
-
             is_dead = False
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                is_dead = True
-            except PermissionError:
-                is_dead = False
-
-            if not is_dead:
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    is_dead = True
+                except PermissionError:
+                    is_dead = False
+            wait_expired = False
+            if source_tok == waiting_tok and entry.get("wait_until"):
+                try:
+                    raw_wu = str(entry["wait_until"]).replace("Z", "+00:00")
+                    if datetime.now(timezone.utc) >= datetime.fromisoformat(raw_wu):
+                        wait_expired = True
+                except ValueError:
+                    pass
+            if not is_dead and not wait_expired:
                 continue
 
             orphaned = [
@@ -818,7 +831,13 @@ class NetLedger:
                 "project": None,
                 "consumed": [source_tok],
                 "produced": produced,
-                "meta": {"pid": None, "reclaimed_pid": pid},
+                "meta": {
+                    "pid": None,
+                    "reclaimed_pid": pid,
+                    "wait_reason": None,
+                    "wake_on": None,
+                    "wait_until": None,
+                },
                 "prev_hash": marking["last_hash"],
             }
             reclaim_event["hash"] = _compute_event_hash(reclaim_event)

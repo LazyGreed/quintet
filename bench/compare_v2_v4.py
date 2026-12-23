@@ -1729,6 +1729,74 @@ def run_v4_scenario(scenario: str, fixture_root: Path, base_shas: dict[str, str]
     }
 
 
+
+
+def compute_union_at_k(
+    independent_runs: list[dict[str, Any]],
+    team_result: dict[str, Any],
+) -> dict[str, Any]:
+    """Compute SMAT-style Union@k collective-intelligence metrics (ADR 0011).
+
+    Each item in ``independent_runs`` provides:
+      - ``passed_tests`` (iterable of test IDs) or numeric ``pass_rate`` (0..100)
+      - ``cost`` (float, USD or normalized cost units)
+      - optional ``total_tests`` (int; inferred from union or 100 when omitted)
+    ``team_result`` provides ``passed_tests`` or ``pass_rate``, plus ``cost``,
+    and optional SMAT telemetry fields (``stale_claim_reads``,
+    ``wait_wake_saved_tokens``, ``proposed_streams_accepted``,
+    ``proposed_streams_rejected``).
+    """
+    k = len(independent_runs)
+    if k == 0:
+        raise ValueError("independent_runs must be non-empty")
+
+    uses_test_sets = all("passed_tests" in r for r in independent_runs) and "passed_tests" in team_result
+    if uses_test_sets:
+        all_tests = set()
+        for r in independent_runs:
+            all_tests.update(r.get("passed_tests") or ())
+        all_tests.update(team_result.get("passed_tests") or ())
+        denom = int(
+            team_result.get("total_tests")
+            or max((int(r.get("total_tests") or 0) for r in independent_runs), default=0)
+            or len(all_tests)
+            or 1
+        )
+        run_rates = [100.0 * len(set(r.get("passed_tests") or ())) / denom for r in independent_runs]
+        union_set = set()
+        for r in independent_runs:
+            union_set.update(r.get("passed_tests") or ())
+        union_at_k = 100.0 * len(union_set) / denom
+        team_rate = 100.0 * len(set(team_result.get("passed_tests") or ())) / denom
+    else:
+        run_rates = [float(r.get("pass_rate", 0.0)) for r in independent_runs]
+        union_at_k = float(team_result.get("union_pass_rate", max(run_rates)))
+        team_rate = float(team_result.get("pass_rate", 0.0))
+
+    mean_at_k = sum(run_rates) / k
+    best_at_k = max(run_rates)
+    indep_cost = sum(float(r.get("cost", 0.0)) for r in independent_runs)
+    team_cost = float(team_result.get("cost", 0.0))
+    cost_delta_pct = ((team_cost - indep_cost) / indep_cost * 100.0) if indep_cost > 0 else 0.0
+
+    return {
+        "k": k,
+        "mean_at_k": round(mean_at_k, 4),
+        "best_at_k": round(best_at_k, 4),
+        "union_at_k": round(union_at_k, 4),
+        "team_pass_rate": round(team_rate, 4),
+        "team_vs_union_pp": round(team_rate - union_at_k, 4),
+        "independent_total_cost": round(indep_cost, 4),
+        "team_cost": round(team_cost, 4),
+        "cost_delta_pct": round(cost_delta_pct, 4),
+        "collective_intelligence": bool(team_rate > union_at_k and team_cost <= indep_cost),
+        "stale_claim_reads": int(team_result.get("stale_claim_reads", 0) or 0),
+        "wait_wake_saved_tokens": int(team_result.get("wait_wake_saved_tokens", 0) or 0),
+        "proposed_streams_accepted": int(team_result.get("proposed_streams_accepted", 0) or 0),
+        "proposed_streams_rejected": int(team_result.get("proposed_streams_rejected", 0) or 0),
+    }
+
+
 def aggregate_runs(trials: list[dict[str, Any]], scenarios: list[str]) -> dict[str, dict[str, dict[str, Any]]]:
     """Aggregate per-scenario metrics across runs (median wall_ms, exact counts)."""
     agg: dict[str, dict[str, dict[str, Any]]] = {}
