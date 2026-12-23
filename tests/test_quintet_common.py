@@ -44,6 +44,15 @@ class TestUtcIso8601Helpers(unittest.TestCase):
         dt_offset_sec = parse_utc_iso8601("2026-12-23T00:00:30+00:00:30")
         self.assertEqual(dt_offset_sec, datetime(2026, 12, 23, 0, 0, 0, tzinfo=timezone.utc))
 
+        dt_offset_sec_max = parse_utc_iso8601("2026-12-23T05:30:59+05:30:59")
+        self.assertEqual(dt_offset_sec_max, datetime(2026, 12, 23, 0, 0, 0, tzinfo=timezone.utc))
+
+        dt_offset_plus_max = parse_utc_iso8601("2026-12-23T23:59:59+23:59:59")
+        self.assertEqual(dt_offset_plus_max, datetime(2026, 12, 23, 0, 0, 0, tzinfo=timezone.utc))
+
+        dt_offset_minus_max = parse_utc_iso8601("2026-12-23T00:00:00-23:59:59")
+        self.assertEqual(dt_offset_minus_max, datetime(2026, 12, 23, 23, 59, 59, tzinfo=timezone.utc))
+
     def test_parse_fractional_seconds_1_to_9_digits(self) -> None:
         cases = [
             ("1", 100000),
@@ -85,6 +94,14 @@ class TestUtcIso8601Helpers(unittest.TestCase):
             "2026-12-23T00:00:00+00:00Z",
             "2026-12-23Z",
             "2026-12-23T00:00:00+05",
+            "2026-12-23T05:30:00+05:30:60",
+            "2026-12-23T05:30:00+05:30:99",
+            "2026-12-23T05:30:00-05:30:60",
+            "2026-12-23T05:30:00-05:30:99",
+            "2026-12-23T05:30:00+05:60",
+            "2026-12-23T05:30:00-05:60",
+            "2026-12-23T05:30:00+24:00",
+            "2026-12-23T05:30:00-24:00",
             "2026-12-23T00:00:00.Z",
             "2026-12-23T00:00.5Z",
             # Non-ISO / invalid calendar dates / basic format
