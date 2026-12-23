@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import ast
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import os
@@ -671,50 +673,219 @@ for i in range(count):
             st = ledger.status()
             self.assertEqual(st["seq"], 1)
 
+    def test_corrupted_marking_snapshot_fields_fall_back_to_replay(self) -> None:
+        self._write_net({"tokens": ["P_pending:s1", "P_permit:global"], "streams": ["s1"]})
+        ledger = v4_ledger.NetLedger(self.state_dir)
+        ledger.init(self.net_path)
+        ledger.append(
+            tx="T_spawn",
+            stream="s1",
+            consumed=["P_pending:s1", "P_permit:global"],
+            produced=["P_active:s1"],
+        )
+        expected = ledger.status()
+        marking_path = self.state_dir / "net-marking.json"
+
+        bad_snapshots = [
+            {"initialized": True},
+            {"initialized": True, "seq": "not-an-int", "last_hash": expected["last_hash"]},
+            {"initialized": True, "seq": True, "last_hash": expected["last_hash"]},
+            {"initialized": True, "seq": expected["seq"]},
+            {"initialized": True, "seq": expected["seq"], "last_hash": 123},
+        ]
+        for idx, bad in enumerate(bad_snapshots):
+            with self.subTest(case=idx, bad=bad):
+                marking_path.write_text(json.dumps(bad), encoding="utf-8")
+                with ledger._locked():
+                    synced = ledger._sync_marking_unlocked()
+                self.assertEqual(synced, expected)
+
+        # Ensure append still works cleanly after falling back from a corrupted snapshot
+        marking_path.write_text(json.dumps({"initialized": True, "seq": True}), encoding="utf-8")
+        evt3 = ledger.append(
+            tx="T_verify",
+            stream="s1",
+            consumed=["P_active:s1"],
+            produced=["P_verifying:s1"],
+        )
+        self.assertEqual(evt3["seq"], 3)
+        self.assertEqual(ledger.status()["seq"], 3)
+
+    def test_boolean_seq_rejected_on_replay(self) -> None:
+        self._write_net({"tokens": ["P_pending:s1"], "streams": ["s1"]})
+        ledger = v4_ledger.NetLedger(self.state_dir)
+        ledger.init(self.net_path)
+        events_path = self.state_dir / "net-events.jsonl"
+        evt = json.loads(events_path.read_text(encoding="utf-8").splitlines()[0])
+        evt["seq"] = True
+        evt["hash"] = v4_ledger._compute_event_hash(evt)
+        events_path.write_text(v4_ledger._canonical_json(evt) + "\n", encoding="utf-8")
+
+        with self.assertRaises(v4_ledger.LedgerIntegrityError) as ctx:
+            ledger.replay()
+        self.assertIn("seq mismatch", str(ctx.exception))
+
+    def test_py38_ast_parse(self) -> None:
+        src = SCRIPT_PATH.read_text(encoding="utf-8")
+        ast.parse(src, filename=str(SCRIPT_PATH), feature_version=(3, 8))
+
 
 
 class TestV4LedgerSmatWaiting(unittest.TestCase):
-    def test_t_wait_t_wake_and_expired_wait_reclaim(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            state_dir = Path(tmp) / "state"
-            net_path = Path(tmp) / "net.json"
-            net_payload = {
-                "streams": {"s1": {"id": "s1", "project": "app", "write": ["src/a.py"], "locks": [["app", "src/a.py"]]}},
-                "limits": {"max_workers": 2},
-                "initial_marking": {
-                    "P_pending:s1": 1,
-                    "P_lock:app:src/a.py": 1,
-                    "P_permit:global": 2,
-                },
+    def _init_waiting_ledger(
+        self,
+        root: Path,
+        streams: dict[str, dict],
+    ) -> v4_ledger.NetLedger:
+        state_dir = root / "state"
+        net_path = root / "net.json"
+        initial_marking: dict[str, int] = {"P_permit:global": max(2, len(streams))}
+        net_streams: dict[str, dict] = {}
+        for sid in streams:
+            initial_marking[f"P_pending:{sid}"] = 1
+            initial_marking[f"P_lock:app:{sid}.py"] = 1
+            net_streams[sid] = {
+                "id": sid,
+                "project": "app",
+                "write": [f"{sid}.py"],
+                "locks": [["app", f"{sid}.py"]],
             }
-            net_path.write_text(json.dumps(net_payload), encoding="utf-8")
-            ledger = v4_ledger.NetLedger(state_dir)
-            ledger.init(net_path)
-            init_m = ledger.status()
-            permit_tok = next(t for t in init_m["tokens"] if t.startswith("P_permit:"))
+        net_path.write_text(
+            json.dumps(
+                {
+                    "streams": net_streams,
+                    "limits": {"max_workers": max(2, len(streams))},
+                    "initial_marking": initial_marking,
+                }
+            ),
+            encoding="utf-8",
+        )
+        ledger = v4_ledger.NetLedger(state_dir)
+        ledger.init(net_path)
+        for sid, meta in streams.items():
             ledger.append(
                 tx="T_spawn",
-                stream="s1",
+                stream=sid,
                 project="app",
-                consumed=["P_pending:s1", permit_tok, "P_lock:app:src/a.py"],
-                produced=["P_active:s1"],
+                consumed=[f"P_pending:{sid}", "P_permit:global", f"P_lock:app:{sid}.py"],
+                produced=[f"P_active:{sid}"],
                 meta={"pid": os.getpid(), "context_mode": "fresh"},
             )
             ledger.append(
                 tx="T_wait",
-                stream="s1",
+                stream=sid,
                 project="app",
-                consumed=["P_active:s1"],
-                produced=["P_waiting:s1", permit_tok],
-                meta={"wait_reason": "awaiting_contract", "wake_on": "P_contract:u:s1", "wait_until": "2020-01-01T00:00:00Z"},
+                consumed=[f"P_active:{sid}"],
+                produced=[f"P_waiting:{sid}", "P_permit:global"],
+                meta=meta,
+            )
+        return ledger
+
+    def test_t_wait_t_wake_and_expired_wait_reclaim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = self._init_waiting_ledger(
+                Path(tmp),
+                {
+                    "s1": {
+                        "wait_reason": "awaiting_contract",
+                        "wake_on": "P_contract:u:s1",
+                        "wait_until": "2020-01-01T00:00:00Z",
+                    }
+                },
             )
             st = ledger.status()
             self.assertIn("P_waiting:s1", st["tokens"])
             self.assertEqual(st["streams"]["s1"]["wait_reason"], "awaiting_contract")
             replayed = ledger.replay(reclaim_dead_pids=True)
             self.assertIn("P_recovering:s1", replayed["tokens"])
-            self.assertIn("P_lock:app:src/a.py", replayed["tokens"])
+            self.assertIn("P_lock:app:s1.py", replayed["tokens"])
             self.assertIsNone(replayed["streams"]["s1"]["wait_until"])
+
+    def test_naive_iso_does_not_crash_or_block_subsequent_reclaim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = self._init_waiting_ledger(
+                Path(tmp),
+                {
+                    "a_naive": {"wait_reason": "r", "wait_until": "2020-01-01T00:00:00"},
+                    "b_expired": {"wait_reason": "r", "wait_until": "2020-01-01T00:00:00Z"},
+                },
+            )
+            replayed = ledger.replay(reclaim_dead_pids=True)
+            self.assertIn("P_waiting:a_naive", replayed["tokens"])
+            self.assertIn("P_recovering:b_expired", replayed["tokens"])
+            self.assertIn("P_lock:app:b_expired.py", replayed["tokens"])
+
+    def test_lowercase_z_and_non_utc_offset_wait_until(self) -> None:
+        ist = timezone(timedelta(hours=5, minutes=30))
+        now_utc = datetime.now(timezone.utc)
+        # Past in UTC, but future-looking wall clock in +05:30 if offset were dropped.
+        expired_ist = (now_utc - timedelta(hours=1)).astimezone(ist).isoformat()
+        future_ist = (now_utc + timedelta(hours=1)).astimezone(ist).isoformat()
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = self._init_waiting_ledger(
+                Path(tmp),
+                {
+                    "s_lower_z": {"wait_reason": "r", "wait_until": "2020-01-01T00:00:00z"},
+                    "s_ist_expired": {"wait_reason": "r", "wait_until": expired_ist},
+                    "s_ist_future": {"wait_reason": "r", "wait_until": future_ist},
+                },
+            )
+            replayed = ledger.replay(reclaim_dead_pids=True)
+            self.assertIn("P_recovering:s_lower_z", replayed["tokens"])
+            self.assertIn("P_recovering:s_ist_expired", replayed["tokens"])
+            self.assertIn("P_waiting:s_ist_future", replayed["tokens"])
+            self.assertNotIn("P_recovering:s_ist_future", replayed["tokens"])
+
+    def test_non_string_and_malformed_wait_until_skipped_without_blocking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = self._init_waiting_ledger(
+                Path(tmp),
+                {
+                    "s1_int": {"wait_reason": "r", "wait_until": 123},
+                    "s2_bool": {"wait_reason": "r", "wait_until": True},
+                    "s3_list": {"wait_reason": "r", "wait_until": ["2020-01-01T00:00:00Z"]},
+                    "s4_bad": {"wait_reason": "r", "wait_until": "2020-01-01T00:00:00ZZ"},
+                    "s5_expired": {"wait_reason": "r", "wait_until": "2020-01-01T00:00:00Z"},
+                },
+            )
+            replayed = ledger.replay(reclaim_dead_pids=True)
+            for sid in ("s1_int", "s2_bool", "s3_list", "s4_bad"):
+                self.assertIn(f"P_waiting:{sid}", replayed["tokens"])
+            self.assertIn("P_recovering:s5_expired", replayed["tokens"])
+
+    def test_atomic_batch_reclaim_rollback_on_append_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = self._init_waiting_ledger(
+                Path(tmp),
+                {
+                    "s1": {"wait_reason": "r", "wait_until": "2020-01-01T00:00:00Z"},
+                    "s2": {"wait_reason": "r", "wait_until": "2020-01-01T00:00:00Z"},
+                },
+            )
+            before_events = ledger.events_path.read_text(encoding="utf-8")
+            before_marking = ledger.marking_path.read_text(encoding="utf-8")
+            orig_os_write = os.write
+
+            def _partial_fail_append(path: Path, records: list[dict]) -> None:
+                self.assertEqual(len(records), 2)
+                fd = os.open(str(path), os.O_WRONLY | os.O_APPEND, 0o600)
+                try:
+                    orig_os_write(fd, b'{"partial_reclaim": ')
+                finally:
+                    os.close(fd)
+                raise OSError("simulated disk full during reclaim")
+
+            with mock.patch.object(v4_ledger, "_append_jsonl_lines", side_effect=_partial_fail_append):
+                with self.assertRaises(OSError):
+                    ledger.replay(reclaim_dead_pids=True)
+
+            self.assertEqual(ledger.events_path.read_text(encoding="utf-8"), before_events)
+            self.assertEqual(ledger.marking_path.read_text(encoding="utf-8"), before_marking)
+            # Clean replay still succeeds and reclaims both streams atomically once healthy
+            replayed = ledger.replay(reclaim_dead_pids=True)
+            self.assertIn("P_recovering:s1", replayed["tokens"])
+            self.assertIn("P_recovering:s2", replayed["tokens"])
+            self.assertEqual(replayed["seq"], 7)
 
 
 if __name__ == "__main__":
