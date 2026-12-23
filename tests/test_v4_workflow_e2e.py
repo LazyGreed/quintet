@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -14,6 +16,7 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DRIVER_PATH = REPO_ROOT / "skills" / "verification" / "scripts" / "v4-driver.py"
+BOARD_PATH = REPO_ROOT / "skills" / "verification" / "scripts" / "v4-board.py"
 
 
 def _run_driver(*args: str) -> subprocess.CompletedProcess[str]:
@@ -23,6 +26,23 @@ def _run_driver(*args: str) -> subprocess.CompletedProcess[str]:
         text=True,
         check=False,
     )
+
+
+def _run_board(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", str(BOARD_PATH), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _load_driver_module():
+    spec = importlib.util.spec_from_file_location("v4_driver_test_mod", str(DRIVER_PATH))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["v4_driver_test_mod"] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _three_repo_plan(limits: dict | None = None) -> dict:
@@ -1059,6 +1079,318 @@ class TestV4DriverSmatExtensions(unittest.TestCase):
             r_wake = _run_driver("wake", "--state-dir", str(state_dir), "--stream", "s1")
             self.assertEqual(r_wake.returncode, 0, r_wake.stderr)
             self.assertEqual(json.loads(r_wake.stdout)["state"], "P_active:s1")
+
+    def test_compensate_waiting_stream_with_locks_and_wait_meta_cleared(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            plan_path = Path(tmp) / "plan.json"
+            plan_path.write_text(
+                json.dumps([{"id": "s1", "project": "app", "write": ["src/a.py"]}]),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                _run_driver("init", "--state-dir", str(state_dir), "--plan", str(plan_path)).returncode,
+                0,
+            )
+            self.assertEqual(
+                _run_driver("spawn", "--state-dir", str(state_dir), "--stream", "s1").returncode,
+                0,
+            )
+            future_iso = (datetime.now(timezone.utc) + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            r_wait = _run_driver(
+                "wait",
+                "--state-dir",
+                str(state_dir),
+                "--stream",
+                "s1",
+                "--reason",
+                "awaiting_review",
+                "--wake-on",
+                "review_ok",
+                "--wait-until",
+                future_iso,
+            )
+            self.assertEqual(r_wait.returncode, 0, r_wait.stderr)
+
+            r_comp = _run_driver("compensate", "--state-dir", str(state_dir))
+            self.assertEqual(r_comp.returncode, 0, r_comp.stderr)
+            comp_out = json.loads(r_comp.stdout)
+            self.assertIn("P_lock:app:src/a.py", comp_out["released_locks"])
+
+            status = json.loads(_run_driver("status", "--state-dir", str(state_dir)).stdout)
+            self.assertNotIn("P_waiting:s1", status["tokens"])
+            self.assertIn("P_compensated:s1", status["tokens"])
+            self.assertIn("P_lock:app:src/a.py", status["tokens"])
+            s1_meta = status["streams"]["s1"]
+            self.assertIsNone(s1_meta.get("wait_reason"))
+            self.assertIsNone(s1_meta.get("wake_on"))
+            self.assertIsNone(s1_meta.get("wait_until"))
+
+    def test_compensate_waiting_failed_stream_and_lockless_waiting_stream(self) -> None:
+        driver_mod = _load_driver_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            plan_path = Path(tmp) / "plan.json"
+            plan_path.write_text(
+                json.dumps([
+                    {"id": "s1", "project": "app", "write": ["src/a.py"]},
+                    {"id": "s2", "project": "app", "write": []},
+                ]),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                _run_driver("init", "--state-dir", str(state_dir), "--plan", str(plan_path)).returncode,
+                0,
+            )
+            self.assertEqual(
+                _run_driver("spawn", "--state-dir", str(state_dir), "--stream", "s1").returncode,
+                0,
+            )
+            self.assertEqual(
+                _run_driver("spawn", "--state-dir", str(state_dir), "--stream", "s2").returncode,
+                0,
+            )
+            self.assertEqual(
+                _run_driver("wait", "--state-dir", str(state_dir), "--stream", "s1", "--reason", "r1", "--wake-on", "e1").returncode,
+                0,
+            )
+            self.assertEqual(
+                _run_driver("wait", "--state-dir", str(state_dir), "--stream", "s2", "--reason", "r2", "--wake-on", "e2").returncode,
+                0,
+            )
+            net = json.loads((state_dir / "net.json").read_text(encoding="utf-8"))
+            ledger = driver_mod.v4_ledger.NetLedger(state_dir)
+            terminal: list[str] = []
+            _, released = driver_mod._execute_compensation(
+                net, ledger, ["s1", "s2"], failed_stream="s1", terminal_streams_out=terminal
+            )
+            self.assertIn("P_lock:app:src/a.py", released)
+            self.assertEqual(terminal, ["s1", "s2"])
+
+            status = json.loads(_run_driver("status", "--state-dir", str(state_dir)).stdout)
+            self.assertNotIn("P_waiting:s1", status["tokens"])
+            self.assertNotIn("P_waiting:s2", status["tokens"])
+            self.assertIn("P_failed:s1", status["tokens"])
+            self.assertIn("P_compensated:s2", status["tokens"])
+            for sid in ("s1", "s2"):
+                self.assertIsNone(status["streams"][sid].get("wait_reason"))
+                self.assertIsNone(status["streams"][sid].get("wake_on"))
+                self.assertIsNone(status["streams"][sid].get("wait_until"))
+
+    def test_wait_until_validation_and_utc_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            plan_path = Path(tmp) / "plan.json"
+            plan_path.write_text(
+                json.dumps([{"id": "s1", "project": "app", "write": ["src/a.py"]}]),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                _run_driver("init", "--state-dir", str(state_dir), "--plan", str(plan_path)).returncode,
+                0,
+            )
+            self.assertEqual(
+                _run_driver("spawn", "--state-dir", str(state_dir), "--stream", "s1").returncode,
+                0,
+            )
+
+            past_iso = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for bad in ("2099-01-01T00:00:00", "2099-01-01", "not-a-timestamp", "", past_iso):
+                r_bad = _run_driver(
+                    "wait", "--state-dir", str(state_dir), "--stream", "s1", "--wait-until", bad
+                )
+                self.assertEqual(r_bad.returncode, 2, f"expected exit 2 for {bad!r}, got {r_bad.returncode}: {r_bad.stderr}")
+
+            # Non-UTC offset (+05:30) normalized to UTC ...Z
+            future_utc = (datetime.now(timezone.utc) + timedelta(hours=4)).replace(microsecond=0)
+            tz_plus = timezone(timedelta(hours=5, minutes=30))
+            offset_str = future_utc.astimezone(tz_plus).isoformat()
+            expected_utc = future_utc.isoformat().replace("+00:00", "Z")
+            r_ok1 = _run_driver(
+                "wait", "--state-dir", str(state_dir), "--stream", "s1", "--wait-until", offset_str
+            )
+            self.assertEqual(r_ok1.returncode, 0, r_ok1.stderr)
+            self.assertEqual(json.loads(r_ok1.stdout)["wait_until"], expected_utc)
+            status1 = json.loads(_run_driver("status", "--state-dir", str(state_dir)).stdout)
+            self.assertEqual(status1["streams"]["s1"]["wait_until"], expected_utc)
+
+            # Wake, then test lowercase 'z' normalized to uppercase 'Z'
+            self.assertEqual(
+                _run_driver("wake", "--state-dir", str(state_dir), "--stream", "s1").returncode,
+                0,
+            )
+            future_lower_z = future_utc.strftime("%Y-%m-%dT%H:%M:%Sz")
+            r_ok2 = _run_driver(
+                "wait", "--state-dir", str(state_dir), "--stream", "s1", "--wait-until", future_lower_z
+            )
+            self.assertEqual(r_ok2.returncode, 0, r_ok2.stderr)
+            self.assertEqual(json.loads(r_ok2.stdout)["wait_until"], expected_utc)
+            status2 = json.loads(_run_driver("status", "--state-dir", str(state_dir)).stdout)
+            self.assertEqual(status2["streams"]["s1"]["wait_until"], expected_utc)
+
+    def test_extend_add_edge_invalidates_waiting_consumer_and_clears_wait_meta(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            plan_path = Path(tmp) / "plan.json"
+            plan_path.write_text(
+                json.dumps([
+                    {"id": "u", "project": "app", "write": ["src/u.py"]},
+                    {"id": "v", "project": "app", "write": ["src/v.py"]},
+                ]),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                _run_driver("init", "--state-dir", str(state_dir), "--plan", str(plan_path)).returncode,
+                0,
+            )
+            self.assertEqual(
+                _run_driver("spawn", "--state-dir", str(state_dir), "--stream", "v").returncode,
+                0,
+            )
+            future_iso = (datetime.now(timezone.utc) + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self.assertEqual(
+                _run_driver(
+                    "wait",
+                    "--state-dir",
+                    str(state_dir),
+                    "--stream",
+                    "v",
+                    "--reason",
+                    "blocked",
+                    "--wake-on",
+                    "sig",
+                    "--wait-until",
+                    future_iso,
+                ).returncode,
+                0,
+            )
+            r_ext = _run_driver("extend", "--state-dir", str(state_dir), "--add-edge", "u:v")
+            self.assertEqual(r_ext.returncode, 0, r_ext.stderr)
+            self.assertIn("v", json.loads(r_ext.stdout)["invalidated"])
+
+            status = json.loads(_run_driver("status", "--state-dir", str(state_dir)).stdout)
+            self.assertNotIn("P_waiting:v", status["tokens"])
+            self.assertIn("P_pending:v", status["tokens"])
+            self.assertIn("P_lock:app:src/v.py", status["tokens"])
+            v_meta = status["streams"]["v"]
+            self.assertIsNone(v_meta.get("wait_reason"))
+            self.assertIsNone(v_meta.get("wake_on"))
+            self.assertIsNone(v_meta.get("wait_until"))
+
+    def test_brief_waiting_infers_t_wake_and_accepts_explicit_t_wake(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            plan_path = Path(tmp) / "plan.json"
+            plan_path.write_text(
+                json.dumps([{"id": "s1", "project": "app", "write": ["src/a.py"]}]),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                _run_driver("init", "--state-dir", str(state_dir), "--plan", str(plan_path)).returncode,
+                0,
+            )
+            self.assertEqual(
+                _run_driver("spawn", "--state-dir", str(state_dir), "--stream", "s1").returncode,
+                0,
+            )
+            self.assertEqual(
+                _run_driver("wait", "--state-dir", str(state_dir), "--stream", "s1").returncode,
+                0,
+            )
+            r_inferred = _run_driver("brief", "--run-dir", str(state_dir), "--stream", "s1", "--format", "json")
+            self.assertEqual(r_inferred.returncode, 0, r_inferred.stderr)
+            self.assertEqual(json.loads(r_inferred.stdout)["transition"], "T_wake")
+
+            r_explicit = _run_driver(
+                "brief",
+                "--run-dir",
+                str(state_dir),
+                "--stream",
+                "s1",
+                "--transition",
+                "T_wake",
+                "--format",
+                "json",
+            )
+            self.assertEqual(r_explicit.returncode, 0, r_explicit.stderr)
+            self.assertEqual(json.loads(r_explicit.stdout)["transition"], "T_wake")
+
+    def test_board_claims_pruned_on_land_halt_and_compensate(self) -> None:
+        def _setup_run(tmp: str, name: str, limits: dict | None = None) -> Path:
+            sd = Path(tmp) / name
+            pp = Path(tmp) / f"{name}.json"
+            plan = {"streams": [{"id": "s1", "project": "app", "write": ["src/a.py"]}]}
+            if limits:
+                plan["limits"] = limits
+            pp.write_text(json.dumps(plan), encoding="utf-8")
+            self.assertEqual(_run_driver("init", "--state-dir", str(sd), "--plan", str(pp)).returncode, 0)
+            self.assertEqual(_run_board("init", "--run-dir", str(sd)).returncode, 0)
+            self.assertEqual(
+                _run_board("post", "--run-dir", str(sd), "--stream", "s1", "--type", "claim", "--title", "Claim").returncode,
+                0,
+            )
+            self.assertEqual(
+                _run_board("post", "--run-dir", str(sd), "--stream", "s1", "--type", "finding", "--title", "Finding").returncode,
+                0,
+            )
+            self.assertEqual(
+                _run_board("post", "--run-dir", str(sd), "--stream", "s1", "--type", "interface", "--title", "Interface").returncode,
+                0,
+            )
+            return sd
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. T_land
+            sd_land = _setup_run(tmp, "land")
+            self.assertEqual(_run_driver("spawn", "--state-dir", str(sd_land), "--stream", "s1").returncode, 0)
+            self.assertEqual(_run_driver("verify", "--state-dir", str(sd_land), "--stream", "s1", "--verdict", "PASS").returncode, 0)
+            self.assertEqual(_run_driver("preflight-all", "--state-dir", str(sd_land)).returncode, 0)
+            r_land = _run_driver("land", "--state-dir", str(sd_land))
+            self.assertEqual(r_land.returncode, 0, r_land.stderr)
+            notes_land = json.loads(_run_board("search", "--run-dir", str(sd_land)).stdout)["notes"]
+            self.assertEqual({n["type"] for n in notes_land}, {"finding", "interface"})
+
+            # 2. T_halt
+            sd_halt = _setup_run(tmp, "halt", limits={"attempt_limit": 1, "stagnation_limit": 1})
+            self.assertEqual(_run_driver("spawn", "--state-dir", str(sd_halt), "--stream", "s1").returncode, 0)
+            r_halt = _run_driver("verify", "--state-dir", str(sd_halt), "--stream", "s1", "--verdict", "FAIL", "--error-hash", "e1")
+            self.assertEqual(r_halt.returncode, 0, r_halt.stderr)
+            self.assertTrue(json.loads(r_halt.stdout)["halted"])
+            notes_halt = json.loads(_run_board("search", "--run-dir", str(sd_halt)).stdout)["notes"]
+            self.assertEqual({n["type"] for n in notes_halt}, {"finding", "interface"})
+
+            # 3. T_compensate (unlanded P_waiting stream)
+            sd_comp = _setup_run(tmp, "comp")
+            self.assertEqual(_run_driver("spawn", "--state-dir", str(sd_comp), "--stream", "s1").returncode, 0)
+            self.assertEqual(_run_driver("wait", "--state-dir", str(sd_comp), "--stream", "s1").returncode, 0)
+            r_comp = _run_driver("compensate", "--state-dir", str(sd_comp))
+            self.assertEqual(r_comp.returncode, 0, r_comp.stderr)
+            notes_comp = json.loads(_run_board("search", "--run-dir", str(sd_comp)).stdout)["notes"]
+            self.assertEqual({n["type"] for n in notes_comp}, {"finding", "interface"})
+
+    def test_extend_propose_stream_long_inline_json_no_enametoolong(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            plan_path = Path(tmp) / "plan.json"
+            plan_path.write_text(
+                json.dumps([{"id": "s1", "project": "app", "write": ["src/a.py"]}]),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                _run_driver("init", "--state-dir", str(state_dir), "--plan", str(plan_path)).returncode,
+                0,
+            )
+            long_goal = "x" * 400
+            long_prop = json.dumps({
+                "stream_id": "s2",
+                "project": "app",
+                "write_paths": ["src/b.py"],
+                "goal": long_goal,
+            })
+            self.assertGreater(len(long_prop), 255)
+            r_ext = _run_driver("extend", "--state-dir", str(state_dir), "--propose-stream", long_prop)
+            self.assertEqual(r_ext.returncode, 0, r_ext.stderr)
+            self.assertIn("s2", json.loads(r_ext.stdout)["added_streams"])
 
 
 if __name__ == "__main__":
