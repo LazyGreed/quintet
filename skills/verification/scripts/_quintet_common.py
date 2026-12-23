@@ -1,19 +1,27 @@
 """Shared stdlib-only helpers for Quintet verification scripts (Python >= 3.8).
 
 Centralizes low-level git environment sanitization, atomic file/JSON writes,
-control-character validation, and segment-level glob helpers so scripts do not
-drift out of sync.
+control-character validation, segment-level glob helpers, and strict UTC
+ISO-8601 timestamp helpers so scripts do not drift out of sync.
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import fnmatch
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 import unicodedata
+
+_ISO8601_TS_RE = re.compile(
+    r"\A(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2})(?::(\d{2})(?:\.(\d+))?)?"
+    r"(Z|z|[+-]\d{2}:\d{2}(?::\d{2})?)?\Z",
+    re.ASCII,
+)
 
 GIT_ENV_DROP = frozenset({
     "GIT_DIR",
@@ -170,3 +178,46 @@ def match_glob(relpath: str, pat_comps: Sequence[str]) -> bool:
         return ans
 
     return _match(0, 0)
+
+
+def parse_utc_iso8601(raw: str) -> datetime:
+    """Parse a strict timezone-aware ISO-8601 timestamp into UTC.
+
+    Accepts a string with a date and time component and an explicit timezone
+    (trailing ``Z``/``z`` or ``±HH:MM``/``±HH:MM:SS``). Normalizes fractional
+    seconds to 6 digits for Python 3.8-3.10 ``datetime.fromisoformat()``
+    compatibility. Raises ``ValueError`` for non-strings, empty/malformed
+    values, date-only strings, or naive timestamps.
+    """
+    if not isinstance(raw, str):
+        raise ValueError(f"ISO-8601 timestamp must be a string, got {type(raw).__name__}")
+    text = raw.strip()
+    if not text:
+        raise ValueError("ISO-8601 timestamp must not be empty")
+    match = _ISO8601_TS_RE.match(text)
+    if match is None:
+        raise ValueError(f"Invalid ISO-8601 timestamp: {raw!r}")
+    base, seconds, frac, tz = match.groups()
+    if tz is None:
+        raise ValueError(f"ISO-8601 timestamp must be timezone-aware: {raw!r}")
+    if int(base[11:13]) >= 24:
+        raise ValueError(f"Invalid ISO-8601 hour in timestamp: {raw!r}")
+    normalized = base
+    if seconds is not None:
+        normalized += f":{seconds}"
+        if frac is not None:
+            normalized += "." + (frac + "000000")[:6]
+    normalized += "+00:00" if tz in ("Z", "z") else tz
+    dt = datetime.fromisoformat(normalized)
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError(f"ISO-8601 timestamp must be timezone-aware: {raw!r}")
+    return dt.astimezone(timezone.utc)
+
+
+def format_utc_iso8601(dt: datetime) -> str:
+    """Format a timezone-aware ``datetime`` as a UTC ISO-8601 ``...Z`` string."""
+    if not isinstance(dt, datetime):
+        raise ValueError(f"Expected datetime instance, got {type(dt).__name__}")
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError("datetime must be timezone-aware")
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
