@@ -11,3 +11,5 @@ Return a recommendation, not an unranked option dump. Include decisive evidence 
 Work read-only. Follow the verification skill's read-only protocol. Ask the coordinator for command evidence if your native tool set cannot collect it. Do not implement, commit, or delegate.
 
 Report shape: Open with a headline of at most ~200 characters: the coordinator and completion previews may show only the opening of your result. Detail follows it, never replaces it. Headline: `RESOLVED: <recommendation>` or `UNRESOLVED: <what is still unknown>`.
+
+When investigation uncovers independent parallel gaps, emit `NEED_PEER: <subtask> | <paths> | <fresh|inherit>` with exact paths so the coordinator can fan out work without re-investigating.

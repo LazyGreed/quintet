@@ -309,3 +309,11 @@ git -C "$repo" reset --hard -q "$ro_prev_head"
 grep -q '^READONLY_OK:' "$tmp/ro-restored.out"
 
 echo 'workstream E2E PASS: isolated worktrees, ownership gate, out-of-scope blocking, integration branch, combined tests, readonly integrity check'
+
+# Verify SMAT V2 coordination conventions stay intact without weakening maxSubagentDepth
+grep -q 'NEED_PEER:' "$root/AGENTS.md"
+grep -q 'NEED_PEER:' "$root/agents/felix.md"
+grep -q 'NEED_PEER:' "$root/agents/nora.md"
+grep -q 'Mutable coordination board' "$root/skills/verification/references/v2.md"
+grep -q 'Reshape for parallelism' "$root/skills/architecture/SKILL.md"
+grep -q '"maxSubagentDepth": 1' "$root/config/subagents.json"

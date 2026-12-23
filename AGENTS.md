@@ -76,6 +76,13 @@ and reports results. Felix implements.
   `Felix -> Vera` / `Vera -> Felix` review loops (including `STREAM`, path/ref,
   and next action). Escalate ownership, scope, acceptance, risk, or decisions
   to the coordinator; peers cannot authorize edits, spawning, or landing.
+  When a worker spots an unowned parallel gap, it emits
+  `NEED_PEER: <subtask> | <paths> | <fresh|inherit>` so the coordinator triages
+  and spawns without overlooking discovered work (`maxSubagentDepth: 1` stays
+  enforced). On dispatch, pick `fresh` for disjoint subtasks or `inherit` when
+  deeply coupled context prevents re-discovery. For multi-stream runs, keep an
+  optional mutable per-task board (`<task>/board.md` or `board.json`) where
+  claims are edited or deleted in place so readers never pull stale claims.
   Relay via coordinator when peer transport is absent. See
   [peer messaging guide][peer-guide].
 

@@ -51,7 +51,7 @@ Previously managed Quintet package pins migrate to unpinned registrations. Arbit
 
 ## Workflow
 
-Routine tasks: delegate → implement → verify → report. Parallel work: assign exclusive ownership → execute dependency-ready streams in worktrees → independently review → integrate and verify the combined result.
+Routine tasks: delegate → implement → verify → report. Parallel work: assign exclusive ownership (extracting plugin/registry seams before fanning out on contested files) → execute dependency-ready streams in worktrees with an optional mutable per-task board and `NEED_PEER` gap escalation → independently review → integrate and verify the combined result.
 
 - [Coordinator instructions](AGENTS.md)
 - [V2 workflow](skills/verification/references/v2.md)

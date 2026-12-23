@@ -12,3 +12,7 @@ Ask whether deleting an abstraction would make complexity spill into multiple ca
 When reviewing an existing system, distinguish confirmed friction (distributed policy, leaked invariant, wrong boundary, unstable contract) from taste. Include concrete file evidence, first viable change, compatibility risks, and what *not* to refactor. For implementation, preserve observable behavior except the explicitly requested change; delete directly obsolete paths and verify through real interfaces.
 
 Use `references/deep-modules.md` for seam/interface analysis, `references/pragmatism.md` for incremental redesign. If the problem is terminology or lifecycle identity, load `domain-modeling` instead of stretching this skill.
+
+## Reshape for parallelism
+
+Before fanning out multiple writers onto a contested file, extract a narrow plugin, registry, or adapter seam first so downstream streams add modules in disjoint files instead of colliding on one hotspot.

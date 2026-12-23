@@ -301,3 +301,10 @@ NEXT: independent review
 ```
 
 Vera may return actionable findings with the same stream and ref. Reverify after changes; the old verdict is not evidence for a new revision. Escalate ownership conflicts, new scope, blocked prerequisites and approval decisions to the coordinator.
+
+## Mutable board hygiene
+
+When coordinating parallel streams, keep shared claims and interface notes in a
+single prunable board (`post`, `edit` in place, `delete` on completion or
+abandonment). Never leave stale task claims searchable; use `NEED_PEER: <subtask> | <paths> | <fresh|inherit>`
+to escalate newly discovered parallel work to the coordinator.
