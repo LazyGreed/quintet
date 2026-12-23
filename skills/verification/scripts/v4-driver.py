@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, deque
+from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
@@ -31,6 +32,8 @@ if _SCRIPT_DIR not in sys.path:
 from _quintet_common import (  # noqa: E402
     atomic_write_json as _common_atomic_write_json,
     clean_git_env as _clean_git_env,
+    format_utc_iso8601 as _format_utc_iso8601,
+    parse_utc_iso8601 as _parse_utc_iso8601,
 )
 
 NET_FILENAME = "net.json"
@@ -958,7 +961,7 @@ def _cmd_spawn(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     f"transition 'T_spawn' cannot consume missing token {tok!r}"
                 )
 
-        meta: dict[str, Any] = {"pid": args.pid}
+        meta: dict[str, Any] = {"pid": args.pid, **_CLEAR_WAIT_META}
         if upstream_digests:
             meta["digests"] = upstream_digests
 
@@ -1348,7 +1351,6 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     active_tok = f"P_active:{sid}"
     ready_tok = f"P_ready_to_land:{sid}"
     verifying_tok = f"P_verifying:{sid}"
-    inflight_states = ("P_ready_to_land", "P_active", "P_waiting", "P_verifying", "P_recovering")
 
     explicit_failure_class = v4_ledger.validate_failure_class(
         getattr(args, "failure_class", None)
@@ -1642,7 +1644,7 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
             for consumer in adj.get(sid, []):
                 cur_toks = cur_marking.get("tokens") or []
-                c_state = _stream_state_token(cur_toks, consumer, inflight_states)
+                c_state = _stream_state_token(cur_toks, consumer, _INFLIGHT_STREAM_STATES)
                 if c_state is None:
                     continue
                 c_meta = (cur_marking.get("streams") or {}).get(consumer, {})
@@ -1670,7 +1672,7 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             while to_invalidate:
                 target = to_invalidate.popleft()
                 cur_toks = cur_marking.get("tokens") or []
-                t_state = _stream_state_token(cur_toks, target, inflight_states)
+                t_state = _stream_state_token(cur_toks, target, _INFLIGHT_STREAM_STATES)
                 if t_state is None:
                     continue
                 t_meta = (cur_marking.get("streams") or {}).get(target, {})
@@ -1690,7 +1692,7 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     project=cur_net["streams"][target]["project"],
                     consumed=[t_state] + out_contracts,
                     produced=[f"P_pending:{target}"] + held_reclaimable,
-                    meta={"verdict": None, "pid": None},
+                    meta={"verdict": None, "pid": None, **_CLEAR_WAIT_META},
                 )
                 cutoff_results.append(
                     {"stream": target, "transition": "T_invalidate", "invalidate": True}
@@ -1766,6 +1768,7 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "last_failure": last_failure,
             "verdict": "FAIL",
             "pid": None,
+            **_CLEAR_WAIT_META,
         }
         if real_mode and real_head_sha:
             fail_meta["ref"] = real_head_sha
@@ -1846,6 +1849,8 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         return halt_resp
 
     _, resp = ledger.run_locked_transaction(_txn)
+    if resp.get("transition") == "T_halt":
+        _maybe_prune_board_claims(state_dir, sid, "T_halt")
     return 0, resp
 
 
@@ -1898,8 +1903,6 @@ def _cmd_recover(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     }
 
 
-
-
 def _maybe_prune_board_claims(state_dir: Path, stream_id: str, reason: str) -> None:
     """Best-effort prune open claim notes in v4-board.py when a board exists."""
     if not (state_dir / "board-events.jsonl").is_file():
@@ -1907,25 +1910,40 @@ def _maybe_prune_board_claims(state_dir: Path, stream_id: str, reason: str) -> N
     board_script = Path(__file__).resolve().parent / "v4-board.py"
     if not board_script.is_file():
         return
-    subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            str(board_script),
-            "prune-stream",
-            "--run-dir",
-            str(state_dir),
-            "--stream",
-            stream_id,
-            "--actor",
-            "v4-driver",
-            "--reason",
-            reason,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(board_script),
+                "prune-stream",
+                "--run-dir",
+                str(state_dir),
+                "--stream",
+                stream_id,
+                "--actor",
+                "v4-driver",
+                "--reason",
+                reason,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(
+            f"v4-driver: warning: board claim prune failed for {stream_id!r} ({reason}): {exc}",
+            file=sys.stderr,
+        )
+        return
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        print(
+            f"v4-driver: warning: board claim prune exited {proc.returncode} "
+            f"for {stream_id!r} ({reason}): {detail}",
+            file=sys.stderr,
+        )
 
 
 def _cmd_wait(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -1936,6 +1954,19 @@ def _cmd_wait(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     ledger = v4_ledger.NetLedger(state_dir)
     _require_initialized_marking(ledger)
+
+    normalized_wait_until: str | None = None
+    if args.wait_until is not None:
+        try:
+            wait_until_dt = _parse_utc_iso8601(args.wait_until)
+        except ValueError as exc:
+            raise DriverError(f"invalid --wait-until timestamp: {exc}", code=2) from exc
+        if wait_until_dt <= datetime.now(timezone.utc):
+            raise DriverError(
+                f"--wait-until timestamp must be in the future: {args.wait_until!r}",
+                code=2,
+            )
+        normalized_wait_until = _format_utc_iso8601(wait_until_dt)
 
     def _txn(ctx: Any) -> dict[str, Any]:
         marking = ctx.marking
@@ -1961,7 +1992,7 @@ def _cmd_wait(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             meta={
                 "wait_reason": args.reason,
                 "wake_on": args.wake_on,
-                "wait_until": args.wait_until,
+                "wait_until": normalized_wait_until,
             },
         )
         return {"released_permits": released_permits, "event": evt}
@@ -1975,7 +2006,7 @@ def _cmd_wait(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "released_permits": tx_res["released_permits"],
         "wait_reason": args.reason,
         "wake_on": args.wake_on,
-        "wait_until": args.wait_until,
+        "wait_until": normalized_wait_until,
         "event": tx_res["event"],
     }
 
@@ -2735,6 +2766,8 @@ def _execute_compensation(
     ledger: Any,
     order: list[str],
     failed_stream: str | None = None,
+    *,
+    terminal_streams_out: list[str] | None = None,
 ) -> tuple[list[str], list[str]]:
     compensated: list[str] = []
     released_locks: list[str] = []
@@ -2771,10 +2804,11 @@ def _execute_compensation(
                     meta=rollback_meta,
                 )
                 compensated.append(sid)
+                if terminal_streams_out is not None:
+                    terminal_streams_out.append(sid)
 
         # 2. Release all remaining locks and permits on unlanded streams
         #    (and roll back any pending_land recorded before a crash between git move and T_land)
-        unlanded_states = ("P_ready_to_land", "P_active", "P_verifying", "P_recovering")
         for sid in reversed(order):
             cur_marking = ledger.status()
             smeta = (cur_marking.get("streams") or {}).get(sid, {})
@@ -2803,7 +2837,7 @@ def _execute_compensation(
                 if tok.startswith(("P_lock:", "P_permit:"))
             ]
             held_locks = [tok for tok in held_reclaimable if tok.startswith("P_lock:")]
-            state_tok = _stream_state_token(cur_toks, sid, unlanded_states)
+            state_tok = _stream_state_token(cur_toks, sid, _INFLIGHT_STREAM_STATES)
             if not held_reclaimable and state_tok is None:
                 continue
             consumed = [state_tok] if state_tok is not None else []
@@ -2816,9 +2850,16 @@ def _execute_compensation(
                     project=net["streams"][sid]["project"],
                     consumed=consumed,
                     produced=produced,
-                    meta={"landed_sha": None, "pid": None, "pending_land": None},
+                    meta={
+                        "landed_sha": None,
+                        "pid": None,
+                        "pending_land": None,
+                        **_CLEAR_WAIT_META,
+                    },
                 )
                 released_locks.extend(held_locks)
+                if consumed and terminal_streams_out is not None:
+                    terminal_streams_out.append(sid)
 
         # 3. Consume P_saga_compensate token on completion so it never leaks
         cur_marking = ledger.status()
@@ -2841,8 +2882,15 @@ def _cmd_land(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     net = _load_net(state_dir)
     ledger = v4_ledger.NetLedger(state_dir)
     _require_initialized_marking(ledger)
+    prune_targets: list[tuple[str, str]] = []
     with ledger._locked():
-        return _cmd_land_locked(args, state_dir, net, ledger)
+        rc, payload = _cmd_land_locked(args, state_dir, net, ledger, prune_targets=prune_targets)
+    prune_reasons: dict[str, str] = {}
+    for p_sid, p_reason in prune_targets:
+        prune_reasons[p_sid] = p_reason
+    for p_sid, p_reason in prune_reasons.items():
+        _maybe_prune_board_claims(state_dir, p_sid, p_reason)
+    return rc, payload
 
 
 def _cmd_land_locked(
@@ -2850,6 +2898,8 @@ def _cmd_land_locked(
     state_dir: Path,
     net: dict[str, Any],
     ledger: Any,
+    *,
+    prune_targets: list[tuple[str, str]] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     marking = _require_initialized_marking(ledger)
     tokens = marking.get("tokens") or []
@@ -2916,9 +2966,13 @@ def _cmd_land_locked(
             produced=["P_saga_compensate"],
             meta=comp_meta,
         )
+        comp_streams: list[str] = []
         compensated, released_locks = _execute_compensation(
-            net, ledger, order, failed_stream=failed_sid
+            net, ledger, order, failed_stream=failed_sid, terminal_streams_out=comp_streams
         )
+        if prune_targets is not None:
+            for p_sid in comp_streams:
+                prune_targets.append((p_sid, "T_compensate"))
         payload: dict[str, Any] = {
             "ok": False,
             "phase": "compensated",
@@ -3209,6 +3263,9 @@ def _cmd_land_locked(
                 except BaseException:
                     pass
                 raise
+            if prune_targets is not None:
+                for sid, _ in stream_refs:
+                    prune_targets.append((sid, "T_land"))
         else:
             sid = unit_sids[0]
             smeta = (cur_marking.get("streams") or {}).get(sid, {})
@@ -3228,6 +3285,8 @@ def _cmd_land_locked(
                 meta={"landed_sha": landed_sha},
             )
             landed.append({"stream": sid, "landed_sha": landed_sha})
+            if prune_targets is not None:
+                prune_targets.append((sid, "T_land"))
 
     return 0, {
         "ok": True,
@@ -3242,6 +3301,7 @@ def _cmd_compensate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     net = _load_net(state_dir)
     ledger = v4_ledger.NetLedger(state_dir)
     _require_initialized_marking(ledger)
+    comp_streams: list[str] = []
     with ledger._locked():
         marking = _require_initialized_marking(ledger)
         tokens = marking.get("tokens") or []
@@ -3258,7 +3318,11 @@ def _cmd_compensate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 meta={},
             )
 
-        compensated, released_locks = _execute_compensation(net, ledger, order, failed_stream=None)
+        compensated, released_locks = _execute_compensation(
+            net, ledger, order, failed_stream=None, terminal_streams_out=comp_streams
+        )
+    for p_sid in dict.fromkeys(comp_streams):
+        _maybe_prune_board_claims(state_dir, p_sid, "T_compensate")
     return 0, {
         "ok": True,
         "phase": "compensated",
@@ -3275,7 +3339,11 @@ def _cmd_extend(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     add_streams: list[dict[str, Any]] = []
     for raw_prop in getattr(args, "propose_stream", None) or []:
         prop_path = Path(raw_prop)
-        prop_text = prop_path.read_text(encoding="utf-8") if prop_path.is_file() else raw_prop
+        try:
+            is_prop_file = prop_path.is_file()
+        except OSError:
+            is_prop_file = False
+        prop_text = prop_path.read_text(encoding="utf-8") if is_prop_file else raw_prop
         try:
             parsed_prop = json.loads(prop_text)
         except json.JSONDecodeError as exc:
@@ -3316,7 +3384,6 @@ def _cmd_extend(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     net_path = state_dir / NET_FILENAME
     ledger_net_path = state_dir / LEDGER_NET_FILENAME
-    inflight_states = ("P_ready_to_land", "P_active", "P_verifying", "P_recovering")
 
     def _txn(ctx: Any) -> dict[str, Any]:
         net = _load_net(state_dir)
@@ -3373,7 +3440,7 @@ def _cmd_extend(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 if ctok not in cur_tokens and ctok not in minted:
                     minted.append(ctok)
             else:
-                v_state = _stream_state_token(cur_tokens, v, inflight_states)
+                v_state = _stream_state_token(cur_tokens, v, _INFLIGHT_STREAM_STATES)
                 if v_state is not None and v not in seen_invalidate:
                     seen_invalidate.add(v)
                     to_invalidate.append(v)
@@ -3398,7 +3465,7 @@ def _cmd_extend(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         while to_invalidate:
             target = to_invalidate.popleft()
             live_toks = cur_marking.get("tokens") or []
-            t_state = _stream_state_token(live_toks, target, inflight_states)
+            t_state = _stream_state_token(live_toks, target, _INFLIGHT_STREAM_STATES)
             if t_state is None:
                 continue
             t_meta = (cur_marking.get("streams") or {}).get(target, {})
@@ -3418,7 +3485,12 @@ def _cmd_extend(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 project=updated["streams"][target]["project"],
                 consumed=[t_state] + out_contracts,
                 produced=[f"P_pending:{target}"] + held_reclaimable,
-                meta={"verdict": None, "pid": None, "invalidated_by": "T_extend"},
+                meta={
+                    "verdict": None,
+                    "pid": None,
+                    "invalidated_by": "T_extend",
+                    **_CLEAR_WAIT_META,
+                },
             )
             invalidated.append(target)
             for nxt in new_adj.get(target, []):
@@ -3488,6 +3560,20 @@ def _cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     return 0, marking
 
 
+_INFLIGHT_STREAM_STATES = (
+    "P_ready_to_land",
+    "P_active",
+    "P_waiting",
+    "P_verifying",
+    "P_recovering",
+)
+
+_CLEAR_WAIT_META: dict[str, Any] = {
+    "wait_reason": None,
+    "wake_on": None,
+    "wait_until": None,
+}
+
 _ALL_STREAM_STATES = (
     "P_pending",
     "P_active",
@@ -3507,6 +3593,8 @@ def _infer_brief_transition(state_token: str | None) -> str:
     prefix = state_token.split(":", 1)[0]
     if prefix == "P_pending":
         return "T_spawn"
+    if prefix == "P_waiting":
+        return "T_wake"
     if prefix in ("P_recovering", "P_failed"):
         return "T_retry"
     if prefix in ("P_active", "P_verifying", "P_ready_to_land"):
@@ -3870,7 +3958,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_brief.add_argument(
         "--transition",
         default=None,
-        choices=["T_spawn", "T_retry", "T_verify"],
+        choices=["T_spawn", "T_retry", "T_verify", "T_wake"],
         help="Target transition (inferred from current stream state when omitted).",
     )
     p_brief.add_argument(
