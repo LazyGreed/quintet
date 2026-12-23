@@ -107,19 +107,21 @@ outside it.
 ## Pi
 
 **Requirements.** Pi 1.1.0 or later and Python 3. The installer also checks two
-pinned packages:
+unpinned packages:
 
 | Package | Requirement |
 | --- | --- |
-| `npm:@tintinweb/pi-subagents@0.26.3` | Declares Pi peers at 1.1.0 or later. |
-| `npm:pi-web-access@0.48.0` | Requires Node.js 22.19.0 or later. |
+| `npm:@tintinweb/pi-subagents` | Declares Pi peers at 1.1.0 or later. |
+| `npm:pi-web-access` | Requires Node.js 22.19.0 or later. |
 
-Quintet tested these pins with Pi 1.6.1 and Node.js 26.13.1.
+Quintet tested with `@tintinweb/pi-subagents` 0.26.3, `pi-web-access` 0.48.0,
+Pi 1.6.1, and Node.js 26.13.1.
 
-**What the installer does.** It checks the exact registrations and the installed
-manifests. It registers missing pins globally, including for project installs,
-and reports conflicts before it changes settings. If it reports a legacy,
-filtered, duplicate or mismatched registration, resolve that in Pi and retry.
+**What the installer does.** It checks the exact unpinned registrations and the
+installed manifests. It registers missing packages globally, including for
+project installs, and reports conflicts before it changes settings. If it
+reports a pinned, legacy, filtered, duplicate or mismatched registration,
+resolve that in Pi and retry.
 
 **Subagent fallback.** Quintet creates `subagents.json` in
 `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}` if it is absent. Existing files keep

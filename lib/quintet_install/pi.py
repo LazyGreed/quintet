@@ -1,4 +1,4 @@
-"""Check pinned Pi registrations and the effective subagent fallback."""
+"""Check required Pi registrations and the effective subagent fallback."""
 
 import json
 import os
@@ -113,7 +113,7 @@ try:
     entries = [*registrations(user_settings, True), *registrations(project_settings, False)]
     missing = []
     for pin in pins:
-        name, version = pin[4:].rsplit('@', 1)
+        name, version = parse_npm_spec(pin[4:])
         short_name = name.rsplit('/', 1)[-1]
         matches = []
         for path, source, entry, npm_name, alias, manifest in entries:
@@ -130,9 +130,20 @@ try:
             path, source, entry, manifest = matches[0]
             if source != pin or isinstance(entry, dict) and set(entry) != {'source'}:
                 raise ValueError(f'{source} in {path} needs an unfiltered exact {pin} registration')
-            if not manifest or (manifest.get('name'), manifest.get('version')) != (name, version):
-                actual = f"{manifest.get('name')}@{manifest.get('version')}" if manifest else 'missing package manifest'
-                raise ValueError(f'{pin} in {path} resolves to {actual}. Repair that installation before retrying.')
+            if version is not None:
+                if not manifest or (manifest.get('name'), manifest.get('version')) != (name, version):
+                    actual = f"{manifest.get('name')}@{manifest.get('version')}" if manifest else 'missing package manifest'
+                    raise ValueError(f'{pin} in {path} resolves to {actual}. Repair that installation before retrying.')
+            else:
+                actual_version = manifest.get('version') if manifest else None
+                if (
+                    not manifest
+                    or manifest.get('name') != name
+                    or not isinstance(actual_version, str)
+                    or not actual_version.strip(js_whitespace)
+                ):
+                    actual = f"{manifest.get('name')}@{actual_version}" if manifest else 'missing package manifest'
+                    raise ValueError(f'{pin} in {path} resolves to {actual}. Repair that installation before retrying.')
 except (OSError, ValueError) as error:
     sys.exit(f'Cannot inspect Pi packages: {error}')
 

@@ -378,7 +378,12 @@ args = sys.argv[1:]
 
 
 def manifest(source):
-    name, version = source[4:].rsplit('@', 1)
+    body = source[4:]
+    if '@' in body[1:]:
+        name, version = body.rsplit('@', 1)
+    else:
+        name = body
+        version = {'@tintinweb/pi-subagents': '0.27.0', 'pi-web-access': '0.49.0'}.get(name, '1.0.0')
     return agent_dir / 'npm' / 'node_modules' / name / 'package.json', name, version
 
 
@@ -428,8 +433,8 @@ else:
         test_v4_keyboard_focus(root)
         installs = (root / 'pi-installs').read_text().splitlines()
         assert installs == [
-            'install npm:@tintinweb/pi-subagents@0.26.3 --no-approve',
-            'install npm:pi-web-access@0.48.0 --no-approve',
+            'install npm:@tintinweb/pi-subagents --no-approve',
+            'install npm:pi-web-access --no-approve',
         ]
         subagents = Path(os.environ['PI_CODING_AGENT_DIR']) / 'subagents.json'
         assert subagents.read_text() == (

@@ -70,8 +70,8 @@ once the new plugin is written. User rules outside the managed block are carried
 the new file first. Unrecognized entries keep the old plugin in place and are listed.
 The installer refuses Antigravity rules over 24000 bytes and checks Codex
 AGENTS.md against the default Codex budget of 32768 bytes.
-Selecting Pi requires Pi >=1.1.0 and Python 3. The installer validates the pinned
-Pi packages and installs absent pins in the Pi agent directory
+Selecting Pi requires Pi >=1.1.0 and Python 3. The installer validates the required
+Pi packages and installs absent packages in the Pi agent directory
 (PI_CODING_AGENT_DIR or ~/.pi/agent). The effective subagent fallback must be
 "none". The installer preserves existing subagents.json files and creates a
 strict global default if absent.
@@ -234,7 +234,7 @@ instruction_refused=0
 agy_rule_max_bytes=24000
 codex_agents_max_bytes=32768
 rule_backup_saved=''
-pi_packages=('npm:@tintinweb/pi-subagents@0.26.3' 'npm:pi-web-access@0.48.0')
+pi_packages=('npm:@tintinweb/pi-subagents' 'npm:pi-web-access')
 pi_agent_dir=''
 pi_settings_backup=''
 cleanup_paths=()

@@ -165,7 +165,12 @@ packages = data.setdefault('packages', [])
 
 
 def manifest(spec):
-    name, _, version = spec[4:].rpartition('@') if '@' in spec[5:] else (spec[4:], '', '')
+    body = spec[4:]
+    if '@' in body[1:]:
+        name, version = body.rsplit('@', 1)
+    else:
+        name = body
+        version = {'@tintinweb/pi-subagents': '0.27.0', 'pi-web-access': '0.49.0'}.get(name, '1.0.0')
     return agent_dir / 'npm' / 'node_modules' / name / 'package.json', name, version
 
 
@@ -203,8 +208,8 @@ else:
 PI
   chmod +x "$tmp/bin/pi"
   export PATH="$tmp/bin:$PATH" MOCK_PI_LOG="$tmp/pi-actions" MOCK_PI_CALLS="$tmp/pi-calls" MOCK_PI_VERSION=1.6.1
-  subagents_pin='npm:@tintinweb/pi-subagents@0.26.3'
-  web_pin='npm:pi-web-access@0.48.0'
+  subagents_pin='npm:@tintinweb/pi-subagents'
+  web_pin='npm:pi-web-access'
   export HOME="$mock_home" XDG_CONFIG_HOME="$mock_home/.config" PI_CODING_AGENT_DIR="$mock_home/.pi/agent"
   unset CODEX_HOME
   mkdir -p "$HOME"

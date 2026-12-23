@@ -20,16 +20,16 @@ printf '%s\n' "$*" >> "$PI_CALLS"
 case "$*" in
   --version) printf 'pi 1.6.1\n' ;;
   'list --no-approve')
-    printf 'User packages:\n  npm:@tintinweb/pi-subagents@0.26.3\n    %s\n  npm:pi-web-access@0.48.0\n    %s\n' \
+    printf 'User packages:\n  npm:@tintinweb/pi-subagents\n    %s\n  npm:pi-web-access\n    %s\n' \
       "$PI_CODING_AGENT_DIR/subagents" "$PI_CODING_AGENT_DIR/web" ;;
   *) exit 1 ;;
 esac
 PI
 chmod +x "$tmp/bin/pi"
 mkdir -p "$PI_CODING_AGENT_DIR/subagents" "$PI_CODING_AGENT_DIR/web"
-printf '{"name":"@tintinweb/pi-subagents","version":"0.26.3"}\n' > "$PI_CODING_AGENT_DIR/subagents/package.json"
-printf '{"name":"pi-web-access","version":"0.48.0"}\n' > "$PI_CODING_AGENT_DIR/web/package.json"
-printf '{"packages":["npm:@tintinweb/pi-subagents@0.26.3","npm:pi-web-access@0.48.0"],"defaultModel":"local-model"}\n' > "$PI_CODING_AGENT_DIR/settings.json"
+printf '{"name":"@tintinweb/pi-subagents","version":"0.27.0"}\n' > "$PI_CODING_AGENT_DIR/subagents/package.json"
+printf '{"name":"pi-web-access","version":"0.49.0"}\n' > "$PI_CODING_AGENT_DIR/web/package.json"
+printf '{"packages":["npm:@tintinweb/pi-subagents","npm:pi-web-access"],"defaultModel":"local-model"}\n' > "$PI_CODING_AGENT_DIR/settings.json"
 
 harnesses=(--no-tui --harness pi,claude,codex,antigravity)
 project=(--scope project --target "$tmp/project")

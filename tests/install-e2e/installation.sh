@@ -88,7 +88,7 @@ PY
   cmp -- "$tmp/user-subagents.json" "$pkg_home/.pi/agent/subagents.json"
 
   # Refuse conflicting, filtered, stale, and ambiguous registrations before any change.
-  for problem in unpinned filtered mismatched missing duplicate shadowed spaced-shadow spaced-alias local-alias; do
+  for problem in pinned filtered mismatched empty-version missing duplicate shadowed spaced-shadow spaced-alias local-alias; do
     conflict="$tmp/pi-conflict-$problem"
     agent_home="$conflict/home/agent"
     conflict_project="$conflict/project"
@@ -97,12 +97,17 @@ PY
     settings="$agent_home/settings.json"
     message='needs an unfiltered exact'
     case "$problem" in
-      unpinned) printf '{"packages":["npm:@tintinweb/pi-subagents","%s"]}\n' "$web_pin" > "$settings" ;;
+      pinned) printf '{"packages":["npm:@tintinweb/pi-subagents@0.26.3","%s"]}\n' "$web_pin" > "$settings" ;;
       filtered) printf '{"packages":[{"source":"%s","extensions":[]},"%s"]}\n' "$subagents_pin" "$web_pin" > "$settings" ;;
       mismatched)
-        printf '%s\n' '{"name":"@tintinweb/pi-subagents","version":"0.25.0"}' \
+        printf '%s\n' '{"name":"other-subagents","version":"0.25.0"}' \
           > "$agent_home/npm/node_modules/@tintinweb/pi-subagents/package.json"
-        message='resolves to @tintinweb/pi-subagents@0.25.0'
+        message='resolves to other-subagents@0.25.0'
+        ;;
+      empty-version)
+        printf '%s\n' '{"name":"@tintinweb/pi-subagents","version":""}' \
+          > "$agent_home/npm/node_modules/@tintinweb/pi-subagents/package.json"
+        message='resolves to @tintinweb/pi-subagents@'
         ;;
       missing)
         rm -- "$agent_home/npm/node_modules/@tintinweb/pi-subagents/package.json"
